@@ -2,6 +2,7 @@
 
 from auditguard.rules import (
     audit_claim,
+    audit_raw_claim,
     check_rule_a,
     check_rule_b,
 )
@@ -9,7 +10,6 @@ from auditguard.schemas import (
     Alert,
     AuditResult,
     ExpenseClaim,
-    audit_raw_claim,
 )
 
 __all__ = [
