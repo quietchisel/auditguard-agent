@@ -1,5 +1,18 @@
-"""AuditGuard Agent - Deterministic expense claim auditing"""
+"""AuditGuard Agent - Expense claim compliance pre-auditing"""
 
+from auditguard.agent import (
+    AuditAgent,
+    LLMClient,
+    OpenAICompatibleClient,
+    OpenAIConfig,
+    PolicyDocument,
+    check_rule_c,
+)
+from auditguard.audit_log import (
+    AuditDecisionLogEntry,
+    AuditLogger,
+    HumanOverrideRecord,
+)
 from auditguard.rules import (
     audit_claim,
     audit_raw_claim,
@@ -10,16 +23,29 @@ from auditguard.schemas import (
     Alert,
     AuditResult,
     ExpenseClaim,
+    RuleCReviewOutput,
+    RuleCViolation,
 )
 
 __all__ = [
     "Alert",
+    "AuditAgent",
+    "AuditDecisionLogEntry",
+    "AuditLogger",
     "AuditResult",
     "ExpenseClaim",
+    "HumanOverrideRecord",
+    "LLMClient",
+    "OpenAICompatibleClient",
+    "OpenAIConfig",
+    "PolicyDocument",
+    "RuleCReviewOutput",
+    "RuleCViolation",
     "audit_claim",
     "audit_raw_claim",
     "check_rule_a",
     "check_rule_b",
+    "check_rule_c",
 ]
 
 __version__ = "0.1.0"

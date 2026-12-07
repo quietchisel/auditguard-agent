@@ -12,11 +12,13 @@ import re
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, Any, Literal
+from uuid import uuid4
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     field_validator,
     model_validator,
 )
@@ -234,3 +236,133 @@ class AuditResult(BaseModel):
     alerts: tuple[Alert, ...] = Field(default=())
     claim_id: str
     processed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+def _ensure_utc_datetime(value: Any) -> datetime:
+    """强校验时间戳必须携带时区，并统一归一化为 UTC 时区"""
+    if isinstance(value, str):
+        s = value.strip()
+        try:
+            parsed = datetime.fromisoformat(s)
+        except ValueError as exc:
+            raise ValueError(f"无效的 ISO 时间戳格式: {value!r}") from exc
+    elif isinstance(value, datetime):
+        parsed = value
+    else:
+        raise ValueError(f"不支持的时间戳类型: {type(value).__name__}")  # noqa: TRY004
+
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("时间戳必须包含显式时区信息（拒绝 naive datetime）")
+    return parsed.astimezone(UTC)
+
+
+class RuleCViolation(BaseModel):
+    """Rule C 大模型识别的单条违规命中项"""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        str_strip_whitespace=True,
+    )
+
+    policy_ref: str = Field(..., min_length=1, description="精确命中的制度条款编号，如 POL-3.1")
+    reason: str = Field(..., min_length=1, description="具体违规事实与判定依据（非空白）")
+
+
+class RuleCReviewOutput(BaseModel):
+    """Rule C 大模型 JSON 结构化审查输出契约"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    is_compliant: StrictBool = Field(
+        ..., description="语义审查是否完全合规（严格 bool，拒绝字符串/整数强转）"
+    )
+    confidence: float = Field(..., ge=0.0, le=1.0, description="模型判定置信度 [0.0, 1.0]")
+    violations: tuple[RuleCViolation, ...] = Field(
+        default=(), description="命中的违规明细元组"
+    )
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _validate_strict_confidence(cls, v: Any) -> float:
+        if isinstance(v, bool):
+            raise ValueError("confidence 不能为布尔值")  # noqa: TRY004
+        if not isinstance(v, (int, float)):
+            raise ValueError(  # noqa: TRY004
+                f"confidence 必须为有限数值，当前类型: {type(v).__name__}"
+            )
+        val = float(v)
+        if math.isnan(val) or math.isinf(val):
+            raise ValueError(f"confidence 不能为 NaN 或 Inf，当前: {v!r}")
+        return val
+
+
+class AuditDecisionLogEntry(BaseModel):
+    """系统自动初审审计日志条目（Append-only JSONL 事件）"""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        str_strip_whitespace=True,
+    )
+
+    event_id: str = Field(default_factory=lambda: uuid4().hex, min_length=1)
+    event_type: Literal["AUDIT_DECISION"] = "AUDIT_DECISION"
+    claim_id: str = Field(..., min_length=1, description="报销单号")
+    status: Literal["AUTO_PASS", "NEEDS_HUMAN_REVIEW"]
+    alerts: tuple[Alert, ...] = Field(default=())
+    policy_version: str = Field(
+        default="policy_v1", min_length=1, description="生效制度版本号"
+    )
+    llm_called: StrictBool = Field(..., description="本单审查是否实际发起了大模型调用")
+    steps_executed: int = Field(
+        ..., ge=1, le=4, description="单张报销单实际执行步数（硬上限 ≤ 4）"
+    )
+    processed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    logged_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @field_validator("steps_executed", mode="before")
+    @classmethod
+    def _reject_bool_steps(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("steps_executed 不能为布尔值")  # noqa: TRY004
+        return v
+
+    @field_validator("processed_at", "logged_at", mode="before")
+    @classmethod
+    def _validate_utc_timestamps(cls, v: Any) -> datetime:
+        return _ensure_utc_datetime(v)
+
+
+class HumanOverrideRecord(BaseModel):
+    """NEEDS_HUMAN_REVIEW 人工复核/特批留痕契约（不可抵赖审计记录）"""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        str_strip_whitespace=True,
+    )
+
+    event_id: str = Field(default_factory=lambda: uuid4().hex, min_length=1)
+    event_type: Literal["HUMAN_OVERRIDE"] = "HUMAN_OVERRIDE"
+    claim_id: str = Field(..., min_length=1, description="关联报销单号")
+    approver_id: str = Field(..., min_length=1, description="人工审批人唯一标识")
+    decision: Literal["APPROVE", "REJECT"] = Field(
+        ..., description="人工终审决策：APPROVE(特批放行) / REJECT(确认退单)"
+    )
+    override_reason: str = Field(
+        ..., min_length=2, description="特批放行或确认退单的详细理由"
+    )
+    original_status: Literal["NEEDS_HUMAN_REVIEW"] = "NEEDS_HUMAN_REVIEW"
+    original_policy_refs: tuple[str, ...] = Field(
+        default=(), description="被人工复核覆盖的原告警条款引用快照"
+    )
+    decided_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC),
+        description="UTC 人工审批时间戳",
+    )
+
+    @field_validator("decided_at", mode="before")
+    @classmethod
+    def _validate_decided_at_utc(cls, v: Any) -> datetime:
+        return _ensure_utc_datetime(v)
