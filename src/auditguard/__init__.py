@@ -14,8 +14,11 @@ from auditguard.audit_log import (
     HumanOverrideRecord,
 )
 from auditguard.rules import (
+    DEFAULT_AUTO_PASS_LIMITS,
+    AutoPassLimits,
     audit_claim,
     audit_raw_claim,
+    check_auto_pass_limit,
     check_rule_a,
     check_rule_b,
 )
@@ -28,11 +31,13 @@ from auditguard.schemas import (
 )
 
 __all__ = [
+    "DEFAULT_AUTO_PASS_LIMITS",
     "Alert",
     "AuditAgent",
     "AuditDecisionLogEntry",
     "AuditLogger",
     "AuditResult",
+    "AutoPassLimits",
     "ExpenseClaim",
     "HumanOverrideRecord",
     "LLMClient",
@@ -43,6 +48,7 @@ __all__ = [
     "RuleCViolation",
     "audit_claim",
     "audit_raw_claim",
+    "check_auto_pass_limit",
     "check_rule_a",
     "check_rule_b",
     "check_rule_c",

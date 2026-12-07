@@ -20,8 +20,10 @@ from pydantic import ValidationError
 import auditguard.schemas as schemas_module
 from auditguard.rules import (
     UNKNOWN_CLAIM_ID,
+    AutoPassLimits,
     audit_claim,
     audit_raw_claim,
+    check_auto_pass_limit,
     check_rule_a,
     check_rule_b,
 )
@@ -647,12 +649,30 @@ class TestRuleBSplitDetection:
         assert check_rule_b(target, hist) is None
 
     def test_large_claim_plus_small_not_split(self):
-        """2500（单笔大额）+ 100 不会误判为拆单"""
+        """2500（单笔大额）+ 100 不会误判为拆单，但在非住宿 audit_claim 层命中分级大额复核"""
         target = make_claim(
-            "B055", claim_date="2026-12-01", amount="2500", merchant="某商户"
+            "B055",
+            claim_date="2026-12-01",
+            amount="2500",
+            merchant="某餐饮商户",
+            category="meal",
         )
-        hist = [self._hist("B056", 1, "100", merchant="某商户")]
+        hist = [
+            make_claim(
+                "B056",
+                claim_date="2026-12-02",
+                amount="100",
+                merchant="某餐饮商户",
+                category="meal",
+            )
+        ]
         assert check_rule_b(target, hist) is None
+        res = audit_claim(target, hist)
+        assert res.status == "NEEDS_HUMAN_REVIEW"
+        assert len(res.alerts) == 1
+        assert res.alerts[0].rule_id == "RULE_B"
+        assert res.alerts[0].policy_ref == "POL-1.2"
+        assert res.alerts[0].amount_diff == Decimal(500)
 
     def test_one_history_plus_target_triggers(self):
         """1 笔历史 + 目标单 = 共 2 笔，合计 2100 > 2000 -> 触发"""
@@ -777,6 +797,134 @@ class TestFullAuditFlow:
         )
         assert result.status == "NEEDS_HUMAN_REVIEW"
         assert result.alerts[0].rule_id == "RULE_A"
+
+
+# ══════════════════════════════════════════════════
+# 风险分级自动放行上限测试 (SSOT)
+# ══════════════════════════════════════════════════
+
+
+class TestRiskTieredAutoPassLimits:
+    """验证非住宿 2000、普通员工住宿 10000、高管住宿 5000 / 单晚 2000 分级授权红线"""
+
+    def test_staff_lodging_5_nights_3000_smoothly_auto_passes(self):
+        """回归：普通员工北京出差 5 晚 × 600 = 3000 元合规长途住宿丝滑 AUTO_PASS"""
+        claim = make_claim(
+            "LIM-STAFF-1",
+            employee_level="staff",
+            category="lodging",
+            city="北京",
+            nights=5,
+            amount="3000.00",
+        )
+        res = audit_claim(claim, [])
+        assert res.status == "AUTO_PASS"
+        assert res.alerts == ()
+
+    def test_staff_lodging_over_10000_cap_triggers_human_review(self):
+        """普通员工住宿未超单晚 600 定额（20 晚 × 550 = 11000），但超 10000 总额天花板 -> 拦截"""
+        exact_10k = make_claim(
+            "LIM-STAFF-10K",
+            employee_level="staff",
+            category="lodging",
+            city="上海",
+            nights=20,
+            amount="10000.00",
+        )
+        assert audit_claim(exact_10k).status == "AUTO_PASS"
+
+        over_10k = make_claim(
+            "LIM-STAFF-11K",
+            employee_level="staff",
+            category="lodging",
+            city="上海",
+            nights=20,
+            amount="11000.00",
+        )
+        res = audit_claim(over_10k)
+        assert res.status == "NEEDS_HUMAN_REVIEW"
+        assert len(res.alerts) == 1
+        assert res.alerts[0].rule_id == "RULE_A"
+        assert res.alerts[0].policy_ref == "POL-2.1"
+        assert res.alerts[0].amount_diff == Decimal("1000.00")
+
+    @pytest.mark.parametrize("cat", ["meal", "transport", "other"])
+    def test_non_lodging_over_2000_single_claim_intercepted(
+        self, cat: Literal["meal", "transport", "other"]
+    ):
+        """非住宿类恰好 2000 放行，2500 强制命中 POL-1.2 人工复核"""
+        ok_claim = make_claim(f"LIM-{cat}-OK", category=cat, amount="2000.00")
+        assert audit_claim(ok_claim).status == "AUTO_PASS"
+
+        high_claim = make_claim(f"LIM-{cat}-HIGH", category=cat, amount="2500.00")
+        res = audit_claim(high_claim)
+        assert res.status == "NEEDS_HUMAN_REVIEW"
+        assert res.alerts[0].rule_id == "RULE_B"
+        assert res.alerts[0].policy_ref == "POL-1.2"
+        assert res.alerts[0].amount_diff == Decimal("500.00")
+
+    def test_executive_lodging_9999_million_and_per_night_over_2000_blocked(self):
+        """封死 9999 万高管住宿直通漏洞，同时校验单笔 5000 与单晚 2000 双红线"""
+        # 合规高管住宿：2 晚 3600（单晚 1800 <= 2000，总额 <= 5000）
+        exec_ok = make_claim(
+            "LIM-EXEC-OK",
+            employee_level="executive",
+            category="lodging",
+            city="深圳",
+            nights=2,
+            amount="3600.00",
+        )
+        assert audit_claim(exec_ok).status == "AUTO_PASS"
+
+        # 漏洞回归：9999 万高管住宿单必须被拦截
+        exec_9999m = make_claim(
+            "LIM-EXEC-9999M",
+            employee_level="executive",
+            category="lodging",
+            city="北京",
+            nights=1,
+            amount="99990000.00",
+        )
+        res_huge = audit_claim(exec_9999m)
+        assert res_huge.status == "NEEDS_HUMAN_REVIEW"
+        assert res_huge.alerts[0].rule_id == "RULE_A"
+        assert res_huge.alerts[0].policy_ref == "POL-2.1"
+        assert res_huge.alerts[0].amount_diff == Decimal("99988000.00")
+
+        # 总额未超 5000，但 1 晚 2500 > 2000/晚 -> 拦截
+        exec_per_night = make_claim(
+            "LIM-EXEC-NIGHT",
+            employee_level="executive",
+            category="lodging",
+            city="上海",
+            nights=1,
+            amount="2500.00",
+        )
+        alert_night = check_auto_pass_limit(exec_per_night)
+        assert alert_night is not None
+        assert alert_night.policy_ref == "POL-2.1"
+        assert alert_night.amount_diff == Decimal("500.00")
+
+        # 单晚未超 2000（3 晚共 5000.01，约 1666.67/晚），但总额超 5000 -> 精确拦截无除不尽误差
+        exec_total = make_claim(
+            "LIM-EXEC-TOTAL",
+            employee_level="executive",
+            category="lodging",
+            city="广州",
+            nights=3,
+            amount="5000.01",
+        )
+        alert_total = check_auto_pass_limit(exec_total)
+        assert alert_total is not None
+        assert alert_total.amount_diff == Decimal("0.01")
+
+    @pytest.mark.parametrize(
+        "bad_val",
+        [Decimal(0), Decimal(-10), Decimal("NaN"), Decimal("Infinity"), True, 2000.0],
+    )
+    def test_auto_pass_limits_rejects_invalid_thresholds(self, bad_val: Any):
+        with pytest.raises((TypeError, ValueError)):
+            AutoPassLimits(non_lodging_max=bad_val)
 
 
 # ══════════════════════════════════════════════════

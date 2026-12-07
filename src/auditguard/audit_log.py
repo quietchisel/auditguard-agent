@@ -2,24 +2,28 @@
 AuditGuard 结构化 JSONL 审计留痕与人工特批记录器
 
 单向依赖 auditguard.schemas，提供：
-- AuditLogger: 严格追加写入（append-only）的结构化 JSONL 日志器
-- 系统初审落盘（含 policy_version、llm_called、steps_executed）
-- 人工特批防抵赖留痕（强校验 NEEDS_HUMAN_REVIEW 前置状态、approver_id、override_reason 与 UTC 时间戳）
+- AuditLogger: 线程安全（threading.RLock）、支持半截坏行自愈与 fsync 刷盘的 Append-only JSONL 日志器
+- 系统初审落盘（含 employee_id、policy_version、llm_called、steps_executed）
+- 人工特批防抵赖留痕（禁空告警伪造、禁倒签、禁重复覆盖终态、禁自审自批并强制合并历史违规条款）
+- 兼容 Windows UTF-8 BOM (utf-8-sig) 与单行损坏隔离的回放查询
 """
 
 from __future__ import annotations
 
 import json
+import os
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, TypeAdapter
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from auditguard.schemas import (
     AuditDecisionLogEntry,
     AuditResult,
     HumanOverrideRecord,
+    _ensure_utc_datetime,
 )
 
 __all__ = [
@@ -37,24 +41,71 @@ _AUDIT_LOG_ADAPTER: TypeAdapter[AuditLogRecord] = TypeAdapter(AuditLogRecord)
 
 
 class AuditLogger:
-    """追加写入（Append-only）JSONL 审计日志记录器"""
+    """线程安全、追加写入（Append-only）JSONL 审计日志记录器"""
 
     def __init__(self, log_path: Path | str) -> None:
         self._log_path = Path(log_path)
+        self._lock = threading.RLock()
 
     @property
     def log_path(self) -> Path:
         """返回当前审计日志文件路径"""
         return self._log_path
 
-    def _append_model(self, record: BaseModel) -> None:
-        """以 UTF-8 追加模式写入单行紧凑 JSON 并立即刷盘"""
+    def _append_model_unlocked(self, record: BaseModel) -> None:
+        """
+        调用方须已持有 self._lock：
+        1. 若既有非空文件末尾缺失换行符（前序崩溃残留半截坏行），先补写 \\n 隔离坏行
+        2. 追加写入单行紧凑 UTF-8 JSON，执行 flush() + os.fsync() 强制落盘
+        """
         self._log_path.parent.mkdir(parents=True, exist_ok=True)
         payload = record.model_dump(mode="json")
         line = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        with self._log_path.open(mode="a", encoding="utf-8") as fh:
-            fh.write(f"{line}\n")
+        encoded_line = f"{line}\n".encode()
+
+        with self._log_path.open(mode="a+b") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size > 0:
+                fh.seek(size - 1, os.SEEK_SET)
+                last_byte = fh.read(1)
+                fh.seek(0, os.SEEK_END)
+                if last_byte != b"\n":
+                    fh.write(b"\n")
+            fh.write(encoded_line)
             fh.flush()
+            os.fsync(fh.fileno())
+
+    def _append_model(self, record: BaseModel) -> None:
+        with self._lock:
+            self._append_model_unlocked(record)
+
+    def _read_entries_unlocked(
+        self,
+        *,
+        claim_id: str | None = None,
+        ignore_corrupted: bool = True,
+    ) -> list[AuditDecisionLogEntry | HumanOverrideRecord]:
+        if not self._log_path.exists():
+            return []
+
+        entries: list[AuditDecisionLogEntry | HumanOverrideRecord] = []
+        with self._log_path.open(mode="rb") as fh:
+            for idx, raw_bytes in enumerate(fh):
+                try:
+                    encoding = "utf-8-sig" if idx == 0 else "utf-8"
+                    stripped = raw_bytes.decode(encoding).strip()
+                    if not stripped:
+                        continue
+                    entry = _AUDIT_LOG_ADAPTER.validate_json(stripped)
+                except (UnicodeDecodeError, ValidationError, ValueError):
+                    if not ignore_corrupted:
+                        raise
+                    continue
+
+                if claim_id is None or entry.claim_id == claim_id:
+                    entries.append(entry)
+        return entries
 
     def log_decision(
         self,
@@ -63,10 +114,12 @@ class AuditLogger:
         steps_executed: int,
         llm_called: bool,
         policy_version: str = "policy_v1",
+        employee_id: str | None = None,
     ) -> AuditDecisionLogEntry:
         """追加记录系统自动初审结论（AUTO_PASS 或 NEEDS_HUMAN_REVIEW）"""
         entry = AuditDecisionLogEntry(
             claim_id=result.claim_id,
+            employee_id=employee_id,
             status=result.status,
             alerts=result.alerts,
             policy_version=policy_version,
@@ -87,8 +140,12 @@ class AuditLogger:
         decided_at: datetime | None = None,
     ) -> HumanOverrideRecord:
         """
-        对 NEEDS_HUMAN_REVIEW 单据追加人工复核/特批放行记录。
-        严禁对 AUTO_PASS 单据调用，且自动快照原违规条款引用以防抵赖。
+        对 NEEDS_HUMAN_REVIEW 单据追加人工复核/特批放行记录，执行四道防抵赖硬守卫：
+        1. 拒绝 audit_result.alerts 为空（防伪造空告警洗白 original_policy_refs）
+        2. 拒绝 decided_at < audit_result.processed_at（禁审批时间倒签）
+        3. 拒绝同一 claim_id 重复写入 HUMAN_OVERRIDE（禁覆盖已生效终态）
+        4. 若存在已落盘 AUDIT_DECISION，校验 approver_id != employee_id（禁自审自批）
+           并将历史已记录违规条款合并固化至 original_policy_refs
         """
         if audit_result.status != "NEEDS_HUMAN_REVIEW":
             raise ValueError(
@@ -96,39 +153,92 @@ class AuditLogger:
                 f"当前单据 {audit_result.claim_id} 状态为: {audit_result.status}"
             )
 
-        policy_refs = tuple(alert.policy_ref for alert in audit_result.alerts)
-        effective_decided_at = (
-            datetime.now(UTC) if decided_at is None else decided_at
-        )
+        # 守卫 ①：严禁伪造空告警列表洗白条款快照
+        if not audit_result.alerts:
+            raise ValueError(
+                f"拒绝空告警伪造特批：单据 {audit_result.claim_id} 处于 NEEDS_HUMAN_REVIEW 状态但 alerts 为空"
+            )
 
-        record = HumanOverrideRecord(
-            claim_id=audit_result.claim_id,
-            approver_id=approver_id,
-            decision=decision,
-            override_reason=override_reason,
-            original_status="NEEDS_HUMAN_REVIEW",
-            original_policy_refs=policy_refs,
-            decided_at=effective_decided_at,
-        )
-        self._append_model(record)
-        return record
+        processed_utc = _ensure_utc_datetime(audit_result.processed_at)
+
+        with self._lock:
+            prior_entries = self._read_entries_unlocked(
+                claim_id=audit_result.claim_id,
+                ignore_corrupted=True,
+            )
+
+            # 守卫 ③：严禁对已有人工终审结论的单据重复覆盖
+            for prior in prior_entries:
+                if prior.event_type == "HUMAN_OVERRIDE":
+                    raise ValueError(
+                        f"单据 {audit_result.claim_id} 已存在人工终审记录"
+                        f"（decision={prior.decision}），严禁重复特批覆盖终态"
+                    )
+
+            prior_decisions = [
+                e for e in prior_entries if isinstance(e, AuditDecisionLogEntry)
+            ]
+
+            # 守卫 ④：严禁提报员工自审自批，并合并历史已落盘真实告警条款防篡改洗白
+            clean_approver = (
+                approver_id.strip() if isinstance(approver_id, str) else ""
+            )
+            for dec_entry in prior_decisions:
+                if (
+                    dec_entry.employee_id is not None
+                    and clean_approver
+                    and dec_entry.employee_id.strip().lower() == clean_approver.lower()
+                ):
+                    raise ValueError(
+                        f"严禁自审自批：审批人 {clean_approver} 与单据 {audit_result.claim_id} 提报员工一致"
+                    )
+
+            merged_refs: list[str] = []
+            for dec_entry in prior_decisions:
+                for alert in dec_entry.alerts:
+                    if alert.policy_ref not in merged_refs:
+                        merged_refs.append(alert.policy_ref)
+            for alert in audit_result.alerts:
+                if alert.policy_ref not in merged_refs:
+                    merged_refs.append(alert.policy_ref)
+
+            now_utc = datetime.now(UTC)
+            effective_decided_at = now_utc if decided_at is None else decided_at
+
+            record = HumanOverrideRecord(
+                claim_id=audit_result.claim_id,
+                approver_id=approver_id,
+                decision=decision,
+                override_reason=override_reason,
+                original_status="NEEDS_HUMAN_REVIEW",
+                original_policy_refs=tuple(merged_refs),
+                decided_at=effective_decided_at,
+                logged_at=now_utc,
+            )
+
+            # 守卫 ②：严禁审批时间早于系统初审时间（禁倒签）
+            if record.decided_at < processed_utc:
+                raise ValueError(
+                    f"严禁审批时间倒签：decided_at ({record.decided_at.isoformat()}) "
+                    f"早于系统初审时间 processed_at ({processed_utc.isoformat()})"
+                )
+
+            self._append_model_unlocked(record)
+            return record
 
     def read_entries(
         self,
         *,
         claim_id: str | None = None,
+        ignore_corrupted: bool = True,
     ) -> list[AuditDecisionLogEntry | HumanOverrideRecord]:
-        """按时间顺序读取并校验 JSONL 审计日志条目，可选按 claim_id 过滤完整决策链"""
-        if not self._log_path.exists():
-            return []
-
-        entries: list[AuditDecisionLogEntry | HumanOverrideRecord] = []
-        with self._log_path.open(mode="r", encoding="utf-8") as fh:
-            for raw_line in fh:
-                stripped = raw_line.strip()
-                if not stripped:
-                    continue
-                entry = _AUDIT_LOG_ADAPTER.validate_json(stripped)
-                if claim_id is None or entry.claim_id == claim_id:
-                    entries.append(entry)
-        return entries
+        """
+        按时间顺序读取并校验 JSONL 审计日志条目：
+        - 首行使用 utf-8-sig 兼容 Windows UTF-8 BOM
+        - ignore_corrupted=True（默认）跳过单行截断/坏行；False 时严格抛出异常供排错
+        """
+        with self._lock:
+            return self._read_entries_unlocked(
+                claim_id=claim_id,
+                ignore_corrupted=ignore_corrupted,
+            )

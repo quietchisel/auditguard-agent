@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, Any, Literal
@@ -309,6 +310,9 @@ class AuditDecisionLogEntry(BaseModel):
     event_id: str = Field(default_factory=lambda: uuid4().hex, min_length=1)
     event_type: Literal["AUDIT_DECISION"] = "AUDIT_DECISION"
     claim_id: str = Field(..., min_length=1, description="报销单号")
+    employee_id: str | None = Field(
+        default=None, description="提报员工工号（可安全提取时记录，用于防自审自批）"
+    )
     status: Literal["AUTO_PASS", "NEEDS_HUMAN_REVIEW"]
     alerts: tuple[Alert, ...] = Field(default=())
     policy_version: str = Field(
@@ -320,6 +324,16 @@ class AuditDecisionLogEntry(BaseModel):
     )
     processed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     logged_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @field_validator("employee_id", mode="before")
+    @classmethod
+    def _normalize_optional_employee_id(cls, v: Any) -> str | None:
+        if v is None:
+            return None
+        if isinstance(v, bool) or not isinstance(v, str):
+            raise ValueError("employee_id 必须为字符串或 None")  # noqa: TRY004
+        stripped = v.strip()
+        return stripped if stripped else None
 
     @field_validator("steps_executed", mode="before")
     @classmethod
@@ -351,7 +365,9 @@ class HumanOverrideRecord(BaseModel):
         ..., description="人工终审决策：APPROVE(特批放行) / REJECT(确认退单)"
     )
     override_reason: str = Field(
-        ..., min_length=2, description="特批放行或确认退单的详细理由"
+        ...,
+        min_length=4,
+        description="特批放行或确认退单的实质理由（至少 4 字符，禁纯数字或纯标点）",
     )
     original_status: Literal["NEEDS_HUMAN_REVIEW"] = "NEEDS_HUMAN_REVIEW"
     original_policy_refs: tuple[str, ...] = Field(
@@ -359,10 +375,21 @@ class HumanOverrideRecord(BaseModel):
     )
     decided_at: datetime = Field(
         default_factory=lambda: datetime.now(UTC),
-        description="UTC 人工审批时间戳",
+        description="UTC 人工审批业务时间戳",
+    )
+    logged_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC),
+        description="服务端写入日志的不可控 UTC 时间戳",
     )
 
-    @field_validator("decided_at", mode="before")
+    @field_validator("override_reason", mode="after")
     @classmethod
-    def _validate_decided_at_utc(cls, v: Any) -> datetime:
+    def _reject_numeric_or_punct_only_reason(cls, v: str) -> str:
+        if not any(unicodedata.category(ch).startswith("L") for ch in v):
+            raise ValueError("override_reason 必须包含实质文字说明，拒绝纯数字或纯标点符号")
+        return v
+
+    @field_validator("decided_at", "logged_at", mode="before")
+    @classmethod
+    def _validate_override_timestamps_utc(cls, v: Any) -> datetime:
         return _ensure_utc_datetime(v)

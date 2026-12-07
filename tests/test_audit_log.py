@@ -2,10 +2,11 @@
 AuditGuard JSONL 审计留痕与人工特批模块单元测试
 
 覆盖：
-- Append-only 追加不覆盖、父目录自动创建与单行紧凑 JSON 格式
-- Decimal 无损序列化与 UTC 时区归一化/无时区拒绝
-- AuditDecisionLogEntry 的 policy_version、llm_called、steps_executed 严格校验
-- HumanOverrideRecord 人工特批留痕（防篡改、快照原违规条款、禁对 AUTO_PASS 特批、禁空白理由）
+- Append-only 追加不覆盖、半截坏行自动补 \\n 自愈隔离、UTF-8 BOM (utf-8-sig) 兼容
+- ignore_corrupted=True 默认跳坏行与 ignore_corrupted=False 严格排错模式
+- AuditDecisionLogEntry 的 employee_id、policy_version、llm_called、steps_executed 校验
+- HumanOverrideRecord 服务端 logged_at 与严禁纯数字/纯标点/少于4字符敷衍理由
+- 四道防抵赖硬守卫：禁空告警伪造、禁时间倒签、禁重复覆盖终态、禁自审自批并强制合并历史条款
 """
 
 from __future__ import annotations
@@ -21,12 +22,15 @@ from pydantic import ValidationError
 from auditguard.audit_log import (
     AuditDecisionLogEntry,
     AuditLogger,
-    HumanOverrideRecord,
 )
 from auditguard.schemas import Alert, AuditResult
 
 
-def _make_review_result(claim_id: str = "EXP-2026-101") -> AuditResult:
+def _make_review_result(
+    claim_id: str = "EXP-2026-101",
+    *,
+    processed_at: datetime | None = None,
+) -> AuditResult:
     alert_a = Alert(
         rule_id="RULE_A",
         message="北京住宿超标 200 元",
@@ -41,6 +45,13 @@ def _make_review_result(claim_id: str = "EXP-2026-101") -> AuditResult:
         related_claim_ids=(claim_id,),
         policy_ref="POL-3.1",
     )
+    if processed_at is not None:
+        return AuditResult(
+            status="NEEDS_HUMAN_REVIEW",
+            alerts=(alert_a, alert_c),
+            claim_id=claim_id,
+            processed_at=processed_at,
+        )
     return AuditResult(
         status="NEEDS_HUMAN_REVIEW",
         alerts=(alert_a, alert_c),
@@ -48,8 +59,8 @@ def _make_review_result(claim_id: str = "EXP-2026-101") -> AuditResult:
     )
 
 
-class TestAppendOnlyAuditLogger:
-    """验证 JSONL 追加写入、精度保持与溯源字段"""
+class TestAppendOnlyAndFaultTolerantAuditLogger:
+    """验证 JSONL 追加写入、BOM 兼容、半截坏行自愈与损坏行隔离"""
 
     def test_append_only_never_overwrites_previous_lines(self, tmp_path: Path) -> None:
         log_file = tmp_path / "nested" / "logs" / "audit.jsonl"
@@ -61,6 +72,7 @@ class TestAppendOnlyAuditLogger:
             steps_executed=4,
             llm_called=True,
             policy_version="policy_v1",
+            employee_id="EMP-001",
         )
         first_snapshot = log_file.read_text(encoding="utf-8")
         assert first_snapshot.endswith("\n")
@@ -72,6 +84,7 @@ class TestAppendOnlyAuditLogger:
             steps_executed=2,
             llm_called=False,
             policy_version="policy_v1",
+            employee_id="EMP-002",
         )
         override_rec = logger.log_human_override(
             review_res,
@@ -83,11 +96,11 @@ class TestAppendOnlyAuditLogger:
         full_text = log_file.read_text(encoding="utf-8")
         lines = full_text.splitlines()
         assert len(lines) == 3
-        # 第一行历史记录字节级完全未变
         assert f"{lines[0]}\n" == first_snapshot
 
         raw_second = json.loads(lines[1])
         assert raw_second["claim_id"] == "EXP-002"
+        assert raw_second["employee_id"] == "EMP-002"
         assert raw_second["policy_version"] == "policy_v1"
         assert raw_second["llm_called"] is False
         assert raw_second["steps_executed"] == 2
@@ -98,47 +111,62 @@ class TestAppendOnlyAuditLogger:
         assert all_entries[0] == entry1
         assert all_entries[1] == entry2
         assert all_entries[2] == override_rec
+        assert override_rec.logged_at.tzinfo == UTC
 
-    def test_read_entries_filters_by_claim_id_and_handles_missing_file(
+    def test_utf8_bom_and_torn_partial_line_healing_and_corrupted_isolation(
         self, tmp_path: Path
     ) -> None:
-        logger = AuditLogger(tmp_path / "nonexistent.jsonl")
-        assert logger.read_entries() == []
+        log_file = tmp_path / "bom_and_torn.jsonl"
+        logger = AuditLogger(log_file)
 
-        res_a = _make_review_result("CLAIM-A")
-        res_b = AuditResult(status="AUTO_PASS", claim_id="CLAIM-B")
+        # 1. 先写入一条正常记录，再手动构造带 UTF-8 BOM 头 + 末尾无换行符的半截崩溃坏行
+        first_res = AuditResult(status="AUTO_PASS", claim_id="CLAIM-FIRST")
+        logger.log_decision(first_res, steps_executed=4, llm_called=True)
+        valid_first_line = log_file.read_bytes()
 
-        logger.log_decision(res_a, steps_executed=4, llm_called=True)
-        logger.log_decision(res_b, steps_executed=4, llm_called=True)
-        logger.log_human_override(
-            res_a,
-            approver_id="MGR-01",
-            decision="REJECT",
-            override_reason="违反禁酒令 POL-3.1，不予报销退回个人承担",
+        torn_bytes = (
+            b"\xef\xbb\xbf"
+            + valid_first_line
+            + b'{"event_type":"AUDIT_DECISION","claim_id":"TORN-CRASH-NO-NEWLINE'
         )
+        log_file.write_bytes(torn_bytes)
 
-        chain_a = logger.read_entries(claim_id="CLAIM-A")
-        assert len(chain_a) == 2
-        assert isinstance(chain_a[0], AuditDecisionLogEntry)
-        assert isinstance(chain_a[1], HumanOverrideRecord)
-        assert chain_a[1].decision == "REJECT"
-        assert chain_a[1].original_policy_refs == (
-            "Rule A: 住宿/交通硬超标",
-            "POL-3.1",
-        )
+        # 2. 追加新记录：必须先补写 \n 隔离前序半截坏行，绝不被坏行连坐吞没
+        after_crash_res = AuditResult(status="AUTO_PASS", claim_id="CLAIM-RECOVERED")
+        logger.log_decision(after_crash_res, steps_executed=4, llm_called=True)
+
+        raw_lines = log_file.read_bytes().splitlines()
+        assert len(raw_lines) == 3
+
+        # 3. 默认 ignore_corrupted=True 跳过中间坏行，完整读出前后两条好记录（且兼容首行 BOM）
+        recovered = logger.read_entries()
+        assert [e.claim_id for e in recovered] == ["CLAIM-FIRST", "CLAIM-RECOVERED"]
+
+        # 4. 严格排错模式 ignore_corrupted=False 遇到坏行立即抛错
+        with pytest.raises(ValueError):
+            logger.read_entries(ignore_corrupted=False)
 
     def test_decision_entry_strict_traceability_fields(self) -> None:
-        """校验 policy_version、严格布尔 llm_called 与步数边界 [1, 4]"""
         entry = AuditDecisionLogEntry(
             claim_id="EXP-10",
+            employee_id="  EMP-10  ",
             status="AUTO_PASS",
             llm_called=True,
             steps_executed=4,
         )
+        assert entry.employee_id == "EMP-10"
         assert entry.policy_version == "policy_v1"
         assert entry.llm_called is True
 
-        # 拒绝将字符串/整数强转为 llm_called
+        blank_emp = AuditDecisionLogEntry(
+            claim_id="EXP-11",
+            employee_id="   ",
+            status="AUTO_PASS",
+            llm_called=False,
+            steps_executed=2,
+        )
+        assert blank_emp.employee_id is None
+
         with pytest.raises(ValidationError):
             AuditDecisionLogEntry(
                 claim_id="EXP-10",
@@ -147,7 +175,6 @@ class TestAppendOnlyAuditLogger:
                 steps_executed=4,
             )
 
-        # 拒绝步数越界或布尔值冒充步数
         for invalid_steps in (0, 5, -1, True):
             with pytest.raises(ValidationError):
                 AuditDecisionLogEntry(
@@ -158,8 +185,8 @@ class TestAppendOnlyAuditLogger:
                 )
 
 
-class TestHumanOverrideContractAndGovernance:
-    """验证人工特批防抵赖契约与边界保护"""
+class TestHumanOverrideNonRepudiationGuards:
+    """验证人工特批契约收紧与四道防抵赖硬守卫"""
 
     def test_cannot_override_auto_pass_claim(self, tmp_path: Path) -> None:
         logger = AuditLogger(tmp_path / "audit.jsonl")
@@ -174,6 +201,113 @@ class TestHumanOverrideContractAndGovernance:
             )
         assert logger.read_entries() == []
 
+    def test_guard1_rejects_forged_empty_alerts_on_review_result(
+        self, tmp_path: Path
+    ) -> None:
+        """守卫 ①：严禁伪造 alerts=() 的 NEEDS_HUMAN_REVIEW 结果洗白 original_policy_refs"""
+        logger = AuditLogger(tmp_path / "audit.jsonl")
+        forged_empty = AuditResult(
+            status="NEEDS_HUMAN_REVIEW",
+            alerts=(),
+            claim_id="EXP-FORGED-EMPTY",
+        )
+        with pytest.raises(ValueError, match="空告警"):
+            logger.log_human_override(
+                forged_empty,
+                approver_id="FIN-001",
+                decision="APPROVE",
+                override_reason="企图以空告警结果洗白违规记录",
+            )
+
+    def test_guard2_rejects_backdated_decided_at_before_processed_at(
+        self, tmp_path: Path
+    ) -> None:
+        """守卫 ②：严禁审批时间 decided_at 早于系统初审时间 processed_at（禁倒签）"""
+        logger = AuditLogger(tmp_path / "audit.jsonl")
+        t0 = datetime(2026, 12, 7, 8, 0, 0, tzinfo=UTC)
+        review_res = _make_review_result("EXP-BACKDATE-1", processed_at=t0)
+
+        with pytest.raises(ValueError, match="倒签"):
+            logger.log_human_override(
+                review_res,
+                approver_id="FIN-002",
+                decision="APPROVE",
+                override_reason="尝试将特批时间倒签至系统审单之前",
+                decided_at=t0 - timedelta(seconds=1),
+            )
+
+    def test_guard3_rejects_duplicate_human_override_for_same_claim(
+        self, tmp_path: Path
+    ) -> None:
+        """守卫 ③：同一单据一旦产生人工终审记录，严禁二次追加覆盖终态"""
+        logger = AuditLogger(tmp_path / "audit.jsonl")
+        review_res = _make_review_result("EXP-DUP-OVR")
+
+        logger.log_human_override(
+            review_res,
+            approver_id="FIN-001",
+            decision="REJECT",
+            override_reason="确认属禁报烟酒，退回个人承担",
+        )
+
+        with pytest.raises(ValueError, match="重复"):
+            logger.log_human_override(
+                review_res,
+                approver_id="FIN-002",
+                decision="APPROVE",
+                override_reason="企图二次追加特批推翻已生效退单结论",
+            )
+
+    def test_guard4_blocks_self_approval_and_merges_ledger_policy_refs(
+        self, tmp_path: Path
+    ) -> None:
+        """守卫 ④：拦截提报人自审自批，并强制合并账本已记录真实违规条款防洗白"""
+        logger = AuditLogger(tmp_path / "audit.jsonl")
+        real_review = _make_review_result("EXP-SELF-01")
+        logger.log_decision(
+            real_review,
+            steps_executed=4,
+            llm_called=True,
+            employee_id="EMP-SELF-99",
+        )
+
+        # 提报员工本人（含大小写变体）企图自批放行 -> 拒绝
+        for same_person in ("EMP-SELF-99", "emp-self-99"):
+            with pytest.raises(ValueError, match="自审自批"):
+                logger.log_human_override(
+                    real_review,
+                    approver_id=same_person,
+                    decision="APPROVE",
+                    override_reason="本人直接给自己签字特批放行",
+                )
+
+        # 调用方在内存中构造仅含轻微告警的缩水 AuditResult 企图掩盖账本中的 POL-3.1
+        watered_down_result = AuditResult(
+            status="NEEDS_HUMAN_REVIEW",
+            alerts=(
+                Alert(
+                    rule_id="RULE_C",
+                    message="市内打车未写起止点",
+                    amount_diff=Decimal(0),
+                    related_claim_ids=("EXP-SELF-01",),
+                    policy_ref="POL-2.2",
+                ),
+            ),
+            claim_id="EXP-SELF-01",
+            processed_at=real_review.processed_at,
+        )
+        rec = logger.log_human_override(
+            watered_down_result,
+            approver_id="FIN-VP-001",
+            decision="APPROVE",
+            override_reason="经核实专项接待批件齐全，同意特批放行",
+        )
+        assert rec.original_policy_refs == (
+            "Rule A: 住宿/交通硬超标",
+            "POL-3.1",
+            "POL-2.2",
+        )
+
     @pytest.mark.parametrize(
         ("approver_id", "override_reason"),
         [
@@ -181,10 +315,15 @@ class TestHumanOverrideContractAndGovernance:
             ("   ", "客户高层接待特批放行"),
             ("FIN-001", ""),
             ("FIN-001", "   "),
-            ("FIN-001", "好"),  # 少于 2 个有效字符的敷衍理由
+            ("FIN-001", "同意"),  # 少于 4 个字符
+            ("FIN-001", "好的呀"),  # 仅 3 个字符
+            ("FIN-001", "12345678"),  # 纯数字敷衍
+            ("FIN-001", "。。。。。。"),  # 纯中文标点敷衍
+            ("FIN-001", "----!!!!"),  # 纯英文标点敷衍
+            ("FIN-001", "1234-5678!"),  # 数字+标点无实质文字
         ],
     )
-    def test_rejects_blank_approver_or_insufficient_reason(
+    def test_rejects_blank_short_numeric_or_punctuation_only_reasons(
         self,
         tmp_path: Path,
         approver_id: str,
@@ -205,9 +344,9 @@ class TestHumanOverrideContractAndGovernance:
         self, tmp_path: Path
     ) -> None:
         logger = AuditLogger(tmp_path / "audit.jsonl")
-        review_res = _make_review_result("EXP-UTC-1")
+        t0 = datetime(2026, 12, 7, 1, 0, 0, tzinfo=UTC)
+        review_res = _make_review_result("EXP-UTC-1", processed_at=t0)
 
-        # 拒绝无时区 naive datetime
         naive_dt = datetime(2026, 12, 7, 9, 0, 0)
         with pytest.raises(ValidationError, match="时区"):
             logger.log_human_override(
@@ -218,7 +357,6 @@ class TestHumanOverrideContractAndGovernance:
                 decided_at=naive_dt,
             )
 
-        # 东八区时间自动归一化为 UTC
         tz_cn = timezone(timedelta(hours=8))
         cn_dt = datetime(2026, 12, 7, 10, 30, 0, tzinfo=tz_cn)
         rec = logger.log_human_override(
@@ -230,9 +368,8 @@ class TestHumanOverrideContractAndGovernance:
         )
         assert rec.approver_id == "FIN-002"
         assert rec.override_reason == "附专项会议纪要特批通过"
-        assert rec.decided_at.tzinfo == UTC
         assert rec.decided_at == datetime(2026, 12, 7, 2, 30, 0, tzinfo=UTC)
+        assert rec.logged_at.tzinfo == UTC
 
-        # 不可变冻结验证
         with pytest.raises(ValidationError):
             rec.decision = "REJECT"  # type: ignore[misc]

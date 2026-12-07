@@ -1,16 +1,19 @@
 """
-AuditGuard 确定性规则引擎（对外公开 API）
+AuditGuard 确定性规则引擎（对外公开 API，金额规则唯一事实来源 SSOT）
 
 单向依赖 auditguard.schemas，提供：
-- check_rule_a: Rule A 住宿硬超标检查
-- check_rule_b: Rule B 跨单拆单规避检查
-- audit_claim: 对已校验 ExpenseClaim 执行确定性审计 (Rule A + B)
+- AutoPassLimits: 风险分级单笔自动放行上限配置（冻结不可变）
+- check_rule_a: Rule A 普通员工住宿单晚定额检查
+- check_rule_b: Rule B 连续 3 日跨单拆单规避检查
+- check_auto_pass_limit: 风险分级自动放行单笔/高管单晚阈值检查
+- audit_claim: 对已校验 ExpenseClaim 执行完整确定性审计
 - audit_raw_claim: 统一容错入口，含 Rule 0 脏数据清洗与防崩溃保护
 """
 
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
@@ -24,17 +27,20 @@ from auditguard.schemas import (
 )
 
 __all__ = [
+    "DEFAULT_AUTO_PASS_LIMITS",
     "Alert",
     "AuditResult",
+    "AutoPassLimits",
     "ExpenseClaim",
     "audit_claim",
     "audit_raw_claim",
+    "check_auto_pass_limit",
     "check_rule_a",
     "check_rule_b",
 ]
 
 # ──────────────────────────────────────────────
-# 确定性风控规则常量
+# 确定性风控规则常量与风险分级授权阈值（SSOT）
 # ──────────────────────────────────────────────
 
 TIER1_CITIES = frozenset({"北京", "上海", "广州", "深圳"})
@@ -42,6 +48,40 @@ LODGING_LIMIT_TIER1 = Decimal("600.00")
 LODGING_LIMIT_OTHER = Decimal("400.00")
 SPLIT_THRESHOLD = Decimal("2000.00")
 UNKNOWN_CLAIM_ID = "UNKNOWN-INVALID-CLAIM"
+
+
+@dataclass(frozen=True)
+class AutoPassLimits:
+    """
+    风险分级单笔自动放行上限配置（SSOT）：
+    - non_lodging_max: 非住宿类单笔免审上限（默认 2000.00 元，超额触发 POL-1.2 人工复核）
+    - staff_lodging_max: 普通员工住宿单笔免审总额上限（默认 10000.00 元，兼顾多晚正常出差）
+    - executive_lodging_max: 高管住宿单笔免审总额上限（默认 5000.00 元）
+    - executive_lodging_per_night_max: 高管住宿折合单晚免审上限（默认 2000.00 元/晚）
+    """
+
+    non_lodging_max: Decimal = Decimal("2000.00")
+    staff_lodging_max: Decimal = Decimal("10000.00")
+    executive_lodging_max: Decimal = Decimal("5000.00")
+    executive_lodging_per_night_max: Decimal = Decimal("2000.00")
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "non_lodging_max",
+            "staff_lodging_max",
+            "executive_lodging_max",
+            "executive_lodging_per_night_max",
+        ):
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, Decimal):
+                raise TypeError(f"{field_name} 必须为 Decimal 类型")
+            if not val.is_finite() or val <= 0:
+                raise ValueError(
+                    f"{field_name} 必须为大于 0 的有限 Decimal，当前: {val!r}"
+                )
+
+
+DEFAULT_AUTO_PASS_LIMITS = AutoPassLimits()
 
 
 # ──────────────────────────────────────────────
@@ -106,7 +146,7 @@ def _make_rule0_result(message: str, claim_id: str) -> AuditResult:
 def check_rule_a(claim: ExpenseClaim) -> Alert | None:
     """
     Rule A: 住宿硬超标检查
-    - M1 仅校验普通员工（employee_level == "staff"）住宿类报销
+    - M1 仅校验普通员工（employee_level == "staff"）住宿类报销单晚定额
     - 规范化城市名（去除末尾“市”）：一线城市（北上广深）600 元/晚，其他城市 400 元/晚
     - 超额返回含精确 amount_diff 的 Alert
     """
@@ -222,6 +262,76 @@ def check_rule_b(
     )
 
 
+def check_auto_pass_limit(
+    claim: ExpenseClaim,
+    limits: AutoPassLimits = DEFAULT_AUTO_PASS_LIMITS,
+) -> Alert | None:
+    """
+    风险分级单笔自动放行上限检查（SSOT）：
+    1. 非住宿类（category != "lodging"）：单笔 > non_lodging_max (2000) -> RULE_B / POL-1.2
+    2. 普通员工住宿（lodging + staff）：单笔 > staff_lodging_max (10000) -> RULE_A / POL-2.1
+    3. 高管住宿（lodging + executive）：单笔 > executive_lodging_max (5000)
+       或 折合单晚 amount / nights > executive_lodging_per_night_max (2000) -> RULE_A / POL-2.1
+    """
+    if not isinstance(limits, AutoPassLimits):
+        raise TypeError("limits 必须为 AutoPassLimits 实例")
+
+    if claim.category != "lodging":
+        if claim.amount > limits.non_lodging_max:
+            return Alert(
+                rule_id="RULE_B",
+                message=(
+                    f"非住宿单笔大额复核：{claim.category} 类实报 {claim.amount} 元 "
+                    f"> 自动放行上限 {limits.non_lodging_max} 元，须转人工复核"
+                ),
+                amount_diff=claim.amount - limits.non_lodging_max,
+                related_claim_ids=(claim.claim_id,),
+                policy_ref="POL-1.2",
+            )
+        return None
+
+    if claim.employee_level == "staff":
+        if claim.amount > limits.staff_lodging_max:
+            return Alert(
+                rule_id="RULE_A",
+                message=(
+                    f"普通员工住宿单笔总额超自动放行上限：实报 {claim.amount} 元 "
+                    f"> 免审天花板 {limits.staff_lodging_max} 元，须转人工复核"
+                ),
+                amount_diff=claim.amount - limits.staff_lodging_max,
+                related_claim_ids=(claim.claim_id,),
+                policy_ref="POL-2.1",
+            )
+        return None
+
+    # executive lodging：同时校验单笔总额上限与单晚均价上限（乘法等价比较避免除不尽精度损失）
+    nights = claim.nights or 1
+    per_night_total_cap = limits.executive_lodging_per_night_max * nights
+    exceeds_total = claim.amount > limits.executive_lodging_max
+    exceeds_per_night = claim.amount > per_night_total_cap
+
+    if exceeds_total or exceeds_per_night:
+        effective_cap = min(limits.executive_lodging_max, per_night_total_cap)
+        reasons: list[str] = []
+        if exceeds_total:
+            reasons.append(
+                f"单笔总额 {claim.amount} 元 > 高管单笔上限 {limits.executive_lodging_max} 元"
+            )
+        if exceeds_per_night:
+            reasons.append(
+                f"{nights} 晚合计 {claim.amount} 元折合单晚超过 {limits.executive_lodging_per_night_max} 元/晚"
+            )
+        return Alert(
+            rule_id="RULE_A",
+            message=f"高管住宿大额复核：{'；'.join(reasons)}，须转人工复核",
+            amount_diff=claim.amount - effective_cap,
+            related_claim_ids=(claim.claim_id,),
+            policy_ref="POL-2.1",
+        )
+
+    return None
+
+
 # ──────────────────────────────────────────────
 # 审计编排入口
 # ──────────────────────────────────────────────
@@ -230,11 +340,15 @@ def check_rule_b(
 def audit_claim(
     claim: ExpenseClaim,
     historical_claims: list[ExpenseClaim] | None = None,
+    limits: AutoPassLimits = DEFAULT_AUTO_PASS_LIMITS,
 ) -> AuditResult:
     """
-    对已校验通过的 ExpenseClaim 执行确定性规则审计 (Rule A + B)
+    对已校验通过的 ExpenseClaim 执行确定性规则审计（Rule A + Rule B + 风险分级上限）
     不包含 Rule 0 脏数据清洗，适用于已知合法数据的批量复核
     """
+    if not isinstance(limits, AutoPassLimits):
+        raise TypeError("limits 必须为 AutoPassLimits 实例")
+
     history = historical_claims or []
     alerts: list[Alert] = []
 
@@ -245,6 +359,10 @@ def audit_claim(
     alert_b = check_rule_b(claim, history)
     if alert_b:
         alerts.append(alert_b)
+
+    alert_limit = check_auto_pass_limit(claim, limits=limits)
+    if alert_limit:
+        alerts.append(alert_limit)
 
     status = "AUTO_PASS" if not alerts else "NEEDS_HUMAN_REVIEW"
     return AuditResult(
@@ -257,11 +375,15 @@ def audit_claim(
 def audit_raw_claim(
     raw_data: Any,
     historical_claims: list[ExpenseClaim] | None = None,
+    limits: AutoPassLimits = DEFAULT_AUTO_PASS_LIMITS,
 ) -> AuditResult:
     """
     统一审计入口：先做入口防御与 Rule 0 校验，任何异常脏数据均平稳转为
     NEEDS_HUMAN_REVIEW + RULE_0，绝不向外抛出未捕获异常。
     """
+    if not isinstance(limits, AutoPassLimits):
+        raise TypeError("limits 必须为 AutoPassLimits 实例")
+
     if not isinstance(raw_data, dict):
         return _make_rule0_result(
             message=f"原始报销单必须为字典类型，当前: {type(raw_data).__name__}",
@@ -281,4 +403,4 @@ def audit_raw_claim(
             claim_id=_extract_safe_claim_id(raw_data),
         )
 
-    return audit_claim(claim, historical_claims)
+    return audit_claim(claim, historical_claims, limits=limits)
