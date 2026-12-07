@@ -257,6 +257,87 @@ def _ensure_utc_datetime(value: Any) -> datetime:
     return parsed.astimezone(UTC)
 
 
+def _validate_strict_non_neg_int(value: Any, field_name: str) -> int:
+    """强校验非负整数（拒绝 bool、浮点数与字符串强转）"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field_name} 必须为非负整数")  # noqa: TRY004
+    if value < 0:
+        raise ValueError(f"{field_name} 不能为负数，当前: {value}")
+    return value
+
+
+def _validate_strict_non_neg_float(value: Any, field_name: str) -> float:
+    """强校验非负有限浮点数（拒绝 bool、NaN、Inf 与字符串强转）"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} 必须为非负有限数值")  # noqa: TRY004
+    val = float(value)
+    if math.isnan(val) or math.isinf(val):
+        raise ValueError(f"{field_name} 不能为 NaN 或 Inf，当前: {value!r}")
+    if val < 0.0:
+        raise ValueError(f"{field_name} 不能为负数，当前: {val}")
+    return val
+
+
+class LLMUsage(BaseModel):
+    """不可变大模型单次调用 Token 与前缀缓存用量契约"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    prompt_tokens: int = Field(default=0, ge=0, description="输入 Prompt 总 Token 数")
+    completion_tokens: int = Field(
+        default=0, ge=0, description="输出 Completion Token 数"
+    )
+    total_tokens: int = Field(default=0, ge=0, description="总消耗 Token 数")
+    prompt_cache_hit_tokens: int = Field(
+        default=0, ge=0, description="Prompt 前缀缓存命中 Token 数"
+    )
+    prompt_cache_miss_tokens: int = Field(
+        default=0, ge=0, description="Prompt 前缀缓存未命中 Token 数"
+    )
+
+    @field_validator(
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "prompt_cache_hit_tokens",
+        "prompt_cache_miss_tokens",
+        mode="before",
+    )
+    @classmethod
+    def _validate_token_counts(cls, v: Any, info: Any) -> int:
+        return _validate_strict_non_neg_int(v, str(info.field_name))
+
+
+class AuditExecutionTrace(BaseModel):
+    """单次报销单审核端到端可观测性追踪契约（不可变）"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    result: AuditResult
+    steps_executed: int = Field(
+        ..., ge=1, le=4, description="单张报销单实际执行步数（硬上限 ≤ 4）"
+    )
+    llm_called: StrictBool = Field(
+        ..., description="本单审查是否实际发起了大模型调用"
+    )
+    latency_ms: float = Field(..., ge=0.0, description="端到端审核耗时（毫秒）")
+    llm_usage: LLMUsage | None = Field(
+        default=None, description="大模型调用 Token 与缓存用量（未调用或无返回时为 None）"
+    )
+
+    @field_validator("steps_executed", mode="before")
+    @classmethod
+    def _reject_bool_trace_steps(cls, v: Any) -> Any:
+        if isinstance(v, bool):
+            raise ValueError("steps_executed 不能为布尔值")  # noqa: TRY004
+        return v
+
+    @field_validator("latency_ms", mode="before")
+    @classmethod
+    def _validate_trace_latency(cls, v: Any) -> float:
+        return _validate_strict_non_neg_float(v, "latency_ms")
+
+
 class RuleCViolation(BaseModel):
     """Rule C 大模型识别的单条违规命中项"""
 
@@ -322,6 +403,15 @@ class AuditDecisionLogEntry(BaseModel):
     steps_executed: int = Field(
         ..., ge=1, le=4, description="单张报销单实际执行步数（硬上限 ≤ 4）"
     )
+    latency_ms: float | None = Field(
+        default=None,
+        ge=0.0,
+        description="单次审核端到端耗时（毫秒，历史日志缺省为 None）",
+    )
+    llm_usage: LLMUsage | None = Field(
+        default=None,
+        description="大模型调用 Token 用量统计（未调用或历史日志缺省为 None）",
+    )
     processed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     logged_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
@@ -341,6 +431,13 @@ class AuditDecisionLogEntry(BaseModel):
         if isinstance(v, bool):
             raise ValueError("steps_executed 不能为布尔值")  # noqa: TRY004
         return v
+
+    @field_validator("latency_ms", mode="before")
+    @classmethod
+    def _validate_optional_latency(cls, v: Any) -> float | None:
+        if v is None:
+            return None
+        return _validate_strict_non_neg_float(v, "latency_ms")
 
     @field_validator("processed_at", "logged_at", mode="before")
     @classmethod

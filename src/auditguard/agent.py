@@ -15,9 +15,12 @@ import json
 import math
 import os
 import re
+import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -34,8 +37,10 @@ from auditguard.rules import (
 )
 from auditguard.schemas import (
     Alert,
+    AuditExecutionTrace,
     AuditResult,
     ExpenseClaim,
+    LLMUsage,
     RuleCReviewOutput,
 )
 
@@ -46,9 +51,13 @@ __all__ = [
     "MAX_AUDIT_STEPS",
     "MAX_CLAIM_FIELD_LENGTH",
     "MAX_LLM_RESPONSE_BYTES",
+    "MAX_LLM_RETRIES",
+    "MAX_RETRY_DELAY_SECONDS",
+    "RETRYABLE_HTTP_STATUS_CODES",
     "AuditAgent",
     "DuplicateJSONKeyError",
     "LLMClient",
+    "LLMCompletion",
     "LLMConfigError",
     "LLMError",
     "LLMHTTPError",
@@ -69,6 +78,9 @@ MAX_AUDIT_STEPS = 4
 DEFAULT_CONFIDENCE_THRESHOLD = 0.80
 MAX_CLAIM_FIELD_LENGTH = 2000
 MAX_LLM_RESPONSE_BYTES = 1_048_576  # 1 MiB 响应体硬上限
+MAX_LLM_RETRIES = 5
+MAX_RETRY_DELAY_SECONDS = 5.0
+RETRYABLE_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 _LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -322,16 +334,46 @@ class LLMClient(Protocol):
         *,
         system_prompt: str,
         user_prompt: str,
-        timeout_seconds: float = 15.0,
+        timeout_seconds: float | None = None,
     ) -> str:
         """执行单轮 JSON 结构化补全并返回模型原始文本内容"""
         ...
+
+
+@dataclass(frozen=True)
+class LLMCompletion:
+    """大模型单次 JSON 补全输出及其可选 Token/缓存用量元数据"""
+
+    content: str
+    usage: LLMUsage | None = None
+
+
+def _read_optional_non_neg_int(mapping: dict[str, Any], key: str) -> int | None:
+    """从字典安全读取可选非负整数：键不存在或值为 None 返回 None；其余非法类型/负数抛 ValueError"""
+    if key not in mapping or mapping[key] is None:
+        return None
+    val = mapping[key]
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"invalid_usage_int:{key}")
+    return val
+
+
+def _validate_timeout_seconds(value: Any) -> float:
+    """严格校验显式超时：非 bool、有限数值且 > 0，否则抛 LLMConfigError"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise LLMConfigError("invalid_timeout_type")
+    val = float(value)
+    if math.isnan(val) or math.isinf(val) or val <= 0:
+        raise LLMConfigError("non_positive_or_non_finite_timeout")
+    return val
 
 
 def _parse_bool_env(raw: str | None, *, default: bool, env_name: str) -> bool:
     if raw is None:
         return default
     normalized = raw.strip().lower()
+    if not normalized:
+        return default
     if normalized in {"1", "true", "yes", "on"}:
         return True
     if normalized in {"0", "false", "no", "off"}:
@@ -374,6 +416,8 @@ def _validate_base_url(raw_url: str, *, allow_insecure_http: bool) -> str:
     hostname = (parts.hostname or "").lower()
     if not hostname:
         raise LLMConfigError("missing_base_url_host")
+    if parts.query or parts.fragment or "?" in cleaned or "#" in cleaned:
+        raise LLMConfigError("base_url_query_or_fragment_forbidden")
 
     if scheme == "https":
         return cleaned
@@ -393,6 +437,8 @@ class OpenAIConfig:
     timeout_seconds: float = 15.0
     use_json_mode: bool = True
     allow_insecure_http: bool = False
+    max_retries: int = 2
+    retry_base_delay_seconds: float = 0.5
 
     def __post_init__(self) -> None:
         if isinstance(self.timeout_seconds, bool) or not isinstance(
@@ -404,9 +450,33 @@ class OpenAIConfig:
             raise LLMConfigError("non_positive_or_non_finite_timeout")
         object.__setattr__(self, "timeout_seconds", timeout_val)
 
+        if not isinstance(self.model, str) or not self.model.strip():
+            raise LLMConfigError("invalid_model")
+        object.__setattr__(self, "model", self.model.strip())
+        if not isinstance(self.use_json_mode, bool):
+            raise LLMConfigError("invalid_use_json_mode_type")
+        if not isinstance(self.allow_insecure_http, bool):
+            raise LLMConfigError("invalid_allow_insecure_http_type")
+
+        if (
+            isinstance(self.max_retries, bool)
+            or not isinstance(self.max_retries, int)
+            or not (0 <= self.max_retries <= MAX_LLM_RETRIES)
+        ):
+            raise LLMConfigError("invalid_max_retries")
+
+        if isinstance(self.retry_base_delay_seconds, bool) or not isinstance(
+            self.retry_base_delay_seconds, (int, float)
+        ):
+            raise LLMConfigError("invalid_retry_base_delay_type")
+        delay_val = float(self.retry_base_delay_seconds)
+        if math.isnan(delay_val) or math.isinf(delay_val) or delay_val < 0.0:
+            raise LLMConfigError("negative_or_non_finite_retry_base_delay")
+        object.__setattr__(self, "retry_base_delay_seconds", delay_val)
+
         validated_url = _validate_base_url(
             self.base_url,
-            allow_insecure_http=bool(self.allow_insecure_http),
+            allow_insecure_http=self.allow_insecure_http,
         )
         object.__setattr__(self, "base_url", validated_url)
 
@@ -417,32 +487,45 @@ class OpenAIConfig:
             f"OpenAIConfig(api_key={masked_key!r}, base_url={safe_url!r}, "
             f"model={self.model!r}, timeout_seconds={self.timeout_seconds!r}, "
             f"use_json_mode={self.use_json_mode!r}, "
-            f"allow_insecure_http={self.allow_insecure_http!r})"
+            f"allow_insecure_http={self.allow_insecure_http!r}, "
+            f"max_retries={self.max_retries!r}, "
+            f"retry_base_delay_seconds={self.retry_base_delay_seconds!r})"
         )
 
     @classmethod
     def from_env(cls) -> OpenAIConfig:
-        api_key = (
-            os.getenv("AUDITGUARD_LLM_API_KEY")
-            or os.getenv("OPENAI_API_KEY")
-            or ""
-        ).strip()
+        def _env(name: str) -> str:
+            return (os.getenv(name) or "").strip()
+
+        api_key = _env("AUDITGUARD_LLM_API_KEY") or _env("OPENAI_API_KEY")
         base_url = (
-            os.getenv("AUDITGUARD_LLM_BASE_URL")
-            or os.getenv("OPENAI_BASE_URL")
+            _env("AUDITGUARD_LLM_BASE_URL")
+            or _env("OPENAI_BASE_URL")
             or "https://api.openai.com/v1"
-        ).strip()
+        )
         model = (
-            os.getenv("AUDITGUARD_LLM_MODEL")
-            or os.getenv("OPENAI_MODEL")
+            _env("AUDITGUARD_LLM_MODEL")
+            or _env("OPENAI_MODEL")
             or "gpt-4o-mini"
-        ).strip()
+        )
 
         timeout_raw = (os.getenv("AUDITGUARD_LLM_TIMEOUT") or "15.0").strip()
         try:
             timeout_val = float(timeout_raw)
         except ValueError:
             raise LLMConfigError("invalid_timeout_env") from None
+
+        retries_raw = (os.getenv("AUDITGUARD_LLM_MAX_RETRIES") or "2").strip()
+        try:
+            retries_val = int(retries_raw)
+        except ValueError:
+            raise LLMConfigError("invalid_max_retries_env") from None
+
+        delay_raw = (os.getenv("AUDITGUARD_LLM_RETRY_BASE_DELAY") or "0.5").strip()
+        try:
+            delay_val = float(delay_raw)
+        except ValueError:
+            raise LLMConfigError("invalid_retry_base_delay_env") from None
 
         use_json_mode = _parse_bool_env(
             os.getenv("AUDITGUARD_LLM_USE_JSON_MODE"),
@@ -461,6 +544,8 @@ class OpenAIConfig:
             timeout_seconds=timeout_val,
             use_json_mode=use_json_mode,
             allow_insecure_http=allow_insecure_http,
+            max_retries=retries_val,
+            retry_base_delay_seconds=delay_val,
         )
 
 
@@ -480,11 +565,22 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 class OpenAICompatibleClient:
-    """加固版 OpenAI 兼容客户端（禁重定向、限响应体 ≤ 1MB、主动关 Socket、切断异常链）"""
+    """加固版 OpenAI 兼容客户端（禁重定向、限响应体 ≤ 1MB、有界瞬时消抖重试、主动关句柄、切断异常链）"""
 
-    def __init__(self, config: OpenAIConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: OpenAIConfig | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if not callable(sleep_fn):
+            raise TypeError("sleep_fn 必须为可调用对象")
         self._config = config
+        self._sleep_fn = sleep_fn
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
+
+    @property
+    def config(self) -> OpenAIConfig | None:
+        return self._config
 
     def _resolve_config(self) -> OpenAIConfig:
         if self._config is not None:
@@ -510,19 +606,105 @@ class OpenAICompatibleClient:
             raise LLMResponseFormatError("empty_or_non_string_content")
         return content
 
-    def complete_json(
+    @staticmethod
+    def extract_usage(response_data: Any) -> LLMUsage | None:
+        """
+        无侵入提取响应体 usage 字段（异常或缺失时平滑降级返回 None，绝不阻断主审查流程）：
+        - 兼容 DeepSeek 顶层字段：prompt_cache_hit_tokens / prompt_cache_miss_tokens
+        - 兼容 OpenAI 标准嵌套字段：prompt_tokens_details.cached_tokens（自动推导未命中数）
+        """
+        if not isinstance(response_data, dict):
+            return None
+        raw_usage = response_data.get("usage")
+        if not isinstance(raw_usage, dict) or not raw_usage:
+            return None
+
+        try:
+            prompt_tokens = _read_optional_non_neg_int(raw_usage, "prompt_tokens")
+            completion_tokens = _read_optional_non_neg_int(
+                raw_usage, "completion_tokens"
+            )
+            if prompt_tokens is None or completion_tokens is None:
+                return None
+
+            raw_total = _read_optional_non_neg_int(raw_usage, "total_tokens")
+            total_tokens = (
+                raw_total
+                if raw_total is not None
+                else (prompt_tokens + completion_tokens)
+            )
+
+            ds_hit = _read_optional_non_neg_int(raw_usage, "prompt_cache_hit_tokens")
+            ds_miss = _read_optional_non_neg_int(raw_usage, "prompt_cache_miss_tokens")
+
+            oai_cached: int | None = None
+            if (
+                "prompt_tokens_details" in raw_usage
+                and raw_usage["prompt_tokens_details"] is not None
+            ):
+                details = raw_usage["prompt_tokens_details"]
+                if not isinstance(details, dict):
+                    return None
+                oai_cached = _read_optional_non_neg_int(details, "cached_tokens")
+
+            if raw_total is not None and raw_total < prompt_tokens + completion_tokens:
+                return None
+
+            if ds_hit is not None and ds_miss is not None:
+                if ds_hit + ds_miss != prompt_tokens:
+                    return None
+                cache_hit, cache_miss = ds_hit, ds_miss
+            elif ds_miss is not None:
+                if ds_miss > prompt_tokens:
+                    return None
+                cache_hit = prompt_tokens - ds_miss
+                cache_miss = ds_miss
+            else:
+                if ds_hit is not None and not (
+                    ds_hit == 0 and oai_cached is not None and oai_cached > 0
+                ):
+                    cache_hit = ds_hit
+                elif oai_cached is not None:
+                    cache_hit = oai_cached
+                else:
+                    cache_hit = 0
+                if cache_hit > prompt_tokens:
+                    return None
+                cache_miss = (
+                    prompt_tokens - cache_hit
+                    if (ds_hit is not None or oai_cached is not None)
+                    else 0
+                )
+            return LLMUsage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                prompt_cache_hit_tokens=cache_hit,
+                prompt_cache_miss_tokens=cache_miss,
+            )
+        except (ValidationError, ValueError, TypeError):
+            return None
+
+    @staticmethod
+    def _compute_backoff_delay(base_delay: float, attempt: int) -> float:
+        return min(MAX_RETRY_DELAY_SECONDS, base_delay * (2**attempt))
+
+    def complete_json_with_usage(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
-        timeout_seconds: float = 15.0,
-    ) -> str:
+        timeout_seconds: float | None = None,
+    ) -> LLMCompletion:
+        """执行 JSON 结构化补全（含针对瞬时基础设施故障的有界指数退避重试）并返回 LLMUsage"""
         cfg = self._resolve_config()
         if not cfg.api_key:
             raise LLMConfigError("missing_api_key")
 
         effective_timeout = (
-            timeout_seconds if timeout_seconds > 0 else cfg.timeout_seconds
+            cfg.timeout_seconds
+            if timeout_seconds is None
+            else _validate_timeout_seconds(timeout_seconds)
         )
         endpoint = f"{cfg.base_url.rstrip('/')}/chat/completions"
 
@@ -538,30 +720,62 @@ class OpenAICompatibleClient:
             payload["response_format"] = {"type": "json_object"}
 
         encoded_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        request = urllib.request.Request(
-            endpoint,
-            data=encoded_body,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {cfg.api_key}",
-            },
-            method="POST",
-        )
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {cfg.api_key}",
+        }
 
-        try:
-            with self._opener.open(request, timeout=effective_timeout) as resp:
-                raw_bytes = resp.read(MAX_LLM_RESPONSE_BYTES + 1)
-        except urllib.error.HTTPError as exc:
-            status_code = int(exc.code)
+        raw_bytes = b""
+        for attempt in range(cfg.max_retries + 1):
+            request = urllib.request.Request(
+                endpoint,
+                data=encoded_body,
+                headers=headers,
+                method="POST",
+            )
             try:
-                exc.close()
-            except OSError:
-                pass
-            raise LLMHTTPError(status_code) from None
-        except urllib.error.URLError as exc:
-            if isinstance(exc.reason, TimeoutError):
+                with self._opener.open(request, timeout=effective_timeout) as resp:
+                    raw_bytes = resp.read(MAX_LLM_RESPONSE_BYTES + 1)
+                break
+            except urllib.error.HTTPError as exc:
+                status_code = int(exc.code)
+                try:
+                    exc.close()
+                except OSError:
+                    pass
+                if (
+                    status_code in RETRYABLE_HTTP_STATUS_CODES
+                    and attempt < cfg.max_retries
+                ):
+                    self._sleep_fn(
+                        self._compute_backoff_delay(
+                            cfg.retry_base_delay_seconds, attempt
+                        )
+                    )
+                    continue
+                raise LLMHTTPError(status_code) from None
+            except TimeoutError:
+                if attempt < cfg.max_retries:
+                    self._sleep_fn(
+                        self._compute_backoff_delay(
+                            cfg.retry_base_delay_seconds, attempt
+                        )
+                    )
+                    continue
                 raise TimeoutError from None
-            raise ConnectionError("upstream_network_error") from None
+            except urllib.error.URLError as exc:
+                if isinstance(exc.reason, ssl.SSLError):
+                    raise ConnectionError("upstream_tls_error") from None
+                if attempt < cfg.max_retries:
+                    self._sleep_fn(
+                        self._compute_backoff_delay(
+                            cfg.retry_base_delay_seconds, attempt
+                        )
+                    )
+                    continue
+                if isinstance(exc.reason, TimeoutError):
+                    raise TimeoutError from None
+                raise ConnectionError("upstream_network_error") from None
 
         if len(raw_bytes) > MAX_LLM_RESPONSE_BYTES:
             raise LLMResponseFormatError("response_exceeds_max_bytes")
@@ -572,7 +786,22 @@ class OpenAICompatibleClient:
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise LLMResponseFormatError("invalid_http_json_body") from None
 
-        return self.extract_message_content(parsed_resp)
+        content = self.extract_message_content(parsed_resp)
+        usage = self.extract_usage(parsed_resp)
+        return LLMCompletion(content=content, usage=usage)
+
+    def complete_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        timeout_seconds: float | None = None,
+    ) -> str:
+        return self.complete_json_with_usage(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            timeout_seconds=timeout_seconds,
+        ).content
 
 
 # ──────────────────────────────────────────────
@@ -616,18 +845,18 @@ def _find_oversized_claim_field(claim: ExpenseClaim) -> tuple[str, int] | None:
     return None
 
 
-def check_rule_c(
+def _check_rule_c_with_usage(
     claim: ExpenseClaim,
     *,
     policy: PolicyDocument | None,
     llm_client: LLMClient,
     system_prompt: str | None = None,
     confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
-    timeout_seconds: float = 15.0,
-) -> tuple[tuple[Alert, ...], bool]:
+    timeout_seconds: float | None = None,
+) -> tuple[tuple[Alert, ...], bool, LLMUsage | None]:
     """
-    执行单次（无循环重试）Rule C 大模型语义审查。
-    返回: (alerts_tuple, llm_called)
+    执行单次（无循环重试）Rule C 大模型语义审查并附带可选 LLMUsage。
+    返回: (alerts_tuple, llm_called, llm_usage)
     """
     validated_threshold = _validate_confidence_threshold(confidence_threshold)
 
@@ -641,6 +870,7 @@ def check_rule_c(
                 ),
             ),
             False,
+            None,
         )
 
     oversized = _find_oversized_claim_field(claim)
@@ -658,6 +888,7 @@ def check_rule_c(
                 ),
             ),
             False,
+            None,
         )
 
     effective_system_prompt = (
@@ -665,12 +896,47 @@ def check_rule_c(
     )
     user_prompt = build_user_prompt(claim)
 
-    try:
-        raw_output = llm_client.complete_json(
-            system_prompt=effective_system_prompt,
-            user_prompt=user_prompt,
-            timeout_seconds=timeout_seconds,
+    explicit_timeout = (
+        None if timeout_seconds is None else _validate_timeout_seconds(timeout_seconds)
+    )
+    if explicit_timeout is not None or isinstance(llm_client, OpenAICompatibleClient):
+        timeout_seconds = explicit_timeout
+    else:
+        client_cfg = getattr(llm_client, "config", None)
+        cfg_timeout = getattr(client_cfg, "timeout_seconds", None)
+        timeout_seconds = (
+            float(cfg_timeout)
+            if isinstance(cfg_timeout, (int, float))
+            and not isinstance(cfg_timeout, bool)
+            and math.isfinite(cfg_timeout)
+            and cfg_timeout > 0
+            else 15.0
         )
+
+    llm_usage: LLMUsage | None = None
+    with_usage_fn = getattr(llm_client, "complete_json_with_usage", None)
+    try:
+        if callable(with_usage_fn):
+            completion = with_usage_fn(
+                system_prompt=effective_system_prompt,
+                user_prompt=user_prompt,
+                timeout_seconds=timeout_seconds,
+            )
+            if isinstance(completion, LLMCompletion):
+                raw_output = completion.content
+                llm_usage = completion.usage
+            else:
+                raw_output = getattr(completion, "content", completion)
+                candidate_usage = getattr(completion, "usage", None)
+                llm_usage = (
+                    candidate_usage if isinstance(candidate_usage, LLMUsage) else None
+                )
+        else:
+            raw_output = llm_client.complete_json(
+                system_prompt=effective_system_prompt,
+                user_prompt=user_prompt,
+                timeout_seconds=timeout_seconds,
+            )
     except Exception as exc:  # noqa: BLE001 (Fail-Safe 兜底任意客户端/Mock 异常防崩溃)
         safe_error = _sanitize_llm_error(exc)
         return (
@@ -682,6 +948,7 @@ def check_rule_c(
                 ),
             ),
             True,
+            None,
         )
 
     if not isinstance(raw_output, str) or not raw_output.strip():
@@ -694,6 +961,7 @@ def check_rule_c(
                 ),
             ),
             True,
+            llm_usage,
         )
 
     cleaned_json = _strip_optional_code_fence(raw_output)
@@ -715,6 +983,7 @@ def check_rule_c(
                 ),
             ),
             True,
+            llm_usage,
         )
 
     if review.is_compliant and len(review.violations) > 0:
@@ -727,6 +996,7 @@ def check_rule_c(
                 ),
             ),
             True,
+            llm_usage,
         )
 
     if (not review.is_compliant) and len(review.violations) == 0:
@@ -739,6 +1009,7 @@ def check_rule_c(
                 ),
             ),
             True,
+            llm_usage,
         )
 
     if not review.is_compliant:
@@ -766,7 +1037,7 @@ def check_rule_c(
                         policy_ref=violation.policy_ref,
                     )
                 )
-        return (tuple(alerts), True)
+        return (tuple(alerts), True, llm_usage)
 
     if review.confidence < validated_threshold:
         return (
@@ -781,9 +1052,34 @@ def check_rule_c(
                 ),
             ),
             True,
+            llm_usage,
         )
 
-    return ((), True)
+    return ((), True, llm_usage)
+
+
+def check_rule_c(
+    claim: ExpenseClaim,
+    *,
+    policy: PolicyDocument | None,
+    llm_client: LLMClient,
+    system_prompt: str | None = None,
+    confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
+    timeout_seconds: float | None = None,
+) -> tuple[tuple[Alert, ...], bool]:
+    """
+    执行单次（无循环重试）Rule C 大模型语义审查。
+    返回: (alerts_tuple, llm_called)
+    """
+    alerts, llm_called, _ = _check_rule_c_with_usage(
+        claim,
+        policy=policy,
+        llm_client=llm_client,
+        system_prompt=system_prompt,
+        confidence_threshold=confidence_threshold,
+        timeout_seconds=timeout_seconds,
+    )
+    return (alerts, llm_called)
 
 
 # ──────────────────────────────────────────────
@@ -808,7 +1104,7 @@ class AuditAgent:
         policy: PolicyDocument | None = None,
         audit_logger: AuditLogger | None = None,
         confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
-        timeout_seconds: float = 15.0,
+        timeout_seconds: float | None = None,
         auto_pass_limits: AutoPassLimits | None = None,
         skip_llm_on_deterministic_alert: bool = False,
     ) -> None:
@@ -825,7 +1121,9 @@ class AuditAgent:
         self._llm_client: LLMClient = (
             llm_client if llm_client is not None else OpenAICompatibleClient()
         )
-        self._timeout_seconds = timeout_seconds
+        self._timeout_seconds: float | None = (
+            None if timeout_seconds is None else _validate_timeout_seconds(timeout_seconds)
+        )
         self._skip_llm_on_deterministic_alert = skip_llm_on_deterministic_alert
 
         if audit_logger is not None:
@@ -886,9 +1184,11 @@ class AuditAgent:
         steps_executed: int,
         llm_called: bool,
         employee_id: str | None,
-    ) -> AuditResult:
+        t_start: float,
+        llm_usage: LLMUsage | None = None,
+    ) -> AuditExecutionTrace:
         """
-        Step 4: 清洗孤立代理字符并追加写入 JSONL。
+        Step 4: 清洗孤立代理字符、记录端到端耗时与 Token 用量并追加写入 JSONL。
         捕获 (OSError, ValueError, TypeError) 执行 Fail-Closed 降级，绝不无痕放行或崩溃。
         """
         if not (1 <= steps_executed <= MAX_AUDIT_STEPS):
@@ -902,6 +1202,7 @@ class AuditAgent:
             if isinstance(employee_id, str) and employee_id.strip()
             else None
         )
+        latency_ms = max(0.0, (time.perf_counter() - t_start) * 1000.0)
 
         try:
             self._audit_logger.log_decision(
@@ -910,37 +1211,49 @@ class AuditAgent:
                 llm_called=llm_called,
                 policy_version=self.policy_version,
                 employee_id=safe_emp,
+                latency_ms=latency_ms,
+                llm_usage=llm_usage,
             )
-            return sanitized_result
+            final_res = sanitized_result
         except (OSError, ValueError, TypeError):
             fallback_alert = _make_fallback_alert(
                 sanitized_result.claim_id,
                 "审计日志写入或序列化失败，按 Fail-Closed 治理原则拦截转人工复核",
                 "SYSTEM_FALLBACK:AUDIT_LOG_ERROR",
             )
-            return AuditResult(
+            final_res = AuditResult(
                 status="NEEDS_HUMAN_REVIEW",
                 alerts=(*sanitized_result.alerts, fallback_alert),
                 claim_id=sanitized_result.claim_id,
                 processed_at=sanitized_result.processed_at,
             )
 
-    def audit(
+        return AuditExecutionTrace(
+            result=final_res,
+            steps_executed=steps_executed,
+            llm_called=llm_called,
+            latency_ms=latency_ms,
+            llm_usage=llm_usage,
+        )
+
+    def audit_with_trace(
         self,
-        raw_or_claim: ExpenseClaim | dict[str, Any] | Any,
+        raw_claim: ExpenseClaim | dict[str, Any] | Any,
         historical_claims: list[ExpenseClaim] | None = None,
-    ) -> AuditResult:
-        """执行完整四步合规预审，统一返回不可变的 AuditResult"""
+    ) -> AuditExecutionTrace:
+        """执行完整四步合规预审，返回含端到端耗时与 Token 用量的不可变 AuditExecutionTrace"""
+        t_start = time.perf_counter()
         steps = 0
         llm_called = False
+        llm_usage: LLMUsage | None = None
 
         # Step 1: Rule 0 入口清洗与契约校验
         steps += 1
-        if isinstance(raw_or_claim, ExpenseClaim):
-            claim = raw_or_claim
-        elif not isinstance(raw_or_claim, dict):
+        if isinstance(raw_claim, ExpenseClaim):
+            claim = raw_claim
+        elif not isinstance(raw_claim, dict):
             rule0_result = audit_raw_claim(
-                raw_or_claim,
+                raw_claim,
                 historical_claims,
                 limits=self._auto_pass_limits,
             )
@@ -950,13 +1263,15 @@ class AuditAgent:
                 steps_executed=steps,
                 llm_called=False,
                 employee_id=None,
+                t_start=t_start,
+                llm_usage=None,
             )
         else:
             try:
-                claim = ExpenseClaim.model_validate(raw_or_claim)
+                claim = ExpenseClaim.model_validate(raw_claim)
             except (ValidationError, ValueError, TypeError, ArithmeticError):
                 rule0_result = audit_raw_claim(
-                    raw_or_claim,
+                    raw_claim,
                     historical_claims,
                     limits=self._auto_pass_limits,
                 )
@@ -965,7 +1280,9 @@ class AuditAgent:
                     rule0_result,
                     steps_executed=steps,
                     llm_called=False,
-                    employee_id=_extract_safe_employee_id(raw_or_claim),
+                    employee_id=_extract_safe_employee_id(raw_claim),
+                    t_start=t_start,
+                    llm_usage=None,
                 )
 
         # Step 2: 确定性规则审查（Rule A + Rule B + 风险分级上限，全部委托 rules.py）
@@ -980,7 +1297,7 @@ class AuditAgent:
         # Step 3: Rule C 大模型语义审查
         if not (self._skip_llm_on_deterministic_alert and all_alerts):
             steps += 1
-            rule_c_alerts, llm_called = check_rule_c(
+            rule_c_alerts, llm_called, llm_usage = _check_rule_c_with_usage(
                 claim,
                 policy=self._policy,
                 llm_client=self._llm_client,
@@ -1005,4 +1322,17 @@ class AuditAgent:
             steps_executed=steps,
             llm_called=llm_called,
             employee_id=claim.employee_id,
+            t_start=t_start,
+            llm_usage=llm_usage,
         )
+
+    def audit(
+        self,
+        raw_or_claim: ExpenseClaim | dict[str, Any] | Any,
+        historical_claims: list[ExpenseClaim] | None = None,
+    ) -> AuditResult:
+        """执行完整四步合规预审，统一返回不可变的 AuditResult"""
+        return self.audit_with_trace(
+            raw_or_claim,
+            historical_claims=historical_claims,
+        ).result
