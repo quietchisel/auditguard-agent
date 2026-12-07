@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -333,7 +334,7 @@ class LLMClient(Protocol):
         *,
         system_prompt: str,
         user_prompt: str,
-        timeout_seconds: float = 15.0,
+        timeout_seconds: float | None = None,
     ) -> str:
         """执行单轮 JSON 结构化补全并返回模型原始文本内容"""
         ...
@@ -357,10 +358,22 @@ def _read_optional_non_neg_int(mapping: dict[str, Any], key: str) -> int | None:
     return val
 
 
+def _validate_timeout_seconds(value: Any) -> float:
+    """严格校验显式超时：非 bool、有限数值且 > 0，否则抛 LLMConfigError"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise LLMConfigError("invalid_timeout_type")
+    val = float(value)
+    if math.isnan(val) or math.isinf(val) or val <= 0:
+        raise LLMConfigError("non_positive_or_non_finite_timeout")
+    return val
+
+
 def _parse_bool_env(raw: str | None, *, default: bool, env_name: str) -> bool:
     if raw is None:
         return default
     normalized = raw.strip().lower()
+    if not normalized:
+        return default
     if normalized in {"1", "true", "yes", "on"}:
         return True
     if normalized in {"0", "false", "no", "off"}:
@@ -403,6 +416,8 @@ def _validate_base_url(raw_url: str, *, allow_insecure_http: bool) -> str:
     hostname = (parts.hostname or "").lower()
     if not hostname:
         raise LLMConfigError("missing_base_url_host")
+    if parts.query or parts.fragment or "?" in cleaned or "#" in cleaned:
+        raise LLMConfigError("base_url_query_or_fragment_forbidden")
 
     if scheme == "https":
         return cleaned
@@ -435,6 +450,14 @@ class OpenAIConfig:
             raise LLMConfigError("non_positive_or_non_finite_timeout")
         object.__setattr__(self, "timeout_seconds", timeout_val)
 
+        if not isinstance(self.model, str) or not self.model.strip():
+            raise LLMConfigError("invalid_model")
+        object.__setattr__(self, "model", self.model.strip())
+        if not isinstance(self.use_json_mode, bool):
+            raise LLMConfigError("invalid_use_json_mode_type")
+        if not isinstance(self.allow_insecure_http, bool):
+            raise LLMConfigError("invalid_allow_insecure_http_type")
+
         if (
             isinstance(self.max_retries, bool)
             or not isinstance(self.max_retries, int)
@@ -453,7 +476,7 @@ class OpenAIConfig:
 
         validated_url = _validate_base_url(
             self.base_url,
-            allow_insecure_http=bool(self.allow_insecure_http),
+            allow_insecure_http=self.allow_insecure_http,
         )
         object.__setattr__(self, "base_url", validated_url)
 
@@ -471,21 +494,20 @@ class OpenAIConfig:
 
     @classmethod
     def from_env(cls) -> OpenAIConfig:
-        api_key = (
-            os.getenv("AUDITGUARD_LLM_API_KEY")
-            or os.getenv("OPENAI_API_KEY")
-            or ""
-        ).strip()
+        def _env(name: str) -> str:
+            return (os.getenv(name) or "").strip()
+
+        api_key = _env("AUDITGUARD_LLM_API_KEY") or _env("OPENAI_API_KEY")
         base_url = (
-            os.getenv("AUDITGUARD_LLM_BASE_URL")
-            or os.getenv("OPENAI_BASE_URL")
+            _env("AUDITGUARD_LLM_BASE_URL")
+            or _env("OPENAI_BASE_URL")
             or "https://api.openai.com/v1"
-        ).strip()
+        )
         model = (
-            os.getenv("AUDITGUARD_LLM_MODEL")
-            or os.getenv("OPENAI_MODEL")
+            _env("AUDITGUARD_LLM_MODEL")
+            or _env("OPENAI_MODEL")
             or "gpt-4o-mini"
-        ).strip()
+        )
 
         timeout_raw = (os.getenv("AUDITGUARD_LLM_TIMEOUT") or "15.0").strip()
         try:
@@ -556,6 +578,10 @@ class OpenAICompatibleClient:
         self._sleep_fn = sleep_fn
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
+    @property
+    def config(self) -> OpenAIConfig | None:
+        return self._config
+
     def _resolve_config(self) -> OpenAIConfig:
         if self._config is not None:
             return self._config
@@ -621,27 +647,34 @@ class OpenAICompatibleClient:
                     return None
                 oai_cached = _read_optional_non_neg_int(details, "cached_tokens")
 
-            if ds_hit is not None:
-                cache_hit = ds_hit
-            elif oai_cached is not None:
-                cache_hit = oai_cached
-            else:
-                cache_hit = 0
-
-            if cache_hit > prompt_tokens:
+            if raw_total is not None and raw_total < prompt_tokens + completion_tokens:
                 return None
 
-            if ds_miss is not None:
+            if ds_hit is not None and ds_miss is not None:
+                if ds_hit + ds_miss != prompt_tokens:
+                    return None
+                cache_hit, cache_miss = ds_hit, ds_miss
+            elif ds_miss is not None:
                 if ds_miss > prompt_tokens:
                     return None
-                if ds_hit is not None and (cache_hit + ds_miss > prompt_tokens):
-                    return None
+                cache_hit = prompt_tokens - ds_miss
                 cache_miss = ds_miss
-            elif ds_hit is not None or oai_cached is not None:
-                cache_miss = prompt_tokens - cache_hit
             else:
-                cache_miss = 0
-
+                if ds_hit is not None and not (
+                    ds_hit == 0 and oai_cached is not None and oai_cached > 0
+                ):
+                    cache_hit = ds_hit
+                elif oai_cached is not None:
+                    cache_hit = oai_cached
+                else:
+                    cache_hit = 0
+                if cache_hit > prompt_tokens:
+                    return None
+                cache_miss = (
+                    prompt_tokens - cache_hit
+                    if (ds_hit is not None or oai_cached is not None)
+                    else 0
+                )
             return LLMUsage(
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
@@ -661,7 +694,7 @@ class OpenAICompatibleClient:
         *,
         system_prompt: str,
         user_prompt: str,
-        timeout_seconds: float = 15.0,
+        timeout_seconds: float | None = None,
     ) -> LLMCompletion:
         """执行 JSON 结构化补全（含针对瞬时基础设施故障的有界指数退避重试）并返回 LLMUsage"""
         cfg = self._resolve_config()
@@ -669,7 +702,9 @@ class OpenAICompatibleClient:
             raise LLMConfigError("missing_api_key")
 
         effective_timeout = (
-            timeout_seconds if timeout_seconds > 0 else cfg.timeout_seconds
+            cfg.timeout_seconds
+            if timeout_seconds is None
+            else _validate_timeout_seconds(timeout_seconds)
         )
         endpoint = f"{cfg.base_url.rstrip('/')}/chat/completions"
 
@@ -729,6 +764,8 @@ class OpenAICompatibleClient:
                     continue
                 raise TimeoutError from None
             except urllib.error.URLError as exc:
+                if isinstance(exc.reason, ssl.SSLError):
+                    raise ConnectionError("upstream_tls_error") from None
                 if attempt < cfg.max_retries:
                     self._sleep_fn(
                         self._compute_backoff_delay(
@@ -758,7 +795,7 @@ class OpenAICompatibleClient:
         *,
         system_prompt: str,
         user_prompt: str,
-        timeout_seconds: float = 15.0,
+        timeout_seconds: float | None = None,
     ) -> str:
         return self.complete_json_with_usage(
             system_prompt=system_prompt,
@@ -815,7 +852,7 @@ def _check_rule_c_with_usage(
     llm_client: LLMClient,
     system_prompt: str | None = None,
     confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
-    timeout_seconds: float = 15.0,
+    timeout_seconds: float | None = None,
 ) -> tuple[tuple[Alert, ...], bool, LLMUsage | None]:
     """
     执行单次（无循环重试）Rule C 大模型语义审查并附带可选 LLMUsage。
@@ -858,6 +895,23 @@ def _check_rule_c_with_usage(
         system_prompt if system_prompt is not None else build_system_prompt(policy)
     )
     user_prompt = build_user_prompt(claim)
+
+    explicit_timeout = (
+        None if timeout_seconds is None else _validate_timeout_seconds(timeout_seconds)
+    )
+    if explicit_timeout is not None or isinstance(llm_client, OpenAICompatibleClient):
+        timeout_seconds = explicit_timeout
+    else:
+        client_cfg = getattr(llm_client, "config", None)
+        cfg_timeout = getattr(client_cfg, "timeout_seconds", None)
+        timeout_seconds = (
+            float(cfg_timeout)
+            if isinstance(cfg_timeout, (int, float))
+            and not isinstance(cfg_timeout, bool)
+            and math.isfinite(cfg_timeout)
+            and cfg_timeout > 0
+            else 15.0
+        )
 
     llm_usage: LLMUsage | None = None
     with_usage_fn = getattr(llm_client, "complete_json_with_usage", None)
@@ -1011,7 +1065,7 @@ def check_rule_c(
     llm_client: LLMClient,
     system_prompt: str | None = None,
     confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
-    timeout_seconds: float = 15.0,
+    timeout_seconds: float | None = None,
 ) -> tuple[tuple[Alert, ...], bool]:
     """
     执行单次（无循环重试）Rule C 大模型语义审查。
@@ -1050,7 +1104,7 @@ class AuditAgent:
         policy: PolicyDocument | None = None,
         audit_logger: AuditLogger | None = None,
         confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
-        timeout_seconds: float = 15.0,
+        timeout_seconds: float | None = None,
         auto_pass_limits: AutoPassLimits | None = None,
         skip_llm_on_deterministic_alert: bool = False,
     ) -> None:
@@ -1067,7 +1121,9 @@ class AuditAgent:
         self._llm_client: LLMClient = (
             llm_client if llm_client is not None else OpenAICompatibleClient()
         )
-        self._timeout_seconds = timeout_seconds
+        self._timeout_seconds: float | None = (
+            None if timeout_seconds is None else _validate_timeout_seconds(timeout_seconds)
+        )
         self._skip_llm_on_deterministic_alert = skip_llm_on_deterministic_alert
 
         if audit_logger is not None:

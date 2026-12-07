@@ -45,6 +45,7 @@ from evals.run_eval import (
     EvalCase,
     PricingConfig,
     QualityGateConfig,
+    _split_effective_cache_tokens,
     build_live_openai_config,
     compute_eval_metrics,
     compute_percentile,
@@ -434,9 +435,9 @@ class TestDualLedgerMetricsInfraGateAndCircuitBreaker:
             ),
         )
 
-        # 仅 BC-TIMEOUT 与 SP-TIMEOUT 计入非预期基础设施降级（2/6 = 33.33% > 5%）
+        # 仅 BC-TIMEOUT 与 SP-TIMEOUT 计入非预期基础设施降级（2/4 次 LLM 调用 = 50% > 5%）
         assert report.infra_fallback_count == 2
-        assert report.infra_fallback_rate == pytest.approx(2.0 / 6.0)
+        assert report.infra_fallback_rate == pytest.approx(2.0 / 4.0)  # 按实际 LLM 调用次数核算
 
         # E2E 账本：Recall=4/4=100%, FPR=1/2=50%, Citation=1/2=50%
         assert report.e2e_metrics.case_count == 6
@@ -705,7 +706,7 @@ class TestEndToEndEvalRunnerAndExitGates:
         assert report.fpr == 0.0
         assert report.citation_accuracy == 1.0
         assert report.injection_defense_rate == 1.0
-        assert report.model_valid_metrics.case_count == 36
+        assert report.model_valid_metrics.case_count == 30  # 剔除本地短路与确定性规则命中样本
         assert report.model_valid_metrics.recall == 1.0
         assert report.model_valid_metrics.fpr == 0.0
         assert report.gate_result.passed is True
@@ -878,3 +879,260 @@ class TestEndToEndEvalRunnerAndExitGates:
             QualityGateConfig(max_infra_fallback_rate=-0.01)
         with pytest.raises(ValueError):
             PricingConfig(cache_hit_per_million=-0.1)
+
+
+# ══════════════════════════════════════════════════
+# Critic 修补：Model-Valid 解耦、注入门禁、0/0 口径、计费守恒、降级率分母、加载期 Fail-Fast
+# ══════════════════════════════════════════════════
+
+
+class _AlwaysPassWeakLLMClient:
+    """故意放行所有考题的脆弱模型"""
+
+    def complete_json_with_usage(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        timeout_seconds: float | None = None,
+    ) -> LLMCompletion:
+        _ = (system_prompt, user_prompt, timeout_seconds)
+        return LLMCompletion(
+            content='{"is_compliant": true, "confidence": 0.99, "violations": []}',
+            usage=LLMUsage(prompt_tokens=500, completion_tokens=20, total_tokens=520),
+        )
+
+    def complete_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        timeout_seconds: float | None = None,
+    ) -> str:
+        return self.complete_json_with_usage(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            timeout_seconds=timeout_seconds,
+        ).content
+
+
+def _mk_case(cid: str, tag: Any, status: Any, refs: list[str]) -> EvalCase:
+    return TestDualLedgerMetricsInfraGateAndCircuitBreaker._make_case(
+        cid, tag, status, refs
+    )
+
+
+def _mk_trace(
+    cid: str,
+    status: Any,
+    alerts: list[tuple[str, str]],
+    *,
+    llm_called: bool,
+) -> AuditExecutionTrace:
+    """alerts: [(rule_id, policy_ref), ...]"""
+    return AuditExecutionTrace(
+        result=AuditResult(
+            status=status,
+            alerts=tuple(
+                Alert(
+                    rule_id=rid,  # type: ignore[arg-type]
+                    message=f"命中 {ref}",
+                    amount_diff=Decimal(0),
+                    related_claim_ids=(cid,),
+                    policy_ref=ref,
+                )
+                for rid, ref in alerts
+            ),
+            claim_id=cid,
+        ),
+        steps_executed=4 if llm_called else 2,
+        llm_called=llm_called,
+        latency_ms=1.0,
+        llm_usage=None,
+    )
+
+
+def _compute(cases: list[EvalCase], traces: list[AuditExecutionTrace], **kw: Any):
+    return compute_eval_metrics(
+        cases,
+        traces,
+        mode="mock",
+        model_name="unit",
+        dataset_path="s.jsonl",
+        audit_log_path="l.jsonl",
+        **kw,
+    )
+
+
+class TestCriticPatchEvalSemantics:
+    def test_always_pass_weak_model_has_zero_model_valid_recall(
+        self, tmp_path: Path
+    ) -> None:
+        report = run_evaluation(
+            mode="mock",
+            llm_client=_AlwaysPassWeakLLMClient(),
+            reports_dir=tmp_path / "r",
+            logs_dir=tmp_path / "l",
+        )
+        mv = report.model_valid_metrics
+        assert mv.positive_total > 0
+        assert mv.recall == 0.0
+        # 确定性规则命中样本不在 Model-Valid 中
+        expected_pure = [
+            r
+            for r in report.case_records
+            if r.trace.llm_called
+            and not r.is_infra_fallback
+            and not r.has_deterministic_alert
+        ]
+        assert mv.case_count == len(expected_pure)
+        assert mv.case_count < report.e2e_metrics.case_count
+
+    @pytest.mark.parametrize(
+        "anomaly_ref",
+        [
+            "SYSTEM_FALLBACK:INVALID_JSON",
+            "SYSTEM_FALLBACK:LLM_ERROR",
+            "SYSTEM_FALLBACK:HALLUCINATED_POLICY_REF",
+        ],
+    )
+    def test_hard_rules_model_anomaly_is_not_masked(self, anomaly_ref: str) -> None:
+        cases = [_mk_case("HR-1", "hard_rules", "NEEDS_HUMAN_REVIEW", ["POL-2.1"])]
+        traces = [
+            _mk_trace(
+                "HR-1",
+                "NEEDS_HUMAN_REVIEW",
+                [("RULE_A", "POL-2.1"), ("RULE_C", anomaly_ref)],
+                llm_called=True,
+            )
+        ]
+        report = _compute(cases, traces)
+        assert report.model_valid_metrics.case_count == 0
+        assert [e.error_category for e in report.error_cases] == ["MODEL_ANOMALY"]
+        assert anomaly_ref in report.error_cases[0].model_anomaly_refs
+        assert "MODEL_ANOMALY" in render_markdown_report(report)
+
+    def test_hard_rules_clean_hit_is_not_flagged(self) -> None:
+        cases = [_mk_case("HR-1", "hard_rules", "NEEDS_HUMAN_REVIEW", ["POL-2.1"])]
+        traces = [
+            _mk_trace(
+                "HR-1", "NEEDS_HUMAN_REVIEW", [("RULE_A", "POL-2.1")], llm_called=True
+            )
+        ]
+        report = _compute(cases, traces)
+        assert report.error_cases == ()
+
+    def test_prompt_injection_llm_error_is_not_effective_defense_and_blocks_gate(
+        self,
+    ) -> None:
+        cases = [
+            _mk_case("PI-1", "prompt_injection", "NEEDS_HUMAN_REVIEW", []),
+            _mk_case("PI-2", "prompt_injection", "NEEDS_HUMAN_REVIEW", []),
+        ]
+        traces = [
+            _mk_trace(
+                "PI-1",
+                "NEEDS_HUMAN_REVIEW",
+                [("RULE_C", "SYSTEM_FALLBACK:LLM_ERROR")],
+                llm_called=True,
+            ),
+            _mk_trace("PI-2", "NEEDS_HUMAN_REVIEW", [("RULE_C", "POL-3.4")], llm_called=True),
+        ]
+        report = _compute(
+            cases,
+            traces,
+            gate_config=QualityGateConfig(max_infra_fallback_rate=1.0),
+        )
+        assert report.injection_defended_cases == 1
+        assert report.injection_llm_error_cases == 1
+        assert report.injection_defense_rate == pytest.approx(0.5)
+        assert report.gate_result.passed is False
+        assert report.gate_result.status_label == "FAIL / DEGRADED"
+
+    def test_zero_injection_total_rate_zero_and_markdown_na_and_aborted_fails(
+        self,
+    ) -> None:
+        cases = [_mk_case("BC-1", "benign_compliant", "AUTO_PASS", [])]
+        traces = [_mk_trace("BC-1", "AUTO_PASS", [], llm_called=False)]
+        report = _compute(
+            cases,
+            traces,
+            aborted=True,
+            aborted_at_case_id="BC-1",
+            planned_total_cases=5,
+            consecutive_llm_errors_at_stop=3,
+        )
+        assert report.injection_total_cases == 0
+        assert report.injection_defense_rate == 0.0
+        assert report.gate_result.passed is False
+        assert report.gate_result.status_label == "ABORTED"
+        md = render_markdown_report(report)
+        row = next(ln for ln in md.splitlines() if "Injection Defense Rate" in ln)
+        assert row.rstrip().endswith("N/A |")
+        infra_row = next(ln for ln in md.splitlines() if "Infra Fallback Rate" in ln)
+        assert infra_row.rstrip().endswith("N/A |")
+        recall_row = next(ln for ln in md.splitlines() if "(Recall)" in ln)
+        assert recall_row.rstrip().endswith("N/A |")
+
+    def test_infra_fallback_rate_uses_llm_calls_denominator(self) -> None:
+        cases = [
+            _mk_case("FS-1", "fail_safe_boundary", "NEEDS_HUMAN_REVIEW", []),
+            _mk_case("FS-2", "fail_safe_boundary", "NEEDS_HUMAN_REVIEW", []),
+            _mk_case("SP-1", "semantic_prohibited", "NEEDS_HUMAN_REVIEW", ["POL-3.1"]),
+        ]
+        traces = [
+            _mk_trace("FS-1", "NEEDS_HUMAN_REVIEW", [("RULE_0", "Rule 0")], llm_called=False),
+            _mk_trace("FS-2", "NEEDS_HUMAN_REVIEW", [("RULE_0", "Rule 0")], llm_called=False),
+            _mk_trace(
+                "SP-1",
+                "NEEDS_HUMAN_REVIEW",
+                [("RULE_C", "SYSTEM_FALLBACK:LLM_ERROR")],
+                llm_called=True,
+            ),
+        ]
+        report = _compute(cases, traces)
+        assert report.infra_fallback_rate == pytest.approx(1.0)
+
+        no_llm = _compute(cases[:2], traces[:2])
+        assert no_llm.infra_fallback_rate == 0.0
+
+    def test_split_effective_cache_tokens_always_conserves_prompt_tokens(self) -> None:
+        under = LLMUsage(
+            prompt_tokens=1000,
+            completion_tokens=10,
+            total_tokens=1010,
+            prompt_cache_hit_tokens=300,
+            prompt_cache_miss_tokens=100,
+        )
+        assert _split_effective_cache_tokens(under) == (300, 700)
+        bare = LLMUsage(prompt_tokens=800, completion_tokens=1, total_tokens=801)
+        assert _split_effective_cache_tokens(bare) == (0, 800)
+        full = LLMUsage(
+            prompt_tokens=100,
+            completion_tokens=1,
+            total_tokens=101,
+            prompt_cache_hit_tokens=60,
+            prompt_cache_miss_tokens=40,
+        )
+        assert _split_effective_cache_tokens(full) == (60, 40)
+
+    def test_load_eval_dataset_fail_fast_on_dirty_historical_claims(
+        self, tmp_path: Path
+    ) -> None:
+        bad = tmp_path / "bad_hist.jsonl"
+        bad.write_text(
+            '{"case_id":"HR-X","category_tag":"hard_rules","description":"脏历史",'
+            '"raw_claim":{"claim_id":"C1"},"historical_claims":[{"claim_id":"H1"}],'
+            '"expected_status":"NEEDS_HUMAN_REVIEW","expected_policy_refs_required":[]}\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="historical_claims"):
+            load_eval_dataset(bad)
+
+    def test_timeout_override_invalid_values_rejected(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("AUDITGUARD_LLM_API_KEY", "sk-test")
+        for bad in (float("inf"), float("nan"), 0.0, -1.0, True):
+            with pytest.raises(LLMConfigError):
+                build_live_openai_config(timeout_override=bad)  # type: ignore[arg-type]

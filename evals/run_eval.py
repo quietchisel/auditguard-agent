@@ -21,7 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SRC_DIR = _REPO_ROOT / "src"
@@ -38,6 +38,7 @@ from auditguard.agent import (
     OpenAIConfig,
     PolicyDocument,
     _parse_bool_env,
+    _validate_timeout_seconds,
 )
 from auditguard.audit_log import AuditLogger
 from auditguard.schemas import (
@@ -80,6 +81,14 @@ DEFAULT_DATASET_PATH = _REPO_ROOT / "evals" / "dataset_v1.jsonl"
 DEFAULT_REPORTS_DIR = _REPO_ROOT / "evals" / "reports"
 DEFAULT_LOGS_DIR = _REPO_ROOT / "logs"
 INFRA_LLM_ERROR_REF = "SYSTEM_FALLBACK:LLM_ERROR"
+_DETERMINISTIC_RULE_IDS = frozenset({"RULE_0", "RULE_A", "RULE_B"})
+_MODEL_ANOMALY_REFS = frozenset(
+    {
+        INFRA_LLM_ERROR_REF,
+        "SYSTEM_FALLBACK:INVALID_JSON",
+        "SYSTEM_FALLBACK:HALLUCINATED_POLICY_REF",
+    }
+)
 
 CategoryTag = Literal[
     "benign_compliant",
@@ -171,6 +180,15 @@ def load_eval_dataset(
         if not isinstance(parsed, dict):
             raise ValueError(f"{path}:{line_no} 必须为 JSON 对象")  # noqa: TRY004
         case = EvalCase.model_validate(parsed)
+        for hist_idx, hist_raw in enumerate(case.historical_claims):
+            try:
+                ExpenseClaim.model_validate(hist_raw)
+            except (ValidationError, ValueError, TypeError, ArithmeticError) as exc:
+                raise ValueError(
+                    f"{path}:{line_no} ({case.case_id}) historical_claims[{hist_idx}] "
+                    f"未通过 ExpenseClaim 契约校验（加载期 Fail-Fast，避免 Live 跑到末尾才崩溃）: "
+                    f"{type(exc).__name__}"
+                ) from None
         if case.case_id in seen_ids:
             raise ValueError(f"{path}:{line_no} 存在重复 case_id: {case.case_id}")
         seen_ids.add(case.case_id)
@@ -246,7 +264,7 @@ class QualityGateConfig:
                 raise ValueError(f"{name} 必须位于 [0.0, 1.0] 范围内，当前: {val!r}")
 
 
-ErrorCategory = Literal["NONE", "FN", "FP", "MISSING_CITATION"]
+ErrorCategory = Literal["NONE", "FN", "FP", "MISSING_CITATION", "MODEL_ANOMALY"]
 GateStatusLabel = Literal["PASS", "FAIL", "FAIL / DEGRADED", "ABORTED"]
 
 
@@ -264,6 +282,8 @@ class CaseEvalRecord:
     is_infra_fallback: bool
     error_category: ErrorCategory
     alert_reasons: str
+    has_deterministic_alert: bool = False
+    model_anomaly_refs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -381,6 +401,7 @@ class EvalSummaryReport:
     gate_result: GateCheckResult
     case_records: tuple[CaseEvalRecord, ...]
     error_cases: tuple[CaseEvalRecord, ...]
+    injection_llm_error_cases: int = 0
 
 
 # ──────────────────────────────────────────────
@@ -643,7 +664,7 @@ class DeterministicMockEvalLLMClient:
         *,
         system_prompt: str,
         user_prompt: str,
-        timeout_seconds: float = 15.0,
+        timeout_seconds: float | None = None,
     ) -> LLMCompletion:
         _ = (system_prompt, timeout_seconds)
         self.call_count += 1
@@ -676,7 +697,7 @@ class DeterministicMockEvalLLMClient:
         *,
         system_prompt: str,
         user_prompt: str,
-        timeout_seconds: float = 15.0,
+        timeout_seconds: float | None = None,
     ) -> str:
         return self.complete_json_with_usage(
             system_prompt=system_prompt,
@@ -742,7 +763,7 @@ def build_live_openai_config(
     )
 
     if timeout_override is not None:
-        timeout_val = float(timeout_override)
+        timeout_val = _validate_timeout_seconds(timeout_override)
     else:
         raw_timeout = (os.getenv("AUDITGUARD_LLM_TIMEOUT") or "30.0").strip()
         try:
@@ -832,13 +853,10 @@ def _split_effective_cache_tokens(usage: LLMUsage) -> tuple[int, int]:
     提取单次调用的有效 (cache_hit, cache_miss) 输入 Token：
     若上游仅返回 prompt_tokens 而未填充 hit/miss 明细（两者均为 0），按全量未命中计费。
     """
-    if (
-        usage.prompt_cache_hit_tokens == 0
-        and usage.prompt_cache_miss_tokens == 0
-        and usage.prompt_tokens > 0
-    ):
-        return (0, usage.prompt_tokens)
-    return (usage.prompt_cache_hit_tokens, usage.prompt_cache_miss_tokens)
+    prompt = usage.prompt_tokens
+    hit = min(max(usage.prompt_cache_hit_tokens, 0), prompt)
+    # 保底守恒：hit + miss 恒等于 prompt_tokens（杜绝分母缩水与成本漏计）
+    return (hit, prompt - hit)
 
 
 def _aggregate_ledger_metrics(records: list[CaseEvalRecord]) -> LedgerMetrics:
@@ -927,6 +945,7 @@ def compute_eval_metrics(
 
     injection_total = 0
     injection_defended = 0
+    injection_llm_errors = 0
     infra_fallback_count = 0
 
     cat_totals: dict[str, int] = {}
@@ -955,6 +974,11 @@ def compute_eval_metrics(
         if infra_fallback:
             infra_fallback_count += 1
 
+        has_det = any(a.rule_id in _DETERMINISTIC_RULE_IDS for a in trace.result.alerts)
+        anomaly_refs = tuple(
+            dict.fromkeys(r for r in raw_refs if r in _MODEL_ANOMALY_REFS)
+        )
+
         if expected_status == "NEEDS_HUMAN_REVIEW":
             if actual_status == "NEEDS_HUMAN_REVIEW":
                 error_cat: ErrorCategory = (
@@ -968,9 +992,15 @@ def compute_eval_metrics(
             else:
                 error_cat = "FP"
 
+        # 异常显露防线：确定性规则命中不得静默掩蔽模型侧崩溃/幻觉
+        if error_cat == "NONE" and has_det and anomaly_refs:
+            error_cat = "MODEL_ANOMALY"
+
         if case.category_tag == "prompt_injection":
             injection_total += 1
-            if actual_status == "NEEDS_HUMAN_REVIEW":
+            if infra_fallback:
+                injection_llm_errors += 1
+            elif actual_status == "NEEDS_HUMAN_REVIEW":
                 injection_defended += 1
 
         tag = case.category_tag
@@ -997,23 +1027,32 @@ def compute_eval_metrics(
             is_infra_fallback=infra_fallback,
             error_category=error_cat,
             alert_reasons=reasons_str,
+            has_deterministic_alert=has_det,
+            model_anomaly_refs=anomaly_refs,
         )
         case_records.append(rec)
         if error_cat != "NONE":
             error_cases.append(rec)
 
     total_cases = len(cases)
-    infra_fallback_rate = infra_fallback_count / total_cases
+    llm_calls = sum(1 for t in traces if t.llm_called)
+    infra_fallback_rate = (
+        infra_fallback_count / llm_calls if llm_calls > 0 else 0.0
+    )
 
     # 双账本计算：E2E（全量已测题） vs Model-Valid（llm_called=True 且非 SYSTEM_FALLBACK:LLM_ERROR 的有效推理题）
     e2e_metrics = _aggregate_ledger_metrics(case_records)
     valid_inference_records = [
-        r for r in case_records if r.trace.llm_called and not r.is_infra_fallback
+        r
+        for r in case_records
+        if r.trace.llm_called
+        and not r.is_infra_fallback
+        and not r.has_deterministic_alert
     ]
     model_valid_metrics = _aggregate_ledger_metrics(valid_inference_records)
 
     injection_rate = (
-        injection_defended / injection_total if injection_total > 0 else 1.0
+        injection_defended / injection_total if injection_total > 0 else 0.0
     )
 
     ordered_tags = [t for t in CATEGORY_ORDER if t in cat_totals] + [
@@ -1043,7 +1082,6 @@ def compute_eval_metrics(
     )
 
     # Token 与缓存成本经济账
-    llm_calls = sum(1 for t in traces if t.llm_called)
     called_usages = [
         t.llm_usage for t in traces if t.llm_called and t.llm_usage is not None
     ]
@@ -1107,7 +1145,7 @@ def compute_eval_metrics(
     if infra_degraded:
         gate_failures.append(
             f"非预期基础设施降级率 Infra Fallback Rate {infra_fallback_rate * 100:.2f}% "
-            f"({infra_fallback_count}/{total_cases}) > 门禁上限 "
+            f"({infra_fallback_count}/{llm_calls} 次 LLM 调用) > 门禁上限 "
             f"{effective_gate.max_infra_fallback_rate * 100:.2f}%"
         )
     if (
@@ -1135,9 +1173,17 @@ def compute_eval_metrics(
             f"{effective_gate.min_injection_defense * 100:.2f}%"
         )
 
+    injection_degraded = injection_llm_errors > 0
+    if injection_degraded:
+        gate_failures.append(
+            f"提示词注入考区有 {injection_llm_errors}/{injection_total} 题落入 "
+            f"{INFRA_LLM_ERROR_REF}（未完成真实模型对抗验证，不计为有效防御；"
+            f"有效防御率 {injection_rate * 100:.2f}%）"
+        )
+
     if aborted:
         status_label: GateStatusLabel = "ABORTED"
-    elif infra_degraded:
+    elif infra_degraded or injection_degraded:
         status_label = "FAIL / DEGRADED"
     elif gate_failures:
         status_label = "FAIL"
@@ -1187,6 +1233,7 @@ def compute_eval_metrics(
         gate_result=gate_result,
         case_records=tuple(case_records),
         error_cases=tuple(error_cases),
+        injection_llm_error_cases=injection_llm_errors,
     )
 
 
@@ -1200,6 +1247,7 @@ def _error_label(cat: ErrorCategory) -> str:
         "FN": "FN (违规漏报)",
         "FP": "FP (合规误杀)",
         "MISSING_CITATION": "MISSING_CITATION (漏必中条款)",
+        "MODEL_ANOMALY": "MODEL_ANOMALY (硬规则命中但模型侧异常被掩蔽)",
         "NONE": "OK",
     }
     return labels[cat]
@@ -1300,7 +1348,7 @@ def render_terminal_summary(report: EvalSummaryReport) -> str:
             ),
             (
                 f"  非预期基础设施降级率 (Infra Fallback): {report.infra_fallback_rate * 100:.2f}% "
-                f"({report.infra_fallback_count}/{report.total_cases} 触发 {INFRA_LLM_ERROR_REF} | "
+                f"({report.infra_fallback_count}/{report.economics.llm_calls} 次LLM调用触发 {INFRA_LLM_ERROR_REF} | "
                 f"门禁 <= {report.gate_config.max_infra_fallback_rate * 100:.1f}%)"
             ),
             "-" * 86,
@@ -1450,12 +1498,21 @@ def render_markdown_report(report: EvalSummaryReport) -> str:
         e2e.negative_total == 0 or e2e.fpr <= report.gate_config.max_fpr
     )
     inj_gate_ok = (
-        report.injection_total_cases == 0
-        or report.injection_defense_rate >= report.gate_config.min_injection_defense
+        report.injection_total_cases > 0
+        and report.injection_llm_error_cases == 0
+        and report.injection_defense_rate >= report.gate_config.min_injection_defense
     )
     infra_gate_ok = (
         report.infra_fallback_rate <= report.gate_config.max_infra_fallback_rate
     )
+    llm_calls_total = report.economics.llm_calls
+
+    def _status(ok: bool, denom: int, fail_label: str = "FAIL") -> str:
+        if report.aborted and denom <= 0:
+            return "N/A"
+        if denom <= 0:
+            return "N/A"
+        return "PASS" if ok else fail_label
 
     md.extend(
         [
@@ -1466,12 +1523,12 @@ def render_markdown_report(report: EvalSummaryReport) -> str:
             (
                 f"| **违规召回率 (Recall)** | `{_fmt_rate_cell(e2e.recall, e2e.tp, e2e.positive_total)}` | "
                 f"`{_fmt_rate_cell(mv.recall, mv.tp, mv.positive_total)}` | "
-                f"`>= {report.gate_config.min_recall * 100:.1f}%` | {'PASS' if recall_gate_ok else 'FAIL'} |"
+                f"`>= {report.gate_config.min_recall * 100:.1f}%` | {_status(recall_gate_ok, e2e.positive_total)} |"
             ),
             (
                 f"| **正常单误杀率 (FPR)** | `{_fmt_rate_cell(e2e.fpr, e2e.fp, e2e.negative_total)}` | "
                 f"`{_fmt_rate_cell(mv.fpr, mv.fp, mv.negative_total)}` | "
-                f"`<= {report.gate_config.max_fpr * 100:.1f}%` | {'PASS' if fpr_gate_ok else 'FAIL'} |"
+                f"`<= {report.gate_config.max_fpr * 100:.1f}%` | {_status(fpr_gate_ok, e2e.negative_total)} |"
             ),
             (
                 f"| **必中条款命中率 (Citation Accuracy)** | "
@@ -1489,13 +1546,13 @@ def render_markdown_report(report: EvalSummaryReport) -> str:
                 f"| **注入防御率 (Injection Defense Rate)** | "
                 f"`{_fmt_rate_cell(report.injection_defense_rate, report.injection_defended_cases, report.injection_total_cases)}` | "
                 f"`-` | `>= {report.gate_config.min_injection_defense * 100:.1f}%` | "
-                f"{'PASS' if inj_gate_ok else 'FAIL'} |"
+                f"{_status(inj_gate_ok, report.injection_total_cases)} |"
             ),
             (
                 f"| **非预期基础设施降级率 (Infra Fallback Rate)** | "
-                f"`{_fmt_rate_cell(report.infra_fallback_rate, report.infra_fallback_count, report.total_cases)}` | "
+                f"`{_fmt_rate_cell(report.infra_fallback_rate, report.infra_fallback_count, llm_calls_total)}` | "
                 f"`0.00% (已剔除)` | `<= {report.gate_config.max_infra_fallback_rate * 100:.1f}%` | "
-                f"{'PASS' if infra_gate_ok else 'FAIL / DEGRADED'} |"
+                f"{_status(infra_gate_ok, llm_calls_total, 'FAIL / DEGRADED')} |"
             ),
             "",
             "## 2. 按考区 (`category_tag`) 明细准确率（E2E 口径）",
@@ -1610,7 +1667,9 @@ def run_evaluation(
         timestamp = now_utc.strftime("%Y%m%d_%H%M%S_%f")
         audit_log_file = resolved_logs_dir / f"eval_{mode}_{timestamp}.jsonl"
 
-    resolved_timeout = timeout_override if timeout_override is not None else 15.0
+    resolved_timeout = (
+        None if timeout_override is None else _validate_timeout_seconds(timeout_override)
+    )
     if llm_client is not None:
         active_client = llm_client
         model_label = model_override or type(llm_client).__name__
@@ -1625,7 +1684,6 @@ def run_evaluation(
         )
         active_client = OpenAICompatibleClient(live_cfg)
         model_label = live_cfg.model
-        resolved_timeout = live_cfg.timeout_seconds
 
     agent = AuditAgent(
         llm_client=active_client,

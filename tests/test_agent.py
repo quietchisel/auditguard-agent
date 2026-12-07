@@ -317,21 +317,21 @@ class TestHardenedOpenAIClient:
         )
         assert opt_in_cfg.allow_insecure_http is True
 
-        # __repr__ 必须同时脱敏 api_key、URL userinfo 与 query 参数
+        # __repr__ 必须同时脱敏 api_key 与 URL userinfo（带 query/fragment 的 URL 已在构造期被拒绝）
         sensitive_cfg = OpenAIConfig(
             api_key="sk-secret-key-999",
-            base_url="https://svc_user:super_pass_123@llm.corp.com:8443/v1?api_key=leak_query_tok#frag_secret",
+            base_url="https://svc_user:super_pass_123@llm.corp.com:8443/v1",
         )
         rendered = repr(sensitive_cfg)
-        for secret in (
-            "sk-secret-key-999",
-            "svc_user",
-            "super_pass_123",
-            "leak_query_tok",
-            "frag_secret",
-        ):
+        for secret in ("sk-secret-key-999", "svc_user", "super_pass_123"):
             assert secret not in rendered
-        assert "***REDACTED***@llm.corp.com:8443/v1?***REDACTED***" in rendered
+        assert "***REDACTED***@llm.corp.com:8443/v1" in rendered
+        for bad_url in (
+            "https://llm.corp.com/v1?api_key=leak",
+            "https://llm.corp.com/v1#frag",
+        ):
+            with pytest.raises(LLMConfigError):
+                OpenAIConfig(api_key="sk", base_url=bad_url)
 
     def test_http_302_redirect_is_blocked_and_never_forwards_authorization_header(
         self, tmp_path: Path
@@ -1392,3 +1392,247 @@ class TestBoundedExponentialBackoffRetry:
         assert "TimeoutError" in trace.result.alerts[0].message
         assert trace.llm_called is True
         assert trace.llm_usage is None
+
+
+# ══════════════════════════════════════════════════
+# Critic 修补：超时优先级与校验、Token 守恒、环境变量空白回退、TLS 零重试
+# ══════════════════════════════════════════════════
+
+
+class _FakeHTTPResp:
+    def __init__(self, body: bytes) -> None:
+        self._body = body
+
+    def read(self, n: int = -1) -> bytes:
+        return self._body
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+class _FakeOpener:
+    def __init__(self, behaviors: list[Any]) -> None:
+        self.behaviors = list(behaviors)
+        self.timeouts: list[Any] = []
+
+    def open(self, request: Any, timeout: Any = None) -> Any:
+        self.timeouts.append(timeout)
+        item = self.behaviors.pop(0) if len(self.behaviors) > 1 else self.behaviors[0]
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+def _ok_body() -> bytes:
+    return json.dumps(
+        {
+            "choices": [{"message": {"content": '{"is_compliant": true}'}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+        }
+    ).encode()
+
+
+def _client_with(opener: _FakeOpener, **cfg_kw: Any) -> OpenAICompatibleClient:
+    client = OpenAICompatibleClient(
+        OpenAIConfig(api_key="sk-x", **cfg_kw), sleep_fn=lambda _s: None
+    )
+    client._opener = opener  # type: ignore[assignment]
+    return client
+
+
+class TestCriticPatchTimeoutPrecedenceAndValidation:
+    def test_env_timeout_60_not_shadowed_by_default(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("AUDITGUARD_LLM_API_KEY", "sk-x")
+        monkeypatch.setenv("AUDITGUARD_LLM_TIMEOUT", "60")
+        cfg = OpenAIConfig.from_env()
+        opener = _FakeOpener([_FakeHTTPResp(_ok_body())])
+        client = OpenAICompatibleClient(cfg)
+        client._opener = opener  # type: ignore[assignment]
+
+        client.complete_json(system_prompt="s", user_prompt="u")
+        assert opener.timeouts == [60.0]
+
+        client.complete_json(system_prompt="s", user_prompt="u", timeout_seconds=7)
+        assert opener.timeouts[-1] == 7.0
+
+    def test_agent_with_real_client_uses_config_timeout(self, tmp_path: Path) -> None:
+        opener = _FakeOpener([_FakeHTTPResp(_ok_body())])
+        client = _client_with(opener, timeout_seconds=45.0)
+        agent = AuditAgent(
+            llm_client=client,
+            policy=PolicyDocument.from_file(DEFAULT_POLICY_PATH),
+            audit_logger=AuditLogger(tmp_path / "a.jsonl"),
+        )
+        agent.audit(make_valid_raw_claim())
+        assert opener.timeouts == [45.0]
+
+    @pytest.mark.parametrize("bad", [float("inf"), float("nan"), 0, -3.0, True, "5"])
+    def test_invalid_timeout_rejected_everywhere(self, bad: Any, tmp_path: Path) -> None:
+        with pytest.raises(LLMConfigError):
+            AuditAgent(
+                llm_client=MockLLMClient(),
+                policy=PolicyDocument.from_file(DEFAULT_POLICY_PATH),
+                audit_logger=AuditLogger(tmp_path / "a.jsonl"),
+                timeout_seconds=bad,
+            )
+        policy = PolicyDocument.from_file(DEFAULT_POLICY_PATH)
+        claim = ExpenseClaim.model_validate(make_valid_raw_claim())
+        with pytest.raises(LLMConfigError):
+            check_rule_c(
+                claim, policy=policy, llm_client=MockLLMClient(), timeout_seconds=bad
+            )
+        client = _client_with(_FakeOpener([_FakeHTTPResp(_ok_body())]))
+        with pytest.raises(LLMConfigError):
+            client.complete_json(system_prompt="s", user_prompt="u", timeout_seconds=bad)
+        with pytest.raises(LLMConfigError):
+            client.complete_json_with_usage(
+                system_prompt="s", user_prompt="u", timeout_seconds=bad
+            )
+
+    def test_generic_client_timeout_resolution_chain(self, tmp_path: Path) -> None:
+        policy = PolicyDocument.from_file(DEFAULT_POLICY_PATH)
+        claim = ExpenseClaim.model_validate(make_valid_raw_claim())
+
+        plain = MockLLMClient()
+        check_rule_c(claim, policy=policy, llm_client=plain)
+        assert plain.calls[0]["timeout_seconds"] == 15.0
+
+        with_cfg = MockLLMClient()
+        with_cfg.config = OpenAIConfig(api_key="k", timeout_seconds=33.0)  # type: ignore[attr-defined]
+        check_rule_c(claim, policy=policy, llm_client=with_cfg)
+        assert with_cfg.calls[0]["timeout_seconds"] == 33.0
+
+        check_rule_c(claim, policy=policy, llm_client=with_cfg, timeout_seconds=9)
+        assert with_cfg.calls[1]["timeout_seconds"] == 9.0
+
+
+class TestCriticPatchExtractUsageConservation:
+    @staticmethod
+    def _usage(**u: Any) -> dict[str, Any]:
+        return {"choices": [], "usage": u}
+
+    def test_total_tokens_below_sum_rejected(self) -> None:
+        assert (
+            OpenAICompatibleClient.extract_usage(
+                self._usage(prompt_tokens=10, completion_tokens=5, total_tokens=14)
+            )
+            is None
+        )
+        ok = OpenAICompatibleClient.extract_usage(
+            self._usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+        )
+        assert ok is not None and ok.total_tokens == 15
+
+    def test_ds_hit_plus_miss_must_equal_prompt(self) -> None:
+        base = {"prompt_tokens": 100, "completion_tokens": 1}
+        assert (
+            OpenAICompatibleClient.extract_usage(
+                self._usage(**base, prompt_cache_hit_tokens=30, prompt_cache_miss_tokens=60)
+            )
+            is None
+        )
+        assert (
+            OpenAICompatibleClient.extract_usage(
+                self._usage(**base, prompt_cache_hit_tokens=30, prompt_cache_miss_tokens=80)
+            )
+            is None
+        )
+        ok = OpenAICompatibleClient.extract_usage(
+            self._usage(**base, prompt_cache_hit_tokens=30, prompt_cache_miss_tokens=70)
+        )
+        assert ok is not None
+        assert (ok.prompt_cache_hit_tokens, ok.prompt_cache_miss_tokens) == (30, 70)
+
+    def test_only_miss_derives_hit(self) -> None:
+        ok = OpenAICompatibleClient.extract_usage(
+            self._usage(prompt_tokens=100, completion_tokens=1, prompt_cache_miss_tokens=25)
+        )
+        assert ok is not None
+        assert (ok.prompt_cache_hit_tokens, ok.prompt_cache_miss_tokens) == (75, 25)
+        assert (
+            OpenAICompatibleClient.extract_usage(
+                self._usage(
+                    prompt_tokens=100, completion_tokens=1, prompt_cache_miss_tokens=101
+                )
+            )
+            is None
+        )
+
+    def test_gateway_hit_zero_prefers_positive_openai_cached_tokens(self) -> None:
+        ok = OpenAICompatibleClient.extract_usage(
+            self._usage(
+                prompt_tokens=100,
+                completion_tokens=1,
+                prompt_cache_hit_tokens=0,
+                prompt_tokens_details={"cached_tokens": 40},
+            )
+        )
+        assert ok is not None
+        assert (ok.prompt_cache_hit_tokens, ok.prompt_cache_miss_tokens) == (40, 60)
+
+        too_big = OpenAICompatibleClient.extract_usage(
+            self._usage(
+                prompt_tokens=100,
+                completion_tokens=1,
+                prompt_cache_hit_tokens=0,
+                prompt_tokens_details={"cached_tokens": 101},
+            )
+        )
+        assert too_big is None
+
+
+class TestCriticPatchConfigHardening:
+    def test_blank_env_does_not_truncate_fallback_chain(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("AUDITGUARD_LLM_API_KEY", "   ")
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-real")
+        monkeypatch.setenv("AUDITGUARD_LLM_BASE_URL", "  ")
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://fallback.example.com/v1")
+        monkeypatch.setenv("AUDITGUARD_LLM_MODEL", "\t")
+        monkeypatch.setenv("OPENAI_MODEL", "gpt-fallback")
+        monkeypatch.setenv("AUDITGUARD_LLM_USE_JSON_MODE", "")
+        monkeypatch.setenv("AUDITGUARD_LLM_ALLOW_INSECURE_HTTP", "   ")
+        cfg = OpenAIConfig.from_env()
+        assert cfg.api_key == "sk-real"
+        assert cfg.base_url == "https://fallback.example.com/v1"
+        assert cfg.model == "gpt-fallback"
+        assert cfg.use_json_mode is True
+        assert cfg.allow_insecure_http is False
+
+    def test_post_init_rejects_bad_model_flags_and_url_parts(self) -> None:
+        for model in ("", "   "):
+            with pytest.raises(LLMConfigError):
+                OpenAIConfig(api_key="k", model=model)
+        with pytest.raises(LLMConfigError):
+            OpenAIConfig(api_key="k", use_json_mode="yes")  # type: ignore[arg-type]
+        with pytest.raises(LLMConfigError):
+            OpenAIConfig(api_key="k", allow_insecure_http=1)  # type: ignore[arg-type]
+        for url in ("https://a.com/v1?x=1", "https://a.com/v1#f", "https://a.com/v1?"):
+            with pytest.raises(LLMConfigError):
+                OpenAIConfig(api_key="k", base_url=url)
+
+
+class TestCriticPatchTLSZeroRetry:
+    def test_ssl_error_raises_immediately_without_retry(self) -> None:
+        import ssl
+
+        opener = _FakeOpener(
+            [urllib.error.URLError(ssl.SSLCertVerificationError("bad cert"))]
+        )
+        client = _client_with(opener, max_retries=2)
+        with pytest.raises(ConnectionError, match="upstream_tls_error"):
+            client.complete_json(system_prompt="s", user_prompt="u")
+        assert len(opener.timeouts) == 1
+
+    def test_non_tls_url_error_still_retries(self) -> None:
+        opener = _FakeOpener([urllib.error.URLError(OSError("reset"))])
+        client = _client_with(opener, max_retries=2)
+        with pytest.raises(ConnectionError, match="upstream_network_error"):
+            client.complete_json(system_prompt="s", user_prompt="u")
+        assert len(opener.timeouts) == 3

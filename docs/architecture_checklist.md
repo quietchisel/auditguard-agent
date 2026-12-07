@@ -59,3 +59,7 @@
 2. **项目专属回归避坑库（活文档区）**：
    - 每次实测、跑批或红队审查暴露出新类型的领域暗坑后，仅将**不可违背的领域红线**追加记录到本节作为回归守卫（明确其仅为历史防线，绝非穷举清单）：
    - *(待按各项目实战持续追加，例如：金融金额计算严禁浮点误差、正则提取严禁误匹配嵌套附注等)*
+
+   - **[红线 1｜指标口径解耦]** 「纯模型口径」子集（Model-Valid）必须以 `llm_called ∧ ¬LLM_ERROR ∧ ¬确定性规则告警(RULE_0/A/B)` 定义，不得随 `skip_llm_on_deterministic_alert` 等短路开关漂移；确定性规则命中的样本上若模型侧出现 `INVALID_JSON` / `LLM_ERROR` / `HALLUCINATED_POLICY_REF`，必须在错题诊断表以 `MODEL_ANOMALY` 显式暴露，严禁被规则命中静默掩蔽；注入考区出现 `LLM_ERROR` 不得计为有效防御并必须阻断门禁。
+   - **[红线 2｜显式配置不得被默认值遮蔽 + 分母 0 不得假绿]** 所有 `timeout_seconds` 默认值一律为 `None`（显式值 → `config.timeout_seconds` → 兜底 15.0），非 `None` 入参统一严格校验（非 bool、有限、> 0）；凡分母为 0 的指标（Recall/FPR/注入防御/降级率）报告状态一律渲染 `N/A`，`[ABORTED]` 总门禁恒失败；降级率分母取实际 LLM 调用数，不得被本地短路题稀释。
+   - **[红线 3｜计费守恒与 Live 前置 Fail-Fast]** `usage` 必须满足 `total ≥ prompt + completion`、`hit + miss == prompt`（不守恒视为畸形返回 `None`），成本核算处保底 `hit + miss == prompt_tokens`；TLS/证书类 `ssl.SSLError` 为确定性安全故障，零重试立即失败；评测集 `historical_claims` 等脏数据必须在加载期校验，禁止 Live 跑到末尾才崩溃白烧 API 费；环境变量回退链必须逐项 `strip()` 后再 `or` 短路，空白值视为缺省。
