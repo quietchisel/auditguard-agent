@@ -3,6 +3,7 @@
 from auditguard.agent import (
     AuditAgent,
     LLMClient,
+    LLMCompletion,
     OpenAICompatibleClient,
     OpenAIConfig,
     PolicyDocument,
@@ -24,8 +25,10 @@ from auditguard.rules import (
 )
 from auditguard.schemas import (
     Alert,
+    AuditExecutionTrace,
     AuditResult,
     ExpenseClaim,
+    LLMUsage,
     RuleCReviewOutput,
     RuleCViolation,
 )
@@ -35,12 +38,15 @@ __all__ = [
     "Alert",
     "AuditAgent",
     "AuditDecisionLogEntry",
+    "AuditExecutionTrace",
     "AuditLogger",
     "AuditResult",
     "AutoPassLimits",
     "ExpenseClaim",
     "HumanOverrideRecord",
     "LLMClient",
+    "LLMCompletion",
+    "LLMUsage",
     "OpenAICompatibleClient",
     "OpenAIConfig",
     "PolicyDocument",

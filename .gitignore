@@ -9,6 +9,10 @@ venv/
 .env
 *.egg-info/
 *.jsonl
+!evals/*.jsonl
+
+# Evals temporary reports
+evals/reports/
 
 # VS Code
 .vscode/

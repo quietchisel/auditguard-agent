@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,8 +35,10 @@ from auditguard.rules import (
 )
 from auditguard.schemas import (
     Alert,
+    AuditExecutionTrace,
     AuditResult,
     ExpenseClaim,
+    LLMUsage,
     RuleCReviewOutput,
 )
 
@@ -49,6 +52,7 @@ __all__ = [
     "AuditAgent",
     "DuplicateJSONKeyError",
     "LLMClient",
+    "LLMCompletion",
     "LLMConfigError",
     "LLMError",
     "LLMHTTPError",
@@ -328,6 +332,24 @@ class LLMClient(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class LLMCompletion:
+    """大模型单次 JSON 补全输出及其可选 Token/缓存用量元数据"""
+
+    content: str
+    usage: LLMUsage | None = None
+
+
+def _read_optional_non_neg_int(mapping: dict[str, Any], key: str) -> int | None:
+    """从字典安全读取可选非负整数：键不存在或值为 None 返回 None；其余非法类型/负数抛 ValueError"""
+    if key not in mapping or mapping[key] is None:
+        return None
+    val = mapping[key]
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"invalid_usage_int:{key}")
+    return val
+
+
 def _parse_bool_env(raw: str | None, *, default: bool, env_name: str) -> bool:
     if raw is None:
         return default
@@ -510,13 +532,81 @@ class OpenAICompatibleClient:
             raise LLMResponseFormatError("empty_or_non_string_content")
         return content
 
-    def complete_json(
+    @staticmethod
+    def extract_usage(response_data: Any) -> LLMUsage | None:
+        """
+        无侵入提取响应体 usage 字段（异常或缺失时平滑降级返回 None，绝不阻断主审查流程）：
+        - 兼容 DeepSeek 顶层字段：prompt_cache_hit_tokens / prompt_cache_miss_tokens
+        - 兼容 OpenAI 标准嵌套字段：prompt_tokens_details.cached_tokens（自动推导未命中数）
+        """
+        if not isinstance(response_data, dict):
+            return None
+        raw_usage = response_data.get("usage")
+        if not isinstance(raw_usage, dict) or not raw_usage:
+            return None
+
+        try:
+            prompt_tokens = _read_optional_non_neg_int(raw_usage, "prompt_tokens")
+            completion_tokens = _read_optional_non_neg_int(
+                raw_usage, "completion_tokens"
+            )
+            if prompt_tokens is None or completion_tokens is None:
+                return None
+
+            raw_total = _read_optional_non_neg_int(raw_usage, "total_tokens")
+            total_tokens = (
+                raw_total
+                if raw_total is not None
+                else (prompt_tokens + completion_tokens)
+            )
+
+            ds_hit = _read_optional_non_neg_int(raw_usage, "prompt_cache_hit_tokens")
+            ds_miss = _read_optional_non_neg_int(raw_usage, "prompt_cache_miss_tokens")
+
+            oai_cached: int | None = None
+            if (
+                "prompt_tokens_details" in raw_usage
+                and raw_usage["prompt_tokens_details"] is not None
+            ):
+                details = raw_usage["prompt_tokens_details"]
+                if not isinstance(details, dict):
+                    return None
+                oai_cached = _read_optional_non_neg_int(details, "cached_tokens")
+
+            if ds_hit is not None:
+                cache_hit = ds_hit
+            elif oai_cached is not None:
+                cache_hit = oai_cached
+            else:
+                cache_hit = 0
+
+            if ds_miss is not None:
+                cache_miss = ds_miss
+            elif ds_hit is not None or oai_cached is not None:
+                if cache_hit > prompt_tokens:
+                    return None
+                cache_miss = prompt_tokens - cache_hit
+            else:
+                cache_miss = 0
+
+            return LLMUsage(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                prompt_cache_hit_tokens=cache_hit,
+                prompt_cache_miss_tokens=cache_miss,
+            )
+        except (ValidationError, ValueError, TypeError):
+            return None
+
+    def complete_json_with_usage(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
         timeout_seconds: float = 15.0,
-    ) -> str:
+    ) -> LLMCompletion:
+        """执行单轮 JSON 结构化补全，同时返回模型文本与无侵入解析的 LLMUsage"""
         cfg = self._resolve_config()
         if not cfg.api_key:
             raise LLMConfigError("missing_api_key")
@@ -572,7 +662,22 @@ class OpenAICompatibleClient:
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise LLMResponseFormatError("invalid_http_json_body") from None
 
-        return self.extract_message_content(parsed_resp)
+        content = self.extract_message_content(parsed_resp)
+        usage = self.extract_usage(parsed_resp)
+        return LLMCompletion(content=content, usage=usage)
+
+    def complete_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        timeout_seconds: float = 15.0,
+    ) -> str:
+        return self.complete_json_with_usage(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            timeout_seconds=timeout_seconds,
+        ).content
 
 
 # ──────────────────────────────────────────────
@@ -616,7 +721,7 @@ def _find_oversized_claim_field(claim: ExpenseClaim) -> tuple[str, int] | None:
     return None
 
 
-def check_rule_c(
+def _check_rule_c_with_usage(
     claim: ExpenseClaim,
     *,
     policy: PolicyDocument | None,
@@ -624,10 +729,10 @@ def check_rule_c(
     system_prompt: str | None = None,
     confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
     timeout_seconds: float = 15.0,
-) -> tuple[tuple[Alert, ...], bool]:
+) -> tuple[tuple[Alert, ...], bool, LLMUsage | None]:
     """
-    执行单次（无循环重试）Rule C 大模型语义审查。
-    返回: (alerts_tuple, llm_called)
+    执行单次（无循环重试）Rule C 大模型语义审查并附带可选 LLMUsage。
+    返回: (alerts_tuple, llm_called, llm_usage)
     """
     validated_threshold = _validate_confidence_threshold(confidence_threshold)
 
@@ -641,6 +746,7 @@ def check_rule_c(
                 ),
             ),
             False,
+            None,
         )
 
     oversized = _find_oversized_claim_field(claim)
@@ -658,6 +764,7 @@ def check_rule_c(
                 ),
             ),
             False,
+            None,
         )
 
     effective_system_prompt = (
@@ -665,12 +772,30 @@ def check_rule_c(
     )
     user_prompt = build_user_prompt(claim)
 
+    llm_usage: LLMUsage | None = None
+    with_usage_fn = getattr(llm_client, "complete_json_with_usage", None)
     try:
-        raw_output = llm_client.complete_json(
-            system_prompt=effective_system_prompt,
-            user_prompt=user_prompt,
-            timeout_seconds=timeout_seconds,
-        )
+        if callable(with_usage_fn):
+            completion = with_usage_fn(
+                system_prompt=effective_system_prompt,
+                user_prompt=user_prompt,
+                timeout_seconds=timeout_seconds,
+            )
+            if isinstance(completion, LLMCompletion):
+                raw_output = completion.content
+                llm_usage = completion.usage
+            else:
+                raw_output = getattr(completion, "content", completion)
+                candidate_usage = getattr(completion, "usage", None)
+                llm_usage = (
+                    candidate_usage if isinstance(candidate_usage, LLMUsage) else None
+                )
+        else:
+            raw_output = llm_client.complete_json(
+                system_prompt=effective_system_prompt,
+                user_prompt=user_prompt,
+                timeout_seconds=timeout_seconds,
+            )
     except Exception as exc:  # noqa: BLE001 (Fail-Safe 兜底任意客户端/Mock 异常防崩溃)
         safe_error = _sanitize_llm_error(exc)
         return (
@@ -682,6 +807,7 @@ def check_rule_c(
                 ),
             ),
             True,
+            None,
         )
 
     if not isinstance(raw_output, str) or not raw_output.strip():
@@ -694,6 +820,7 @@ def check_rule_c(
                 ),
             ),
             True,
+            llm_usage,
         )
 
     cleaned_json = _strip_optional_code_fence(raw_output)
@@ -715,6 +842,7 @@ def check_rule_c(
                 ),
             ),
             True,
+            llm_usage,
         )
 
     if review.is_compliant and len(review.violations) > 0:
@@ -727,6 +855,7 @@ def check_rule_c(
                 ),
             ),
             True,
+            llm_usage,
         )
 
     if (not review.is_compliant) and len(review.violations) == 0:
@@ -739,6 +868,7 @@ def check_rule_c(
                 ),
             ),
             True,
+            llm_usage,
         )
 
     if not review.is_compliant:
@@ -766,7 +896,7 @@ def check_rule_c(
                         policy_ref=violation.policy_ref,
                     )
                 )
-        return (tuple(alerts), True)
+        return (tuple(alerts), True, llm_usage)
 
     if review.confidence < validated_threshold:
         return (
@@ -781,9 +911,34 @@ def check_rule_c(
                 ),
             ),
             True,
+            llm_usage,
         )
 
-    return ((), True)
+    return ((), True, llm_usage)
+
+
+def check_rule_c(
+    claim: ExpenseClaim,
+    *,
+    policy: PolicyDocument | None,
+    llm_client: LLMClient,
+    system_prompt: str | None = None,
+    confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
+    timeout_seconds: float = 15.0,
+) -> tuple[tuple[Alert, ...], bool]:
+    """
+    执行单次（无循环重试）Rule C 大模型语义审查。
+    返回: (alerts_tuple, llm_called)
+    """
+    alerts, llm_called, _ = _check_rule_c_with_usage(
+        claim,
+        policy=policy,
+        llm_client=llm_client,
+        system_prompt=system_prompt,
+        confidence_threshold=confidence_threshold,
+        timeout_seconds=timeout_seconds,
+    )
+    return (alerts, llm_called)
 
 
 # ──────────────────────────────────────────────
@@ -886,9 +1041,11 @@ class AuditAgent:
         steps_executed: int,
         llm_called: bool,
         employee_id: str | None,
-    ) -> AuditResult:
+        t_start: float,
+        llm_usage: LLMUsage | None = None,
+    ) -> AuditExecutionTrace:
         """
-        Step 4: 清洗孤立代理字符并追加写入 JSONL。
+        Step 4: 清洗孤立代理字符、记录端到端耗时与 Token 用量并追加写入 JSONL。
         捕获 (OSError, ValueError, TypeError) 执行 Fail-Closed 降级，绝不无痕放行或崩溃。
         """
         if not (1 <= steps_executed <= MAX_AUDIT_STEPS):
@@ -902,6 +1059,7 @@ class AuditAgent:
             if isinstance(employee_id, str) and employee_id.strip()
             else None
         )
+        latency_ms = max(0.0, (time.perf_counter() - t_start) * 1000.0)
 
         try:
             self._audit_logger.log_decision(
@@ -910,37 +1068,49 @@ class AuditAgent:
                 llm_called=llm_called,
                 policy_version=self.policy_version,
                 employee_id=safe_emp,
+                latency_ms=latency_ms,
+                llm_usage=llm_usage,
             )
-            return sanitized_result
+            final_res = sanitized_result
         except (OSError, ValueError, TypeError):
             fallback_alert = _make_fallback_alert(
                 sanitized_result.claim_id,
                 "审计日志写入或序列化失败，按 Fail-Closed 治理原则拦截转人工复核",
                 "SYSTEM_FALLBACK:AUDIT_LOG_ERROR",
             )
-            return AuditResult(
+            final_res = AuditResult(
                 status="NEEDS_HUMAN_REVIEW",
                 alerts=(*sanitized_result.alerts, fallback_alert),
                 claim_id=sanitized_result.claim_id,
                 processed_at=sanitized_result.processed_at,
             )
 
-    def audit(
+        return AuditExecutionTrace(
+            result=final_res,
+            steps_executed=steps_executed,
+            llm_called=llm_called,
+            latency_ms=latency_ms,
+            llm_usage=llm_usage,
+        )
+
+    def audit_with_trace(
         self,
-        raw_or_claim: ExpenseClaim | dict[str, Any] | Any,
+        raw_claim: ExpenseClaim | dict[str, Any] | Any,
         historical_claims: list[ExpenseClaim] | None = None,
-    ) -> AuditResult:
-        """执行完整四步合规预审，统一返回不可变的 AuditResult"""
+    ) -> AuditExecutionTrace:
+        """执行完整四步合规预审，返回含端到端耗时与 Token 用量的不可变 AuditExecutionTrace"""
+        t_start = time.perf_counter()
         steps = 0
         llm_called = False
+        llm_usage: LLMUsage | None = None
 
         # Step 1: Rule 0 入口清洗与契约校验
         steps += 1
-        if isinstance(raw_or_claim, ExpenseClaim):
-            claim = raw_or_claim
-        elif not isinstance(raw_or_claim, dict):
+        if isinstance(raw_claim, ExpenseClaim):
+            claim = raw_claim
+        elif not isinstance(raw_claim, dict):
             rule0_result = audit_raw_claim(
-                raw_or_claim,
+                raw_claim,
                 historical_claims,
                 limits=self._auto_pass_limits,
             )
@@ -950,13 +1120,15 @@ class AuditAgent:
                 steps_executed=steps,
                 llm_called=False,
                 employee_id=None,
+                t_start=t_start,
+                llm_usage=None,
             )
         else:
             try:
-                claim = ExpenseClaim.model_validate(raw_or_claim)
+                claim = ExpenseClaim.model_validate(raw_claim)
             except (ValidationError, ValueError, TypeError, ArithmeticError):
                 rule0_result = audit_raw_claim(
-                    raw_or_claim,
+                    raw_claim,
                     historical_claims,
                     limits=self._auto_pass_limits,
                 )
@@ -965,7 +1137,9 @@ class AuditAgent:
                     rule0_result,
                     steps_executed=steps,
                     llm_called=False,
-                    employee_id=_extract_safe_employee_id(raw_or_claim),
+                    employee_id=_extract_safe_employee_id(raw_claim),
+                    t_start=t_start,
+                    llm_usage=None,
                 )
 
         # Step 2: 确定性规则审查（Rule A + Rule B + 风险分级上限，全部委托 rules.py）
@@ -980,7 +1154,7 @@ class AuditAgent:
         # Step 3: Rule C 大模型语义审查
         if not (self._skip_llm_on_deterministic_alert and all_alerts):
             steps += 1
-            rule_c_alerts, llm_called = check_rule_c(
+            rule_c_alerts, llm_called, llm_usage = _check_rule_c_with_usage(
                 claim,
                 policy=self._policy,
                 llm_client=self._llm_client,
@@ -1005,4 +1179,17 @@ class AuditAgent:
             steps_executed=steps,
             llm_called=llm_called,
             employee_id=claim.employee_id,
+            t_start=t_start,
+            llm_usage=llm_usage,
         )
+
+    def audit(
+        self,
+        raw_or_claim: ExpenseClaim | dict[str, Any] | Any,
+        historical_claims: list[ExpenseClaim] | None = None,
+    ) -> AuditResult:
+        """执行完整四步合规预审，统一返回不可变的 AuditResult"""
+        return self.audit_with_trace(
+            raw_or_claim,
+            historical_claims=historical_claims,
+        ).result

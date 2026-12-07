@@ -23,6 +23,7 @@ from auditguard.schemas import (
     AuditDecisionLogEntry,
     AuditResult,
     HumanOverrideRecord,
+    LLMUsage,
     _ensure_utc_datetime,
 )
 
@@ -115,6 +116,8 @@ class AuditLogger:
         llm_called: bool,
         policy_version: str = "policy_v1",
         employee_id: str | None = None,
+        latency_ms: float | None = None,
+        llm_usage: LLMUsage | None = None,
     ) -> AuditDecisionLogEntry:
         """追加记录系统自动初审结论（AUTO_PASS 或 NEEDS_HUMAN_REVIEW）"""
         entry = AuditDecisionLogEntry(
@@ -125,6 +128,8 @@ class AuditLogger:
             policy_version=policy_version,
             llm_called=llm_called,
             steps_executed=steps_executed,
+            latency_ms=latency_ms,
+            llm_usage=llm_usage,
             processed_at=result.processed_at,
         )
         self._append_model(entry)

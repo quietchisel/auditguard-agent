@@ -23,7 +23,7 @@ from auditguard.audit_log import (
     AuditDecisionLogEntry,
     AuditLogger,
 )
-from auditguard.schemas import Alert, AuditResult
+from auditguard.schemas import Alert, AuditExecutionTrace, AuditResult, LLMUsage
 
 
 def _make_review_result(
@@ -373,3 +373,117 @@ class TestHumanOverrideNonRepudiationGuards:
 
         with pytest.raises(ValidationError):
             rec.decision = "REJECT"  # type: ignore[misc]
+
+
+class TestObservabilityFieldsAndLegacyLogCompatibility:
+    """验证 LLMUsage / AuditExecutionTrace 严格校验、耗时与 Token 落盘、以及历史无此字段 JSONL 兼容性"""
+
+    def test_llm_usage_frozen_and_strict_non_negative_int_validation(self) -> None:
+        default_usage = LLMUsage()
+        assert default_usage.prompt_tokens == 0
+        assert default_usage.completion_tokens == 0
+        assert default_usage.total_tokens == 0
+        assert default_usage.prompt_cache_hit_tokens == 0
+        assert default_usage.prompt_cache_miss_tokens == 0
+
+        usage = LLMUsage(
+            prompt_tokens=1800,
+            completion_tokens=65,
+            total_tokens=1865,
+            prompt_cache_hit_tokens=1536,
+            prompt_cache_miss_tokens=264,
+        )
+        with pytest.raises(ValidationError):
+            usage.prompt_tokens = 999  # type: ignore[misc]
+
+        for bad_val in (-1, True, False, 12.5, "100", None):
+            with pytest.raises(ValidationError):
+                LLMUsage(prompt_tokens=bad_val)  # type: ignore[arg-type]
+            with pytest.raises(ValidationError):
+                LLMUsage(prompt_cache_hit_tokens=bad_val)  # type: ignore[arg-type]
+
+        with pytest.raises(ValidationError):
+            LLMUsage(prompt_tokens=10, unknown_field=1)  # type: ignore[call-arg]
+
+    def test_audit_execution_trace_strict_validation(self) -> None:
+        res = AuditResult(status="AUTO_PASS", claim_id="EXP-TRACE-01")
+        trace = AuditExecutionTrace(
+            result=res,
+            steps_executed=4,
+            llm_called=True,
+            latency_ms=18.75,
+            llm_usage=LLMUsage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
+        )
+        assert trace.latency_ms == 18.75
+        assert trace.llm_usage is not None
+        assert trace.llm_usage.total_tokens == 120
+
+        for bad_latency in (-0.01, True, False, float("nan"), float("inf"), "12.3"):
+            with pytest.raises(ValidationError):
+                AuditExecutionTrace(
+                    result=res,
+                    steps_executed=4,
+                    llm_called=True,
+                    latency_ms=bad_latency,  # type: ignore[arg-type]
+                )
+
+    def test_audit_logger_persists_observability_and_reads_legacy_jsonl_without_new_fields(
+        self, tmp_path: Path
+    ) -> None:
+        log_file = tmp_path / "mixed_history.jsonl"
+
+        # 1. 手工写入一条不含 latency_ms 与 llm_usage 的 M1 历史格式 JSONL 记录
+        legacy_line = json.dumps(
+            {
+                "event_id": "legacy0001",
+                "event_type": "AUDIT_DECISION",
+                "claim_id": "EXP-LEGACY-M1",
+                "employee_id": "EMP-OLD-01",
+                "status": "AUTO_PASS",
+                "alerts": [],
+                "policy_version": "policy_v1",
+                "llm_called": True,
+                "steps_executed": 4,
+                "processed_at": "2026-03-01T08:00:00Z",
+                "logged_at": "2026-03-01T08:00:01Z",
+            },
+            ensure_ascii=False,
+        )
+        log_file.write_text(f"{legacy_line}\n", encoding="utf-8")
+
+        # 2. 使用新版 AuditLogger 追加带 latency_ms 与 llm_usage 的新记录
+        logger = AuditLogger(log_file)
+        new_res = AuditResult(status="AUTO_PASS", claim_id="EXP-NEW-OBS")
+        usage = LLMUsage(
+            prompt_tokens=1620,
+            completion_tokens=42,
+            total_tokens=1662,
+            prompt_cache_hit_tokens=1536,
+            prompt_cache_miss_tokens=84,
+        )
+        written_entry = logger.log_decision(
+            new_res,
+            steps_executed=4,
+            llm_called=True,
+            employee_id="EMP-NEW-02",
+            latency_ms=342.125,
+            llm_usage=usage,
+        )
+        assert written_entry.latency_ms == 342.125
+        assert written_entry.llm_usage == usage
+
+        # 3. 严格模式回放：历史记录与新记录必须 100% 兼容共存
+        entries = logger.read_entries(ignore_corrupted=False)
+        assert len(entries) == 2
+
+        legacy_loaded = entries[0]
+        assert isinstance(legacy_loaded, AuditDecisionLogEntry)
+        assert legacy_loaded.claim_id == "EXP-LEGACY-M1"
+        assert legacy_loaded.latency_ms is None
+        assert legacy_loaded.llm_usage is None
+
+        new_loaded = entries[1]
+        assert isinstance(new_loaded, AuditDecisionLogEntry)
+        assert new_loaded.claim_id == "EXP-NEW-OBS"
+        assert new_loaded.latency_ms == pytest.approx(342.125)
+        assert new_loaded.llm_usage == usage

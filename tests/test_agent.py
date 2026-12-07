@@ -32,6 +32,7 @@ from auditguard.agent import (
     MAX_LLM_RESPONSE_BYTES,
     AuditAgent,
     LLMClient,
+    LLMCompletion,
     LLMConfigError,
     LLMHTTPError,
     LLMResponseFormatError,
@@ -45,8 +46,10 @@ from auditguard.agent import (
 from auditguard.audit_log import AuditDecisionLogEntry, AuditLogger
 from auditguard.rules import AutoPassLimits
 from auditguard.schemas import (
+    AuditExecutionTrace,
     AuditResult,
     ExpenseClaim,
+    LLMUsage,
     RuleCReviewOutput,
     RuleCViolation,
 )
@@ -845,3 +848,226 @@ class TestFailSafeCrashClosuresAndDesensitization:
         )
         assert fail_closed_res.status == "NEEDS_HUMAN_REVIEW"
         assert fail_closed_res.alerts[-1].policy_ref == "SYSTEM_FALLBACK:AUDIT_LOG_ERROR"
+
+
+# ══════════════════════════════════════════════════
+# 6. 可观测性扩展（complete_json_with_usage 双格式解析与 audit_with_trace）
+# ══════════════════════════════════════════════════
+
+
+class TestObservabilityUsageAndAuditWithTrace:
+    """验证 DeepSeek/OpenAI 双格式 usage 解析、异常平滑降级与 audit_with_trace 全链路留痕"""
+
+    def test_extract_usage_supports_deepseek_and_openai_formats(self) -> None:
+        # 1. DeepSeek 顶层缓存命中/未命中格式
+        ds_resp = {
+            "choices": [{"message": {"content": '{"is_compliant": true}'}}],
+            "usage": {
+                "prompt_tokens": 1850,
+                "completion_tokens": 64,
+                "total_tokens": 1914,
+                "prompt_cache_hit_tokens": 1792,
+                "prompt_cache_miss_tokens": 58,
+            },
+        }
+        ds_usage = OpenAICompatibleClient.extract_usage(ds_resp)
+        assert ds_usage == LLMUsage(
+            prompt_tokens=1850,
+            completion_tokens=64,
+            total_tokens=1914,
+            prompt_cache_hit_tokens=1792,
+            prompt_cache_miss_tokens=58,
+        )
+
+        # 2. OpenAI 标准 prompt_tokens_details.cached_tokens 嵌套格式（热缓存与冷启动）
+        oai_warm_resp = {
+            "choices": [{"message": {"content": '{"is_compliant": true}'}}],
+            "usage": {
+                "prompt_tokens": 2000,
+                "completion_tokens": 80,
+                "total_tokens": 2080,
+                "prompt_tokens_details": {"cached_tokens": 1536},
+            },
+        }
+        oai_warm_usage = OpenAICompatibleClient.extract_usage(oai_warm_resp)
+        assert oai_warm_usage == LLMUsage(
+            prompt_tokens=2000,
+            completion_tokens=80,
+            total_tokens=2080,
+            prompt_cache_hit_tokens=1536,
+            prompt_cache_miss_tokens=464,
+        )
+
+        oai_cold_resp = {
+            "usage": {
+                "prompt_tokens": 2000,
+                "completion_tokens": 50,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            }
+        }
+        oai_cold_usage = OpenAICompatibleClient.extract_usage(oai_cold_resp)
+        assert oai_cold_usage == LLMUsage(
+            prompt_tokens=2000,
+            completion_tokens=50,
+            total_tokens=2050,
+            prompt_cache_hit_tokens=0,
+            prompt_cache_miss_tokens=2000,
+        )
+
+        # 3. 无缓存明细字段的通用兼容返回
+        plain_resp = {
+            "usage": {
+                "prompt_tokens": 1200,
+                "completion_tokens": 45,
+                "total_tokens": 1245,
+                "prompt_tokens_details": None,
+            }
+        }
+        plain_usage = OpenAICompatibleClient.extract_usage(plain_resp)
+        assert plain_usage == LLMUsage(
+            prompt_tokens=1200,
+            completion_tokens=45,
+            total_tokens=1245,
+            prompt_cache_hit_tokens=0,
+            prompt_cache_miss_tokens=0,
+        )
+
+    @pytest.mark.parametrize(
+        "corrupt_usage_payload",
+        [
+            {},
+            {"usage": None},
+            {"usage": {}},
+            {"usage": "invalid"},
+            {"usage": {"prompt_tokens": 100}},  # 缺 completion_tokens
+            {"usage": {"prompt_tokens": -10, "completion_tokens": 20}},
+            {"usage": {"prompt_tokens": True, "completion_tokens": 20}},
+            {"usage": {"prompt_tokens": "100", "completion_tokens": 20}},
+            {
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "prompt_tokens_details": "not-a-dict",
+                }
+            },
+            {
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "prompt_tokens_details": {"cached_tokens": 200},  # cached > prompt
+                }
+            },
+        ],
+    )
+    def test_complete_json_with_usage_degrades_smoothly_when_usage_missing_or_corrupt(
+        self, corrupt_usage_payload: dict[str, Any]
+    ) -> None:
+        class _FakeHTTPResponse:
+            def __init__(self, raw: bytes) -> None:
+                self._stream = io.BytesIO(raw)
+
+            def read(self, amt: int | None = None) -> bytes:
+                return self._stream.read(amt)
+
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        full_body = {
+            "choices": [
+                {
+                    "message": {
+                        "content": '{"is_compliant": true, "confidence": 0.97, "violations": []}'
+                    }
+                }
+            ],
+            **corrupt_usage_payload,
+        }
+        client = OpenAICompatibleClient(OpenAIConfig(api_key="sk-test"))
+        client._opener.open = lambda req, timeout=15.0: _FakeHTTPResponse(  # type: ignore[method-assign]
+            json.dumps(full_body).encode("utf-8")
+        )
+
+        comp = client.complete_json_with_usage(
+            system_prompt="JSON", user_prompt="JSON"
+        )
+        assert isinstance(comp, LLMCompletion)
+        assert '"is_compliant": true' in comp.content
+        assert comp.usage is None
+
+    def test_audit_with_trace_records_latency_and_usage_to_trace_and_jsonl(
+        self, tmp_path: Path
+    ) -> None:
+        expected_usage = LLMUsage(
+            prompt_tokens=1720,
+            completion_tokens=38,
+            total_tokens=1758,
+            prompt_cache_hit_tokens=1536,
+            prompt_cache_miss_tokens=184,
+        )
+
+        class _UsageAwareMockClient:
+            def complete_json_with_usage(
+                self,
+                *,
+                system_prompt: str,
+                user_prompt: str,
+                timeout_seconds: float = 15.0,
+            ) -> LLMCompletion:
+                _ = (system_prompt, user_prompt, timeout_seconds)
+                return LLMCompletion(
+                    content='{"is_compliant": true, "confidence": 0.98, "violations": []}',
+                    usage=expected_usage,
+                )
+
+            def complete_json(
+                self,
+                *,
+                system_prompt: str,
+                user_prompt: str,
+                timeout_seconds: float = 15.0,
+            ) -> str:
+                return self.complete_json_with_usage(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    timeout_seconds=timeout_seconds,
+                ).content
+
+        log_path = tmp_path / "trace_audit.jsonl"
+        logger = AuditLogger(log_path)
+        agent = AuditAgent(llm_client=_UsageAwareMockClient(), audit_logger=logger)
+
+        # 1. 完整 4 步调用记录耗时与 Token 用量，并同步落盘到 JSONL
+        trace = agent.audit_with_trace(make_valid_raw_claim(claim_id="EXP-TRACE-OK"))
+        assert isinstance(trace, AuditExecutionTrace)
+        assert trace.result.status == "AUTO_PASS"
+        assert trace.steps_executed == 4
+        assert trace.llm_called is True
+        assert trace.latency_ms > 0.0
+        assert trace.llm_usage == expected_usage
+
+        logged = logger.read_entries(claim_id="EXP-TRACE-OK", ignore_corrupted=False)[0]
+        assert isinstance(logged, AuditDecisionLogEntry)
+        assert logged.latency_ms == pytest.approx(trace.latency_ms)
+        assert logged.llm_usage == expected_usage
+
+        # 2. Rule 0 脏数据短路：llm_called=False, llm_usage=None, latency_ms >= 0
+        dirty_trace = agent.audit_with_trace(
+            {"claim_id": "EXP-TRACE-DIRTY", "amount": "-10"}
+        )
+        assert dirty_trace.result.status == "NEEDS_HUMAN_REVIEW"
+        assert dirty_trace.steps_executed == 2
+        assert dirty_trace.llm_called is False
+        assert dirty_trace.llm_usage is None
+        assert dirty_trace.latency_ms >= 0.0
+
+        # 3. 兼容仅实现 complete_json 协议的旧式客户端，且 audit() 返回纯 AuditResult
+        legacy_agent = AuditAgent(
+            llm_client=MockLLMClient(),
+            audit_logger=AuditLogger(tmp_path / "legacy_client.jsonl"),
+        )
+        plain_result = legacy_agent.audit(make_valid_raw_claim(claim_id="EXP-PLAIN"))
+        assert isinstance(plain_result, AuditResult)
+        assert plain_result.status == "AUTO_PASS"
