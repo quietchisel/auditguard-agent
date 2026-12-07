@@ -954,7 +954,39 @@ class TestObservabilityUsageAndAuditWithTrace:
                 "usage": {
                     "prompt_tokens": 100,
                     "completion_tokens": 20,
-                    "prompt_tokens_details": {"cached_tokens": 200},  # cached > prompt
+                    "prompt_tokens_details": {"cached_tokens": 200},  # OpenAI cached > prompt
+                }
+            },
+            {
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "prompt_cache_hit_tokens": 200,  # DeepSeek hit > prompt (带 miss)
+                    "prompt_cache_miss_tokens": 0,
+                }
+            },
+            {
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "prompt_cache_hit_tokens": 60,
+                    "prompt_cache_miss_tokens": 60,  # hit + miss > prompt
+                }
+            },
+            {
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "prompt_cache_hit_tokens": -1,
+                    "prompt_cache_miss_tokens": 100,
+                }
+            },
+            {
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "prompt_cache_hit_tokens": False,
+                    "prompt_cache_miss_tokens": 100,
                 }
             },
         ],
@@ -1071,3 +1103,292 @@ class TestObservabilityUsageAndAuditWithTrace:
         plain_result = legacy_agent.audit(make_valid_raw_claim(claim_id="EXP-PLAIN"))
         assert isinstance(plain_result, AuditResult)
         assert plain_result.status == "AUTO_PASS"
+
+
+# ══════════════════════════════════════════════════
+# 7. 运行时瞬时消抖：有界指数退避重试矩阵（零真实 sleep）
+# ══════════════════════════════════════════════════
+
+
+class TestBoundedExponentialBackoffRetry:
+    """验证瞬时故障自愈、确定性/安全故障零重试、重试耗尽 Fail-Closed 及响应句柄显式关闭"""
+
+    @pytest.mark.parametrize(
+        ("bad_retries", "bad_delay"),
+        [
+            (-1, 0.5),
+            (6, 0.5),
+            (True, 0.5),
+            (False, 0.5),
+            (1.5, 0.5),
+            (2, -0.1),
+            (2, True),
+            (2, float("nan")),
+            (2, float("inf")),
+        ],
+    )
+    def test_openai_config_rejects_invalid_retry_params(
+        self, bad_retries: Any, bad_delay: Any
+    ) -> None:
+        with pytest.raises(LLMConfigError):
+            OpenAIConfig(
+                api_key="sk-test",
+                max_retries=bad_retries,
+                retry_base_delay_seconds=bad_delay,
+            )
+
+    @pytest.mark.parametrize("transient_code", [429, 500, 502, 503, 504])
+    def test_transient_http_errors_self_heal_and_close_failed_handles(
+        self, transient_code: int
+    ) -> None:
+        closed_flags: list[bool] = []
+        sleeps: list[float] = []
+        calls = 0
+
+        class _TrackableErrorBody(io.BytesIO):
+            def close(self) -> None:
+                closed_flags.append(True)
+                super().close()
+
+        class _FakeOKResponse:
+            def __init__(self, raw: bytes) -> None:
+                self._stream = io.BytesIO(raw)
+
+            def read(self, amt: int | None = None) -> bytes:
+                return self._stream.read(amt)
+
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        ok_body = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"is_compliant": true, "confidence": 0.96, "violations": []}'
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+        ).encode("utf-8")
+
+        def _fake_open(req: Any, timeout: float = 15.0) -> Any:
+            nonlocal calls
+            _ = (req, timeout)
+            calls += 1
+            if calls == 1:
+                raise urllib.error.HTTPError(
+                    url="https://api.openai.com/v1/chat/completions",
+                    code=transient_code,
+                    msg="Transient Error",
+                    hdrs=email.message.Message(),
+                    fp=_TrackableErrorBody(b"upstream busy"),
+                )
+            return _FakeOKResponse(ok_body)
+
+        cfg = OpenAIConfig(
+            api_key="sk-test",
+            max_retries=2,
+            retry_base_delay_seconds=0.5,
+        )
+        client = OpenAICompatibleClient(cfg, sleep_fn=sleeps.append)
+        client._opener.open = _fake_open  # type: ignore[method-assign]
+
+        comp = client.complete_json_with_usage(
+            system_prompt="JSON", user_prompt="JSON"
+        )
+        assert calls == 2
+        assert closed_flags == [True]
+        assert sleeps == [0.5]
+        assert '"is_compliant": true' in comp.content
+        assert comp.usage is not None
+        assert comp.usage.total_tokens == 120
+
+    def test_timeout_and_urlerror_self_heal_with_exponential_backoff_and_5s_cap(
+        self,
+    ) -> None:
+        sleeps: list[float] = []
+        calls = 0
+
+        class _FakeOKResponse:
+            def read(self, amt: int | None = None) -> bytes:
+                _ = amt
+                return b'{"choices":[{"message":{"content":"{\\"is_compliant\\":true,\\"confidence\\":0.95,\\"violations\\":[]}"}}]}'
+
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        def _fake_open(req: Any, timeout: float = 15.0) -> Any:
+            nonlocal calls
+            _ = (req, timeout)
+            calls += 1
+            if calls == 1:
+                raise TimeoutError("socket read timed out")
+            if calls == 2:
+                raise urllib.error.URLError(ConnectionResetError("peer reset"))
+            if calls == 3:
+                raise urllib.error.URLError(TimeoutError("connect timed out"))
+            return _FakeOKResponse()
+
+        # base_delay=2.0 -> 2.0 * 2^0 = 2.0, 2.0 * 2^1 = 4.0, min(5.0, 2.0 * 2^2) = 5.0 (封顶 5 秒)
+        cfg = OpenAIConfig(
+            api_key="sk-test",
+            max_retries=3,
+            retry_base_delay_seconds=2.0,
+        )
+        client = OpenAICompatibleClient(cfg, sleep_fn=sleeps.append)
+        client._opener.open = _fake_open  # type: ignore[method-assign]
+
+        out = client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert '"is_compliant":true' in out
+        assert calls == 4
+        assert sleeps == [2.0, 4.0, 5.0]
+
+    @pytest.mark.parametrize("non_retryable_code", [301, 302, 400, 401, 403, 404])
+    def test_deterministic_and_redirect_http_errors_never_retry(
+        self, non_retryable_code: int
+    ) -> None:
+        sleeps: list[float] = []
+        calls = 0
+
+        def _fake_open(req: Any, timeout: float = 15.0) -> Any:
+            nonlocal calls
+            _ = (req, timeout)
+            calls += 1
+            raise urllib.error.HTTPError(
+                url="https://api.openai.com/v1/chat/completions",
+                code=non_retryable_code,
+                msg="Non-Retryable",
+                hdrs=email.message.Message(),
+                fp=io.BytesIO(b""),
+            )
+
+        client = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test", max_retries=3),
+            sleep_fn=sleeps.append,
+        )
+        client._opener.open = _fake_open  # type: ignore[method-assign]
+
+        with pytest.raises(LLMHTTPError) as exc_info:
+            client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert exc_info.value.status_code == non_retryable_code
+        assert calls == 1
+        assert sleeps == []
+
+    def test_oversized_malformed_json_and_duplicate_keys_never_retry(
+        self, tmp_path: Path
+    ) -> None:
+        class _StaticBodyResponse:
+            def __init__(self, raw: bytes) -> None:
+                self._stream = io.BytesIO(raw)
+
+            def read(self, amt: int | None = None) -> bytes:
+                return self._stream.read(amt)
+
+            def __enter__(self) -> Self:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+        for bad_raw in (
+            b"x" * (MAX_LLM_RESPONSE_BYTES + 5),
+            b"{broken-http-json",
+        ):
+            sleeps: list[float] = []
+            calls = 0
+
+            def _open_bad(
+                req: Any, timeout: float = 15.0, payload: bytes = bad_raw
+            ) -> Any:
+                nonlocal calls
+                _ = (req, timeout)
+                calls += 1
+                return _StaticBodyResponse(payload)
+
+            client = OpenAICompatibleClient(
+                OpenAIConfig(api_key="sk-test", max_retries=3),
+                sleep_fn=sleeps.append,
+            )
+            client._opener.open = _open_bad  # type: ignore[method-assign]
+            with pytest.raises(LLMResponseFormatError):
+                client.complete_json(system_prompt="JSON", user_prompt="JSON")
+            assert calls == 1
+            assert sleeps == []
+
+        # 模型输出重复 JSON 键：端到端仅请求 1 次，零重试直接 Fail-Closed
+        dup_sleeps: list[float] = []
+        dup_calls = 0
+        dup_body = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"is_compliant": false, "is_compliant": true, "confidence": 0.9, "violations": []}'
+                        }
+                    }
+                ]
+            }
+        ).encode("utf-8")
+
+        def _open_dup(req: Any, timeout: float = 15.0) -> Any:
+            nonlocal dup_calls
+            _ = (req, timeout)
+            dup_calls += 1
+            return _StaticBodyResponse(dup_body)
+
+        dup_client = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test", max_retries=3),
+            sleep_fn=dup_sleeps.append,
+        )
+        dup_client._opener.open = _open_dup  # type: ignore[method-assign]
+        agent = AuditAgent(
+            llm_client=dup_client,
+            audit_logger=AuditLogger(tmp_path / "dup_noretry.jsonl"),
+        )
+        res = agent.audit(make_valid_raw_claim(claim_id="EXP-DUP-NORETRY"))
+        assert res.status == "NEEDS_HUMAN_REVIEW"
+        assert res.alerts[0].policy_ref == "SYSTEM_FALLBACK:INVALID_JSON"
+        assert dup_calls == 1
+        assert dup_sleeps == []
+
+    def test_retry_exhaustion_falls_back_to_human_review_fail_closed(
+        self, tmp_path: Path
+    ) -> None:
+        sleeps: list[float] = []
+        calls = 0
+
+        def _always_timeout(req: Any, timeout: float = 15.0) -> Any:
+            nonlocal calls
+            _ = (req, timeout)
+            calls += 1
+            raise TimeoutError("persistent timeout")
+
+        client = OpenAICompatibleClient(
+            OpenAIConfig(
+                api_key="sk-test",
+                max_retries=2,
+                retry_base_delay_seconds=0.5,
+            ),
+            sleep_fn=sleeps.append,
+        )
+        client._opener.open = _always_timeout  # type: ignore[method-assign]
+        agent = AuditAgent(
+            llm_client=client,
+            audit_logger=AuditLogger(tmp_path / "exhausted.jsonl"),
+        )
+        trace = agent.audit_with_trace(make_valid_raw_claim(claim_id="EXP-EXHAUST-1"))
+        assert calls == 3
+        assert sleeps == [0.5, 1.0]
+        assert trace.result.status == "NEEDS_HUMAN_REVIEW"
+        assert trace.result.alerts[0].policy_ref == "SYSTEM_FALLBACK:LLM_ERROR"
+        assert "TimeoutError" in trace.result.alerts[0].message
+        assert trace.llm_called is True
+        assert trace.llm_usage is None

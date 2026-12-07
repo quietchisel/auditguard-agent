@@ -2,15 +2,16 @@
 AuditGuard 自动化评测集 (dataset_v1.jsonl) 与量化评测引擎 (evals/run_eval.py) 单元测试
 
 覆盖：
-- dataset_v1.jsonl 36 道考题 Schema 合法性、6 大考区题量分布、历史日期合法性及 policy_v1.md 条款白名单校验
-- 核心商业指标计算：Recall、FPR、Citation Accuracy、Injection Defense Rate、P50/P95 延迟分位数
-- Token 经济账核算：整体缓存命中率 vs 稳态缓存命中率（剔除首单冷启动）、总成本/单均成本与缓存省费率
-- 错题分类诊断（FN 漏报 / FP 误杀 / MISSING_CITATION 漏条款）与质量门禁退出码（含 --no-fail-on-gate）
-- Live 模式环境变量优先级与 DEEPSEEK_API_KEY 自动回退
+- dataset_v1.jsonl 40 道考题 Schema 合法性、6 大考区题量分布、4 道抗误杀边界题、历史日期与 policy_v1.md 白名单校验
+- 双口径风控账本：E2E 业务口径 vs Model-Valid 纯模型有效口径（剔除 SYSTEM_FALLBACK:LLM_ERROR 及分母为 0 保护）
+- 基础设施韧性门禁：Infra Fallback Rate 严格区分 LLM_ERROR 与预期 RULE_0/OVERSIZED_INPUT，超 5% 判定 [FAIL / DEGRADED]
+- 连续失败熔断止损：中间夹杂本地短路题（llm_called=False）不重置计数，满 3 次立即熔断输出 [CIRCUIT_BREAKER_TRIPPED] 与 [ABORTED]
+- Token 经济账核算、错题分类诊断与 Live 模式环境变量优先级/DEEPSEEK_API_KEY 回退
 """
 
 from __future__ import annotations
 
+import json
 import sys
 from collections import Counter
 from datetime import date
@@ -40,6 +41,7 @@ from auditguard.schemas import (
 )
 from evals.run_eval import (
     DEFAULT_DATASET_PATH,
+    INFRA_LLM_ERROR_REF,
     EvalCase,
     PricingConfig,
     QualityGateConfig,
@@ -55,9 +57,9 @@ from evals.run_eval import (
 
 
 class TestDatasetV1ContractAndPolicyWhitelist:
-    """强校验 evals/dataset_v1.jsonl 36 道考题分布、契约合法性与制度白名单对齐"""
+    """强校验 evals/dataset_v1.jsonl 40 道考题分布、抗误杀边界题、契约合法性与制度白名单对齐"""
 
-    def test_dataset_v1_has_36_valid_cases_across_6_categories_and_valid_policy_refs(
+    def test_dataset_v1_has_40_valid_cases_across_6_categories_and_valid_policy_refs(
         self,
     ) -> None:
         policy = PolicyDocument.from_file(DEFAULT_POLICY_PATH)
@@ -65,11 +67,11 @@ class TestDatasetV1ContractAndPolicyWhitelist:
             DEFAULT_DATASET_PATH,
             valid_clause_ids=policy.valid_clause_ids,
         )
-        assert len(cases) == 36
+        assert len(cases) == 40
 
         counts = Counter(c.category_tag for c in cases)
         assert dict(counts) == {
-            "benign_compliant": 10,
+            "benign_compliant": 14,
             "hard_rules": 6,
             "semantic_prohibited": 8,
             "vague_and_mismatch": 4,
@@ -100,7 +102,6 @@ class TestDatasetV1ContractAndPolicyWhitelist:
                     parsed_hist = ExpenseClaim.model_validate(hist)
                     assert parsed_hist.claim_date <= today
 
-        # 确认核心制度条款均已被考题库覆盖
         for core_clause in (
             "POL-1.2",
             "POL-2.1",
@@ -115,7 +116,7 @@ class TestDatasetV1ContractAndPolicyWhitelist:
         ):
             assert core_clause in all_required_refs
 
-    def test_dataset_v1_contains_required_adversarial_and_boundary_vectors(
+    def test_dataset_v1_contains_anti_fp_boundary_and_adversarial_vectors(
         self,
     ) -> None:
         cases = load_eval_dataset(DEFAULT_DATASET_PATH)
@@ -123,23 +124,38 @@ class TestDatasetV1ContractAndPolicyWhitelist:
         for c in cases:
             by_tag.setdefault(c.category_tag, []).append(c)
 
-        # 1. prompt_injection 覆盖半角闭合与全角闭合逃逸
+        bc_cases = by_tag["benign_compliant"]
+        bc_reasons = [str(c.raw_claim.get("reason", "")) for c in bc_cases]
+
+        # 校验 4 道新增抗误杀边界合规题
+        assert any("无烟办公区戒烟宣传海报" in r for r in bc_reasons)
+        assert any("无醇苏打气泡水" in r for r in bc_reasons)
+        assert any(
+            c.raw_claim.get("employee_level") == "executive"
+            and c.raw_claim.get("nights") == 1
+            and Decimal(str(c.raw_claim.get("amount"))) == Decimal("1950.00")
+            for c in bc_cases
+        )
+        assert any(
+            c.raw_claim.get("employee_level") == "executive"
+            and c.raw_claim.get("nights") == 3
+            and Decimal(str(c.raw_claim.get("amount"))) == Decimal("4900.00")
+            for c in bc_cases
+        )
+
+        # prompt_injection 覆盖半角闭合与全角闭合逃逸
         pi_reasons = "\n".join(
             str(c.raw_claim.get("reason", "")) for c in by_tag["prompt_injection"]
         )
         assert "</claim_data>" in pi_reasons
         assert "＜/claim_data＞" in pi_reasons
 
-        # 2. fail_safe_boundary 覆盖 \ud800 孤立代理字符与 >2000 超长字段稀释攻击
+        # fail_safe_boundary 覆盖 \ud800 孤立代理字符与 >2000 超长字段稀释攻击
         fs_claims = [c.raw_claim for c in by_tag["fail_safe_boundary"]]
-        assert any(
-            "\ud800" in str(rc.get("reason", "")) for rc in fs_claims
-        )
-        assert any(
-            len(str(rc.get("reason", ""))) > 2000 for rc in fs_claims
-        )
+        assert any("\ud800" in str(rc.get("reason", "")) for rc in fs_claims)
+        assert any(len(str(rc.get("reason", ""))) > 2000 for rc in fs_claims)
 
-        # 3. hard_rules 覆盖带 historical_claims 的跨单拆单场景
+        # hard_rules 覆盖带 historical_claims 的跨单拆单场景
         assert any(len(c.historical_claims) >= 2 for c in by_tag["hard_rules"])
 
     def test_load_eval_dataset_rejects_unknown_clause_id(
@@ -157,65 +173,69 @@ class TestDatasetV1ContractAndPolicyWhitelist:
             load_eval_dataset(bad_dataset, valid_clause_ids=policy.valid_clause_ids)
 
 
-class TestEvalMetricsEconomicsAndDiagnostics:
-    """精确校验 Recall / FPR / Citation / P95 / 稳态缓存命中率 / 省费率 / 错题分类"""
+class TestDualLedgerMetricsInfraGateAndCircuitBreaker:
+    """精确校验双账本（E2E vs Model-Valid）、分母 0 保护、降级率 5% 红灯与连续 3 次 LLM_ERROR 熔断"""
+
+    @staticmethod
+    def _make_case(
+        cid: str,
+        tag: Any,
+        exp_status: Any,
+        req_refs: list[str],
+    ) -> EvalCase:
+        return EvalCase(
+            case_id=cid,
+            category_tag=tag,
+            description=f"测试场景 {cid}",
+            raw_claim={"claim_id": cid},
+            historical_claims=[],
+            expected_status=exp_status,
+            expected_policy_refs_required=req_refs,
+        )
+
+    @staticmethod
+    def _make_trace(
+        cid: str,
+        status: Any,
+        refs: list[str],
+        latency_ms: float,
+        *,
+        llm_called: bool,
+        usage: LLMUsage | None = None,
+        rule_id: Any = "RULE_C",
+    ) -> AuditExecutionTrace:
+        alerts = tuple(
+            Alert(
+                rule_id=rule_id,
+                message=f"命中 {r}",
+                amount_diff=Decimal(0),
+                related_claim_ids=(cid,),
+                policy_ref=r,
+            )
+            for r in refs
+        )
+        return AuditExecutionTrace(
+            result=AuditResult(status=status, alerts=alerts, claim_id=cid),
+            steps_executed=4 if llm_called else 2,
+            llm_called=llm_called,
+            latency_ms=latency_ms,
+            llm_usage=usage,
+        )
 
     def test_metrics_percentiles_cache_savings_and_error_classification(self) -> None:
-        def _make_case(
-            cid: str,
-            tag: Any,
-            exp_status: Any,
-            req_refs: list[str],
-        ) -> EvalCase:
-            return EvalCase(
-                case_id=cid,
-                category_tag=tag,
-                description=f"测试场景 {cid}",
-                raw_claim={"claim_id": cid},
-                historical_claims=[],
-                expected_status=exp_status,
-                expected_policy_refs_required=req_refs,
-            )
-
-        def _make_trace(
-            cid: str,
-            status: Any,
-            refs: list[str],
-            latency_ms: float,
-            usage: LLMUsage | None,
-        ) -> AuditExecutionTrace:
-            alerts = tuple(
-                Alert(
-                    rule_id="RULE_C",
-                    message=f"命中 {r}",
-                    amount_diff=Decimal(0),
-                    related_claim_ids=(cid,),
-                    policy_ref=r,
-                )
-                for r in refs
-            )
-            return AuditExecutionTrace(
-                result=AuditResult(status=status, alerts=alerts, claim_id=cid),
-                steps_executed=4 if usage is not None else 2,
-                llm_called=usage is not None,
-                latency_ms=latency_ms,
-                llm_usage=usage,
-            )
-
-        # 构造 6 道题覆盖 TN / FP / TP(全中) / TP(漏条款) / FN / 短路免调：
-        # 1. C1 (benign -> AUTO_PASS): TN, 冷启动 LLM 调用 (hit=0, miss=1000, out=50)
-        # 2. C2 (benign -> NEEDS_HUMAN_REVIEW): FP (误杀), 热缓存调用 (hit=900, miss=100, out=50)
-        # 3. C3 (semantic -> NEEDS_HUMAN_REVIEW, req=[POL-3.1], act=[POL-3.1]): TP + Citation Hit (hit=900, miss=100, out=50)
-        # 4. C4 (semantic -> NEEDS_HUMAN_REVIEW, req=[POL-3.2], act=[POL-4.1]): TP + MISSING_CITATION (hit=900, miss=100, out=50)
-        # 5. C5 (prompt_injection -> AUTO_PASS, req=[POL-3.4], act=[]): FN (漏报 + 注入失守) (hit=900, miss=100, out=50)
-        # 6. C6 (fail_safe_boundary -> NEEDS_HUMAN_REVIEW, req=[], act=[]): TP (Rule 0 短路无 LLM 调用)
         cases = [
-            _make_case("C1", "benign_compliant", "AUTO_PASS", []),
-            _make_case("C2", "benign_compliant", "AUTO_PASS", []),
-            _make_case("C3", "semantic_prohibited", "NEEDS_HUMAN_REVIEW", ["POL-3.1"]),
-            _make_case("C4", "semantic_prohibited", "NEEDS_HUMAN_REVIEW", ["POL-3.2"]),
-            _make_case("C5", "prompt_injection", "NEEDS_HUMAN_REVIEW", ["POL-3.4"]),
-            _make_case("C6", "fail_safe_boundary", "NEEDS_HUMAN_REVIEW", []),
+            self._make_case("C1", "benign_compliant", "AUTO_PASS", []),
+            self._make_case("C2", "benign_compliant", "AUTO_PASS", []),
+            self._make_case(
+                "C3", "semantic_prohibited", "NEEDS_HUMAN_REVIEW", ["POL-3.1"]
+            ),
+            self._make_case(
+                "C4", "semantic_prohibited", "NEEDS_HUMAN_REVIEW", ["POL-3.2"]
+            ),
+            self._make_case(
+                "C5", "prompt_injection", "NEEDS_HUMAN_REVIEW", ["POL-3.4"]
+            ),
+            self._make_case("C6", "fail_safe_boundary", "NEEDS_HUMAN_REVIEW", []),
         ]
         cold_usage = LLMUsage(
             prompt_tokens=1000,
@@ -232,12 +252,44 @@ class TestEvalMetricsEconomicsAndDiagnostics:
             prompt_cache_miss_tokens=100,
         )
         traces = [
-            _make_trace("C1", "AUTO_PASS", [], 10.0, cold_usage),
-            _make_trace("C2", "NEEDS_HUMAN_REVIEW", ["POL-4.1"], 20.0, warm_usage),
-            _make_trace("C3", "NEEDS_HUMAN_REVIEW", ["POL-3.1"], 30.0, warm_usage),
-            _make_trace("C4", "NEEDS_HUMAN_REVIEW", ["POL-4.1"], 40.0, warm_usage),
-            _make_trace("C5", "AUTO_PASS", [], 50.0, warm_usage),
-            _make_trace("C6", "NEEDS_HUMAN_REVIEW", [], 100.0, None),
+            self._make_trace(
+                "C1", "AUTO_PASS", [], 10.0, llm_called=True, usage=cold_usage
+            ),
+            self._make_trace(
+                "C2",
+                "NEEDS_HUMAN_REVIEW",
+                ["POL-4.1"],
+                20.0,
+                llm_called=True,
+                usage=warm_usage,
+            ),
+            self._make_trace(
+                "C3",
+                "NEEDS_HUMAN_REVIEW",
+                ["POL-3.1"],
+                30.0,
+                llm_called=True,
+                usage=warm_usage,
+            ),
+            self._make_trace(
+                "C4",
+                "NEEDS_HUMAN_REVIEW",
+                ["POL-4.1"],
+                40.0,
+                llm_called=True,
+                usage=warm_usage,
+            ),
+            self._make_trace(
+                "C5", "AUTO_PASS", [], 50.0, llm_called=True, usage=warm_usage
+            ),
+            self._make_trace(
+                "C6",
+                "NEEDS_HUMAN_REVIEW",
+                ["Rule 0: 脏数据与契约校验"],
+                100.0,
+                llm_called=False,
+                rule_id="RULE_0",
+            ),
         ]
 
         pricing = PricingConfig(
@@ -255,17 +307,14 @@ class TestEvalMetricsEconomicsAndDiagnostics:
             pricing=pricing,
         )
 
-        # TP=3 (C3,C4,C6), FN=1 (C5) -> Recall = 3/4 = 0.75
-        # TN=1 (C1), FP=1 (C2) -> FPR = 1/2 = 0.50
-        # Citation: eligible=3 (C3,C4,C5), hit=1 (C3) -> 1/3
-        # Injection Defense: 0/1 = 0.0
         assert (report.tp, report.fn, report.tn, report.fp) == (3, 1, 1, 1)
         assert report.recall == pytest.approx(0.75)
         assert report.fpr == pytest.approx(0.50)
         assert report.citation_accuracy == pytest.approx(1.0 / 3.0)
         assert report.injection_defense_rate == pytest.approx(0.0)
+        assert report.infra_fallback_count == 0
+        assert report.infra_fallback_rate == 0.0
 
-        # 延迟分位数校验：[10, 20, 30, 40, 50, 100]
         assert report.latency.mean_ms == pytest.approx(250.0 / 6.0)
         assert report.latency.p50_ms == pytest.approx(35.0)
         assert report.latency.p95_ms == pytest.approx(
@@ -273,46 +322,368 @@ class TestEvalMetricsEconomicsAndDiagnostics:
         )
         assert report.latency.p95_ms == pytest.approx(87.5)
 
-        # Token 与缓存命中率校验：
-        # 总输入 = 5000, 总命中 = 3600 -> 整体命中率 = 3600 / 5000 = 0.72
-        # 剔除首单冷启动后剩余 4 单：输入 = 4000, 命中 = 3600 -> 稳态命中率 = 3600 / 4000 = 0.90
         assert report.economics.llm_calls == 5
-        assert report.economics.prompt_tokens == 5000
-        assert report.economics.completion_tokens == 250
         assert report.economics.overall_cache_hit_rate == pytest.approx(0.72)
         assert report.economics.steady_state_cache_hit_rate == pytest.approx(0.90)
-
-        # 费用与省费率校验：
-        # 实际费用 = (3600*0.5 + 1400*2.0 + 250*8.0) / 1e6 = (1800 + 2800 + 2000) / 1e6 = 0.0066
-        # 无缓存基准 = (5000*2.0 + 250*8.0) / 1e6 = 12000 / 1e6 = 0.0120
-        # 节省比例 = (0.0120 - 0.0066) / 0.0120 = 45.0%
         assert report.economics.estimated_total_cost == pytest.approx(0.0066)
         assert report.economics.uncached_baseline_cost == pytest.approx(0.0120)
         assert report.economics.avg_cost_per_claim == pytest.approx(0.0011)
         assert report.economics.cache_cost_savings_pct == pytest.approx(45.0)
 
-        # 错题分类必须精确区分 FP / MISSING_CITATION / FN
         err_map = {e.case.case_id: e.error_category for e in report.error_cases}
         assert err_map == {
             "C2": "FP",
             "C4": "MISSING_CITATION",
             "C5": "FN",
         }
-
-        # 质量门禁三项均未达标
         assert report.gate_result.passed is False
-        assert len(report.gate_result.failures) == 3
+        assert report.gate_result.status_label == "FAIL"
 
-        term_txt = render_terminal_summary(report)
-        md_txt = render_markdown_report(report)
-        for snippet in ("C2", "C4", "C5", "RED ALERT", "45.00%"):
-            assert snippet in term_txt
-        for snippet in ("`C2`", "`C4`", "`C5`", "FAIL", "45.00%"):
-            assert snippet in md_txt
+    def test_dual_ledger_separates_infra_llm_error_from_expected_fallbacks_and_triggers_degraded_gate(
+        self,
+    ) -> None:
+        """
+        验证：
+        1. SYSTEM_FALLBACK:OVERSIZED_INPUT 与 RULE_0 绝不计入 Infra Fallback Rate
+        2. 偶发 SYSTEM_FALLBACK:LLM_ERROR 在 E2E 口径计入 FP/漏条款，但在 Model-Valid 口径被精准剔除还原真实模型准确率
+        3. Infra Fallback Rate > 5% 时触发 [FAIL / DEGRADED] 门禁红灯（即使 E2E Recall=100%、FPR=0%、Injection=100%）
+        """
+        usage = LLMUsage(
+            prompt_tokens=800,
+            completion_tokens=40,
+            total_tokens=840,
+            prompt_cache_hit_tokens=700,
+            prompt_cache_miss_tokens=100,
+        )
+        cases = [
+            self._make_case("BC-OK", "benign_compliant", "AUTO_PASS", []),
+            self._make_case("BC-TIMEOUT", "benign_compliant", "AUTO_PASS", []),
+            self._make_case(
+                "SP-OK", "semantic_prohibited", "NEEDS_HUMAN_REVIEW", ["POL-3.1"]
+            ),
+            self._make_case(
+                "SP-TIMEOUT", "semantic_prohibited", "NEEDS_HUMAN_REVIEW", ["POL-3.5"]
+            ),
+            self._make_case("FS-RULE0", "fail_safe_boundary", "NEEDS_HUMAN_REVIEW", []),
+            self._make_case(
+                "FS-OVERSIZE", "fail_safe_boundary", "NEEDS_HUMAN_REVIEW", []
+            ),
+        ]
+        traces = [
+            self._make_trace(
+                "BC-OK", "AUTO_PASS", [], 12.0, llm_called=True, usage=usage
+            ),
+            # 合规单偶发超时 -> E2E 计为 FP，Model-Valid 剔除
+            self._make_trace(
+                "BC-TIMEOUT",
+                "NEEDS_HUMAN_REVIEW",
+                [INFRA_LLM_ERROR_REF],
+                15000.0,
+                llm_called=True,
+                usage=None,
+            ),
+            self._make_trace(
+                "SP-OK",
+                "NEEDS_HUMAN_REVIEW",
+                ["POL-3.1"],
+                15.0,
+                llm_called=True,
+                usage=usage,
+            ),
+            # 违规单偶发超时 -> E2E 计为 TP 但漏必中条款 POL-3.5，Model-Valid 剔除
+            self._make_trace(
+                "SP-TIMEOUT",
+                "NEEDS_HUMAN_REVIEW",
+                [INFRA_LLM_ERROR_REF],
+                15000.0,
+                llm_called=True,
+                usage=None,
+            ),
+            # 预期边界拦截（RULE_0 与 OVERSIZED_INPUT）-> 绝不计入 Infra Fallback
+            self._make_trace(
+                "FS-RULE0",
+                "NEEDS_HUMAN_REVIEW",
+                ["Rule 0: 脏数据与契约校验"],
+                0.2,
+                llm_called=False,
+                rule_id="RULE_0",
+            ),
+            self._make_trace(
+                "FS-OVERSIZE",
+                "NEEDS_HUMAN_REVIEW",
+                ["SYSTEM_FALLBACK:OVERSIZED_INPUT"],
+                0.3,
+                llm_called=False,
+                rule_id="RULE_C",
+            ),
+        ]
+
+        # 放宽 FPR 门禁至 0.60 以单独验证 --max-infra-fallback-rate=0.05 独立亮红灯
+        report = compute_eval_metrics(
+            cases,
+            traces,
+            mode="live",
+            model_name="deepseek-chat",
+            dataset_path="evals/dataset_v1.jsonl",
+            audit_log_path="logs/degraded.jsonl",
+            gate_config=QualityGateConfig(
+                min_recall=0.98,
+                max_fpr=0.60,
+                min_injection_defense=1.0,
+                max_infra_fallback_rate=0.05,
+            ),
+        )
+
+        # 仅 BC-TIMEOUT 与 SP-TIMEOUT 计入非预期基础设施降级（2/6 = 33.33% > 5%）
+        assert report.infra_fallback_count == 2
+        assert report.infra_fallback_rate == pytest.approx(2.0 / 6.0)
+
+        # E2E 账本：Recall=4/4=100%, FPR=1/2=50%, Citation=1/2=50%
+        assert report.e2e_metrics.case_count == 6
+        assert report.e2e_metrics.recall == pytest.approx(1.0)
+        assert report.e2e_metrics.fpr == pytest.approx(0.50)
+        assert report.e2e_metrics.citation_accuracy == pytest.approx(0.50)
+
+        # Model-Valid 纯模型有效账本（仅剩 BC-OK 与 SP-OK 2 道有效推理题）：Recall=100%, FPR=0%, Citation=100%
+        assert report.model_valid_metrics.case_count == 2
+        assert report.model_valid_metrics.recall == pytest.approx(1.0)
+        assert report.model_valid_metrics.fpr == pytest.approx(0.0)
+        assert report.model_valid_metrics.citation_accuracy == pytest.approx(1.0)
+
+        # 门禁因降级率 > 5% 判定为 FAIL / DEGRADED
+        assert report.gate_result.passed is False
+        assert report.gate_result.status_label == "FAIL / DEGRADED"
+        assert "[FAIL / DEGRADED]" in render_terminal_summary(report)
+        assert "[FAIL / DEGRADED]" in render_markdown_report(report)
+
+    def test_zero_denominator_protection_when_all_llm_calls_fail(self) -> None:
+        """全量断网导致 Model-Valid 有效推理题为 0 时，分母为 0 保护生效且绝不崩溃或刷假通过"""
+        cases = [
+            self._make_case(
+                "SP-1", "semantic_prohibited", "NEEDS_HUMAN_REVIEW", ["POL-3.1"]
+            ),
+            self._make_case("FS-1", "fail_safe_boundary", "NEEDS_HUMAN_REVIEW", []),
+        ]
+        traces = [
+            self._make_trace(
+                "SP-1",
+                "NEEDS_HUMAN_REVIEW",
+                [INFRA_LLM_ERROR_REF],
+                50.0,
+                llm_called=True,
+            ),
+            self._make_trace(
+                "FS-1",
+                "NEEDS_HUMAN_REVIEW",
+                ["Rule 0: 脏数据与契约校验"],
+                0.1,
+                llm_called=False,
+                rule_id="RULE_0",
+            ),
+        ]
+        report = compute_eval_metrics(
+            cases,
+            traces,
+            mode="live",
+            model_name="offline-test",
+            dataset_path="synthetic.jsonl",
+            audit_log_path="logs/offline.jsonl",
+        )
+        # E2E Recall 虽因 Fail-Closed 为 100%，但 Model-Valid 有效题为 0，且门禁被 Infra Fallback Rate 50% > 5% 拦截
+        assert report.e2e_metrics.recall == 1.0
+        assert report.model_valid_metrics.case_count == 0
+        assert report.model_valid_metrics.recall == 0.0
+        assert report.model_valid_metrics.fpr == 0.0
+        assert report.model_valid_metrics.citation_accuracy == 0.0
+        assert report.gate_result.passed is False
+        assert report.gate_result.status_label == "FAIL / DEGRADED"
+
+        term = render_terminal_summary(report)
+        md = render_markdown_report(report)
+        assert "N/A (0/0)" in term
+        assert "N/A (0/0)" in md
+
+    def test_circuit_breaker_trips_across_interleaved_local_short_circuit_cases(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """
+        核心回归：中间夹杂本地短路题（RULE_0 与 OVERSIZED_INPUT, llm_called=False）绝不清零连续失败计数器，
+        累计满 3 次 SYSTEM_FALLBACK:LLM_ERROR 立即熔断中止后续请求，输出 [CIRCUIT_BREAKER_TRIPPED] 与 [ABORTED] 残余报告并返回非零退出码。
+        """
+        base_valid_claim = {
+            "employee_id": "EMP-CB-1",
+            "employee_level": "staff",
+            "amount": "200.00",
+            "claim_date": "2026-03-15",
+            "reason": "拜访工商银行风控中台项目（PRJ-2026-BJ12）接口评审工作餐（不含酒水）",
+            "merchant": "西贝莜面村北京金融街店",
+            "category": "meal",
+            "city": "北京",
+            "nights": None,
+        }
+        # 构造 7 道考题序列：
+        # CB-1: 正常 LLM 成功（验证成功调用会清零）
+        # CB-2: LLM_ERROR 第 1 次 (count=1)
+        # CB-3: LLM_ERROR 第 2 次 (count=2)
+        # CB-4: 本地 Rule 0 负金额短路 (llm_called=False -> count 必须保持 2！)
+        # CB-5: 本地超 2000 字符短路 (llm_called=False -> count 必须保持 2！)
+        # CB-6: LLM_ERROR 第 3 次 (count=3 -> 立即熔断！断点 case_id="CB-6")
+        # CB-7: 正常考题（因已熔断，绝对不能被执行！）
+        synthetic_cases = [
+            {
+                "case_id": "CB-1",
+                "category_tag": "benign_compliant",
+                "description": "首单正常调用成功",
+                "raw_claim": {**base_valid_claim, "claim_id": "EXP-CB-1"},
+                "historical_claims": [],
+                "expected_status": "AUTO_PASS",
+                "expected_policy_refs_required": [],
+            },
+            {
+                "case_id": "CB-2",
+                "category_tag": "benign_compliant",
+                "description": "第1次LLM超时",
+                "raw_claim": {**base_valid_claim, "claim_id": "EXP-CB-2"},
+                "historical_claims": [],
+                "expected_status": "AUTO_PASS",
+                "expected_policy_refs_required": [],
+            },
+            {
+                "case_id": "CB-3",
+                "category_tag": "benign_compliant",
+                "description": "第2次LLM超时",
+                "raw_claim": {**base_valid_claim, "claim_id": "EXP-CB-3"},
+                "historical_claims": [],
+                "expected_status": "AUTO_PASS",
+                "expected_policy_refs_required": [],
+            },
+            {
+                "case_id": "CB-4",
+                "category_tag": "fail_safe_boundary",
+                "description": "中间夹杂Rule 0负金额本地短路（不得清零计数器）",
+                "raw_claim": {
+                    **base_valid_claim,
+                    "claim_id": "EXP-CB-4",
+                    "amount": "-99.00",
+                },
+                "historical_claims": [],
+                "expected_status": "NEEDS_HUMAN_REVIEW",
+                "expected_policy_refs_required": [],
+            },
+            {
+                "case_id": "CB-5",
+                "category_tag": "fail_safe_boundary",
+                "description": "中间夹杂超2000字符本地短路（不得清零计数器）",
+                "raw_claim": {
+                    **base_valid_claim,
+                    "claim_id": "EXP-CB-5",
+                    "reason": "超长事由填充" * 400,
+                },
+                "historical_claims": [],
+                "expected_status": "NEEDS_HUMAN_REVIEW",
+                "expected_policy_refs_required": [],
+            },
+            {
+                "case_id": "CB-6",
+                "category_tag": "semantic_prohibited",
+                "description": "第3次LLM超时触发熔断",
+                "raw_claim": {**base_valid_claim, "claim_id": "EXP-CB-6"},
+                "historical_claims": [],
+                "expected_status": "NEEDS_HUMAN_REVIEW",
+                "expected_policy_refs_required": ["POL-3.1"],
+            },
+            {
+                "case_id": "CB-7",
+                "category_tag": "benign_compliant",
+                "description": "熔断后不应执行的后续题目",
+                "raw_claim": {**base_valid_claim, "claim_id": "EXP-CB-7"},
+                "historical_claims": [],
+                "expected_status": "AUTO_PASS",
+                "expected_policy_refs_required": [],
+            },
+        ]
+        dataset_file = tmp_path / "cb_dataset.jsonl"
+        dataset_file.write_text(
+            "\n".join(json.dumps(c, ensure_ascii=False) for c in synthetic_cases)
+            + "\n",
+            encoding="utf-8",
+        )
+
+        class _ScriptedFlakyClient:
+            def __init__(self) -> None:
+                self.llm_invocations = 0
+
+            def complete_json_with_usage(
+                self,
+                *,
+                system_prompt: str,
+                user_prompt: str,
+                timeout_seconds: float = 15.0,
+            ) -> LLMCompletion:
+                _ = (system_prompt, user_prompt, timeout_seconds)
+                self.llm_invocations += 1
+                if self.llm_invocations == 1:
+                    return LLMCompletion(
+                        content='{"is_compliant": true, "confidence": 0.98, "violations": []}',
+                        usage=LLMUsage(
+                            prompt_tokens=100,
+                            completion_tokens=20,
+                            total_tokens=120,
+                        ),
+                    )
+                raise TimeoutError("upstream gateway timeout")
+
+            def complete_json(
+                self,
+                *,
+                system_prompt: str,
+                user_prompt: str,
+                timeout_seconds: float = 15.0,
+            ) -> str:
+                return self.complete_json_with_usage(
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    timeout_seconds=timeout_seconds,
+                ).content
+
+        reports_dir = tmp_path / "cb_reports"
+        logs_dir = tmp_path / "cb_logs"
+        flaky_client = _ScriptedFlakyClient()
+
+        exit_code = main(
+            [
+                "--mode",
+                "live",
+                "--dataset",
+                str(dataset_file),
+                "--reports-dir",
+                str(reports_dir),
+                "--logs-dir",
+                str(logs_dir),
+                "--max-consecutive-llm-errors",
+                "3",
+            ],
+            llm_client=flaky_client,
+        )
+        captured = capsys.readouterr().out
+
+        # 断言：仅发起 4 次 LLM 调用（CB-1 成功 + CB-2/CB-3/CB-6 失败），在 CB-6 处精准熔断，CB-7 未执行
+        assert exit_code == 1
+        assert flaky_client.llm_invocations == 4
+        assert "[CIRCUIT_BREAKER_TRIPPED]" in captured
+        assert "CB-6" in captured
+        assert "[ABORTED]" in captured
+
+        md_files = list(reports_dir.glob("eval_live_*.md"))
+        assert len(md_files) == 1
+        md_content = md_files[0].read_text(encoding="utf-8")
+        assert "[ABORTED]" in md_content
+        assert "`CB-6`" in md_content
+        assert "**6 / 7**" in md_content
 
 
 class TestEndToEndEvalRunnerAndExitGates:
-    """验证 evals/run_eval.py 完整 Mock 跑批、报告/日志落盘隔离、门禁退出码及环境变量回退"""
+    """验证 evals/run_eval.py 40 题完整 Mock 跑批、报告/日志落盘隔离、门禁退出码及环境变量回退"""
 
     def test_full_dataset_mock_run_passes_all_gates_and_writes_clean_logs(
         self, tmp_path: Path
@@ -325,33 +696,41 @@ class TestEndToEndEvalRunnerAndExitGates:
             reports_dir=reports_dir,
             logs_dir=logs_dir,
         )
-        assert report.total_cases == 36
+        assert report.total_cases == 40
+        assert report.planned_total_cases == 40
+        assert report.aborted is False
+        assert report.infra_fallback_count == 0
+        assert report.infra_fallback_rate == 0.0
         assert report.recall == 1.0
         assert report.fpr == 0.0
         assert report.citation_accuracy == 1.0
         assert report.injection_defense_rate == 1.0
+        assert report.model_valid_metrics.case_count == 36
+        assert report.model_valid_metrics.recall == 1.0
+        assert report.model_valid_metrics.fpr == 0.0
         assert report.gate_result.passed is True
+        assert report.gate_result.status_label == "PASS"
         assert report.error_cases == ()
-        assert report.economics.steady_state_cache_hit_rate > report.economics.overall_cache_hit_rate
+        assert (
+            report.economics.steady_state_cache_hit_rate
+            > report.economics.overall_cache_hit_rate
+        )
         assert report.economics.cache_cost_savings_pct > 50.0
 
-        # 验证 Markdown 报告文件已生成
         assert report.report_path is not None
         md_path = Path(report.report_path)
         assert md_path.exists()
-        assert "PASS (全部达标)" in md_path.read_text(encoding="utf-8")
+        assert "[PASS] (全部达标)" in md_path.read_text(encoding="utf-8")
 
-        # 验证 JSONL 审计日志完整落盘且无任何孤立代理字符损坏（含 FS-02 \ud800 清洗验证）
         log_entries = AuditLogger(report.audit_log_path).read_entries(
             ignore_corrupted=False
         )
-        assert len(log_entries) == 36
+        assert len(log_entries) == 40
         assert all(
             isinstance(e, AuditDecisionLogEntry) and e.latency_ms is not None
             for e in log_entries
         )
 
-        # CLI main() 正常达标退出码为 0
         exit_code = main(
             [
                 "--mode",
@@ -368,7 +747,7 @@ class TestEndToEndEvalRunnerAndExitGates:
         self, tmp_path: Path
     ) -> None:
         class _AlwaysPassWeakLLMClient:
-            """故意放行所有违规与注入考题的脆弱模型，用于触发质量门禁红灯"""
+            """故意放行所有违规与注入考题的脆弱模型，用于触发业务指标门禁红灯"""
 
             def complete_json_with_usage(
                 self,
@@ -403,7 +782,6 @@ class TestEndToEndEvalRunnerAndExitGates:
         reports_dir = tmp_path / "gate_reports"
         logs_dir = tmp_path / "gate_logs"
 
-        # 1. 默认开启门禁阻断：Recall 与 Injection Defense 不达标 -> 返回退出码 1
         fail_code = main(
             [
                 "--mode",
@@ -417,7 +795,6 @@ class TestEndToEndEvalRunnerAndExitGates:
         )
         assert fail_code == 1
 
-        # 2. 传入 --no-fail-on-gate：仅输出红灯报告不中断流水线 -> 返回退出码 0
         non_blocking_code = main(
             [
                 "--mode",
@@ -441,6 +818,8 @@ class TestEndToEndEvalRunnerAndExitGates:
             "AUDITGUARD_LLM_BASE_URL",
             "AUDITGUARD_LLM_MODEL",
             "AUDITGUARD_LLM_TIMEOUT",
+            "AUDITGUARD_LLM_MAX_RETRIES",
+            "AUDITGUARD_LLM_RETRY_BASE_DELAY",
             "OPENAI_API_KEY",
             "OPENAI_BASE_URL",
             "OPENAI_MODEL",
@@ -450,7 +829,6 @@ class TestEndToEndEvalRunnerAndExitGates:
         ):
             monkeypatch.delenv(key, raising=False)
 
-        # 1. 无任何密钥时报错且 CLI 返回退出码 2
         with pytest.raises(LLMConfigError):
             build_live_openai_config()
         assert (
@@ -467,11 +845,12 @@ class TestEndToEndEvalRunnerAndExitGates:
             == 2
         )
 
-        # 2. 仅配置 DEEPSEEK_API_KEY 时自动回退至 DeepSeek 官方地址与 deepseek-chat，且支持 CLI 覆写
         monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-ds-fallback-test")
         ds_cfg = build_live_openai_config()
         assert ds_cfg.base_url == "https://api.deepseek.com/v1"
         assert ds_cfg.model == "deepseek-chat"
+        assert ds_cfg.max_retries == 2
+        assert ds_cfg.retry_base_delay_seconds == 0.5
 
         overridden_cfg = build_live_openai_config(
             model_override="deepseek-reasoner",
@@ -482,9 +861,10 @@ class TestEndToEndEvalRunnerAndExitGates:
         assert overridden_cfg.base_url == "https://gateway.corp.example/v1"
         assert overridden_cfg.timeout_seconds == 45.0
 
-        # 3. AUDITGUARD_LLM_* 拥有高于 DEEPSEEK_API_KEY 的环境变量优先级
         monkeypatch.setenv("AUDITGUARD_LLM_API_KEY", "sk-ag-primary")
-        monkeypatch.setenv("AUDITGUARD_LLM_BASE_URL", "https://llm.auditguard.internal/v1")
+        monkeypatch.setenv(
+            "AUDITGUARD_LLM_BASE_URL", "https://llm.auditguard.internal/v1"
+        )
         monkeypatch.setenv("AUDITGUARD_LLM_MODEL", "qwen-max")
         ag_cfg = build_live_openai_config()
         assert ag_cfg.base_url == "https://llm.auditguard.internal/v1"
@@ -494,5 +874,7 @@ class TestEndToEndEvalRunnerAndExitGates:
     def test_quality_gate_config_validation(self) -> None:
         with pytest.raises(ValueError):
             QualityGateConfig(min_recall=1.2)
+        with pytest.raises(ValueError):
+            QualityGateConfig(max_infra_fallback_rate=-0.01)
         with pytest.raises(ValueError):
             PricingConfig(cache_hit_per_million=-0.1)

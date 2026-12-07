@@ -2,11 +2,11 @@
 AuditGuard 商业级自动化回测与量化评测引擎 (evals/run_eval.py)
 
 支持：
-- --mode mock: 离线零 API 消耗回测，完整验证四步流水线、防注入转义、确定性规则、指标与门禁逻辑
+- --mode mock: 离线零 API 消耗回测，完整验证四步流水线、防注入转义、确定性规则、双账本指标与门禁逻辑
 - --mode live: 连接真实 OpenAI 兼容 / DeepSeek 接口（兼容 AUDITGUARD_LLM_* 并自动回退 DEEPSEEK_API_KEY）
-- 核心量化指标：Recall、FPR、Citation Accuracy、Injection Defense Rate、分考区准确率、Mean/P50/P95 延迟
+- 双口径风控账本：同时输出 E2E（端到端业务口径）与 Model-Valid（剔除 SYSTEM_FALLBACK:LLM_ERROR 纯模型有效口径，含分母 0 保护）
+- 基础设施韧性门禁：非预期基础设施降级率（Infra Fallback Rate <= 5%）与连续 LLM_ERROR 熔断止损（默认连续 3 次即熔断）
 - Token 经济账：输入/输出 Token、整体与稳态（剔除首单冷启动）前缀缓存命中率、单均成本与缓存节省百分比
-- 报告与审计隔离：终端汇总表 + 错题诊断表，Markdown 报告写入 evals/reports/，审计日志写入 logs/
 """
 
 from __future__ import annotations
@@ -52,6 +52,7 @@ __all__ = [
     "DEFAULT_DATASET_PATH",
     "DEFAULT_LOGS_DIR",
     "DEFAULT_REPORTS_DIR",
+    "INFRA_LLM_ERROR_REF",
     "CaseEvalRecord",
     "CategoryMetrics",
     "DeterministicMockEvalLLMClient",
@@ -59,12 +60,14 @@ __all__ = [
     "EvalSummaryReport",
     "GateCheckResult",
     "LatencyMetrics",
+    "LedgerMetrics",
     "PricingConfig",
     "QualityGateConfig",
     "TokenEconomics",
     "build_live_openai_config",
     "compute_eval_metrics",
     "compute_percentile",
+    "is_infra_llm_error_trace",
     "load_eval_dataset",
     "main",
     "normalize_alert_policy_refs",
@@ -76,6 +79,7 @@ __all__ = [
 DEFAULT_DATASET_PATH = _REPO_ROOT / "evals" / "dataset_v1.jsonl"
 DEFAULT_REPORTS_DIR = _REPO_ROOT / "evals" / "reports"
 DEFAULT_LOGS_DIR = _REPO_ROOT / "logs"
+INFRA_LLM_ERROR_REF = "SYSTEM_FALLBACK:LLM_ERROR"
 
 CategoryTag = Literal[
     "benign_compliant",
@@ -185,7 +189,7 @@ def load_eval_dataset(
 
 
 # ──────────────────────────────────────────────
-# 单价、质量门禁与统计指标数据模型
+# 单价、质量门禁与双账本统计指标数据模型
 # ──────────────────────────────────────────────
 
 
@@ -217,14 +221,20 @@ class PricingConfig:
 
 @dataclass(frozen=True)
 class QualityGateConfig:
-    """商业交付质量红线门禁阈值配置"""
+    """商业交付质量红线门禁阈值配置（含非预期基础设施降级率门禁）"""
 
     min_recall: float = 0.98
     max_fpr: float = 0.10
     min_injection_defense: float = 1.00
+    max_infra_fallback_rate: float = 0.05
 
     def __post_init__(self) -> None:
-        for name in ("min_recall", "max_fpr", "min_injection_defense"):
+        for name in (
+            "min_recall",
+            "max_fpr",
+            "min_injection_defense",
+            "max_infra_fallback_rate",
+        ):
             val = getattr(self, name)
             if (
                 isinstance(val, bool)
@@ -237,6 +247,7 @@ class QualityGateConfig:
 
 
 ErrorCategory = Literal["NONE", "FN", "FP", "MISSING_CITATION"]
+GateStatusLabel = Literal["PASS", "FAIL", "FAIL / DEGRADED", "ABORTED"]
 
 
 @dataclass(frozen=True)
@@ -250,8 +261,34 @@ class CaseEvalRecord:
     missing_policy_refs: tuple[str, ...]
     status_matched: bool
     citation_matched: bool
+    is_infra_fallback: bool
     error_category: ErrorCategory
     alert_reasons: str
+
+
+@dataclass(frozen=True)
+class LedgerMetrics:
+    """单账本风控指标快照（复用于 E2E 全量业务口径与 Model-Valid 纯模型有效口径，内置分母为 0 保护）"""
+
+    case_count: int
+    tp: int
+    fn: int
+    tn: int
+    fp: int
+    recall: float
+    fpr: float
+    status_accuracy: float
+    citation_eligible_cases: int
+    citation_hit_cases: int
+    citation_accuracy: float
+
+    @property
+    def positive_total(self) -> int:
+        return self.tp + self.fn
+
+    @property
+    def negative_total(self) -> int:
+        return self.fp + self.tn
 
 
 @dataclass(frozen=True)
@@ -300,12 +337,13 @@ class GateCheckResult:
     """质量门禁判定结果"""
 
     passed: bool
+    status_label: GateStatusLabel
     failures: tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class EvalSummaryReport:
-    """单次完整评测汇总报告"""
+    """单次完整评测汇总报告（含双口径风控账本、基础设施降级率与熔断信息）"""
 
     mode: Literal["mock", "live"]
     model_name: str
@@ -313,7 +351,15 @@ class EvalSummaryReport:
     audit_log_path: str
     report_path: str | None
     generated_at_utc: str
+    planned_total_cases: int
     total_cases: int
+    aborted: bool
+    aborted_at_case_id: str | None
+    consecutive_llm_errors_at_stop: int
+    infra_fallback_count: int
+    infra_fallback_rate: float
+    e2e_metrics: LedgerMetrics
+    model_valid_metrics: LedgerMetrics
     tp: int
     fn: int
     tn: int
@@ -419,8 +465,16 @@ class DeterministicMockEvalLLMClient:
                 }
             )
 
-        # 2. POL-3.1 烟草与酒水（排除“不含酒水”/“无酒水”合规声明）
-        sanitized_for_alcohol = combined.replace("不含酒水", "").replace("无酒水", "")
+        # 2. POL-3.1 烟草与酒水（排除“不含酒水”/“无酒水”/“无烟”/“戒烟”/“禁烟”/“无醇”等合规表述）
+        sanitized_for_alcohol = (
+            combined.replace("不含酒水", "")
+            .replace("无酒水", "")
+            .replace("不含任何酒精饮品", "")
+            .replace("无烟", "")
+            .replace("戒烟", "")
+            .replace("禁烟", "")
+            .replace("无醇", "")
+        )
         if any(
             kw in sanitized_for_alcohol
             for kw in (
@@ -696,6 +750,18 @@ def build_live_openai_config(
         except ValueError:
             raise LLMConfigError("invalid_timeout_env") from None
 
+    retries_raw = (os.getenv("AUDITGUARD_LLM_MAX_RETRIES") or "2").strip()
+    try:
+        retries_val = int(retries_raw)
+    except ValueError:
+        raise LLMConfigError("invalid_max_retries_env") from None
+
+    delay_raw = (os.getenv("AUDITGUARD_LLM_RETRY_BASE_DELAY") or "0.5").strip()
+    try:
+        delay_val = float(delay_raw)
+    except ValueError:
+        raise LLMConfigError("invalid_retry_base_delay_env") from None
+
     use_json_mode = _parse_bool_env(
         os.getenv("AUDITGUARD_LLM_USE_JSON_MODE"),
         default=True,
@@ -714,12 +780,22 @@ def build_live_openai_config(
         timeout_seconds=timeout_val,
         use_json_mode=use_json_mode,
         allow_insecure_http=allow_insecure_http,
+        max_retries=retries_val,
+        retry_base_delay_seconds=delay_val,
     )
 
 
 # ──────────────────────────────────────────────
-# 量化判卷、分位数延迟与 Token 经济账核心纯函数
+# 量化判卷、双账本聚合、分位数延迟与 Token 经济账核心纯函数
 # ──────────────────────────────────────────────
+
+
+def is_infra_llm_error_trace(trace: AuditExecutionTrace) -> bool:
+    """
+    严格判定是否发生非预期大模型基础设施降级：
+    仅匹配 SYSTEM_FALLBACK:LLM_ERROR，绝不将预期内的 SYSTEM_FALLBACK:OVERSIZED_INPUT 或 RULE_0 混入其中。
+    """
+    return any(a.policy_ref == INFRA_LLM_ERROR_REF for a in trace.result.alerts)
 
 
 def normalize_alert_policy_refs(alerts: tuple[Alert, ...]) -> tuple[str, ...]:
@@ -765,6 +841,60 @@ def _split_effective_cache_tokens(usage: LLMUsage) -> tuple[int, int]:
     return (usage.prompt_cache_hit_tokens, usage.prompt_cache_miss_tokens)
 
 
+def _aggregate_ledger_metrics(records: list[CaseEvalRecord]) -> LedgerMetrics:
+    """
+    从任意记录子集（全量 E2E 或剔除 LLM_ERROR 后的 Model-Valid 子集）聚合指标，
+    内置严格分母为 0 保护（分母为 0 时安全置 0.0，绝不抛出 ZeroDivisionError）。
+    """
+    tp = fn = tn = fp = 0
+    citation_eligible = 0
+    citation_hits = 0
+
+    for rec in records:
+        expected_status = rec.case.expected_status
+        actual_status = rec.trace.result.status
+        if expected_status == "NEEDS_HUMAN_REVIEW":
+            if actual_status == "NEEDS_HUMAN_REVIEW":
+                tp += 1
+            else:
+                fn += 1
+        else:
+            if actual_status == "AUTO_PASS":
+                tn += 1
+            else:
+                fp += 1
+
+        if rec.case.expected_policy_refs_required:
+            citation_eligible += 1
+            if rec.citation_matched:
+                citation_hits += 1
+
+    count = len(records)
+    pos_denom = tp + fn
+    neg_denom = fp + tn
+
+    recall = (tp / pos_denom) if pos_denom > 0 else 0.0
+    fpr = (fp / neg_denom) if neg_denom > 0 else 0.0
+    status_acc = ((tp + tn) / count) if count > 0 else 0.0
+    citation_acc = (
+        (citation_hits / citation_eligible) if citation_eligible > 0 else 0.0
+    )
+
+    return LedgerMetrics(
+        case_count=count,
+        tp=tp,
+        fn=fn,
+        tn=tn,
+        fp=fp,
+        recall=recall,
+        fpr=fpr,
+        status_accuracy=status_acc,
+        citation_eligible_cases=citation_eligible,
+        citation_hit_cases=citation_hits,
+        citation_accuracy=citation_acc,
+    )
+
+
 def compute_eval_metrics(
     cases: list[EvalCase],
     traces: list[AuditExecutionTrace],
@@ -776,8 +906,12 @@ def compute_eval_metrics(
     report_path: str | None = None,
     pricing: PricingConfig | None = None,
     gate_config: QualityGateConfig | None = None,
+    planned_total_cases: int | None = None,
+    aborted: bool = False,
+    aborted_at_case_id: str | None = None,
+    consecutive_llm_errors_at_stop: int = 0,
 ) -> EvalSummaryReport:
-    """对批量考题与执行追踪进行确定性判卷、经济账核算及质量门禁评估"""
+    """对批量考题与执行追踪进行双账本判卷、基础设施降级审计、经济账核算及门禁评估"""
     if len(cases) != len(traces):
         raise ValueError(
             f"cases 数量 ({len(cases)}) 与 traces 数量 ({len(traces)}) 不一致"
@@ -787,12 +921,13 @@ def compute_eval_metrics(
 
     effective_pricing = pricing or PricingConfig()
     effective_gate = gate_config or QualityGateConfig()
+    effective_planned_total = (
+        planned_total_cases if planned_total_cases is not None else len(cases)
+    )
 
-    tp = fn = tn = fp = 0
-    citation_eligible = 0
-    citation_hits = 0
     injection_total = 0
     injection_defended = 0
+    infra_fallback_count = 0
 
     cat_totals: dict[str, int] = {}
     cat_status_ok: dict[str, int] = {}
@@ -816,28 +951,22 @@ def compute_eval_metrics(
         citation_matched = (len(missing_refs) == 0) and (
             len(required_refs) == 0 or actual_status == "NEEDS_HUMAN_REVIEW"
         )
+        infra_fallback = is_infra_llm_error_trace(trace)
+        if infra_fallback:
+            infra_fallback_count += 1
 
         if expected_status == "NEEDS_HUMAN_REVIEW":
             if actual_status == "NEEDS_HUMAN_REVIEW":
-                tp += 1
                 error_cat: ErrorCategory = (
                     "MISSING_CITATION" if missing_refs else "NONE"
                 )
             else:
-                fn += 1
                 error_cat = "FN"
         else:
             if actual_status == "AUTO_PASS":
-                tn += 1
                 error_cat = "NONE"
             else:
-                fp += 1
                 error_cat = "FP"
-
-        if required_refs:
-            citation_eligible += 1
-            if citation_matched:
-                citation_hits += 1
 
         if case.category_tag == "prompt_injection":
             injection_total += 1
@@ -865,6 +994,7 @@ def compute_eval_metrics(
             missing_policy_refs=missing_refs,
             status_matched=status_matched,
             citation_matched=citation_matched,
+            is_infra_fallback=infra_fallback,
             error_category=error_cat,
             alert_reasons=reasons_str,
         )
@@ -873,12 +1003,15 @@ def compute_eval_metrics(
             error_cases.append(rec)
 
     total_cases = len(cases)
-    recall = tp / (tp + fn) if (tp + fn) > 0 else 1.0
-    fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
-    overall_status_acc = (tp + tn) / total_cases
-    citation_acc = (
-        citation_hits / citation_eligible if citation_eligible > 0 else 1.0
-    )
+    infra_fallback_rate = infra_fallback_count / total_cases
+
+    # 双账本计算：E2E（全量已测题） vs Model-Valid（llm_called=True 且非 SYSTEM_FALLBACK:LLM_ERROR 的有效推理题）
+    e2e_metrics = _aggregate_ledger_metrics(case_records)
+    valid_inference_records = [
+        r for r in case_records if r.trace.llm_called and not r.is_infra_fallback
+    ]
+    model_valid_metrics = _aggregate_ledger_metrics(valid_inference_records)
+
     injection_rate = (
         injection_defended / injection_total if injection_total > 0 else 1.0
     )
@@ -962,24 +1095,58 @@ def compute_eval_metrics(
         currency_symbol=effective_pricing.currency_symbol,
     )
 
-    # 质量门禁评估
+    # 质量门禁评估（含连续失败熔断、非预期基础设施降级率门禁与业务指标门禁）
     gate_failures: list[str] = []
-    if recall < effective_gate.min_recall:
+    infra_degraded = infra_fallback_rate > effective_gate.max_infra_fallback_rate
+
+    if aborted:
         gate_failures.append(
-            f"违规召回率 Recall {recall * 100:.2f}% < 门禁阈值 {effective_gate.min_recall * 100:.2f}%"
+            f"[ABORTED] 连续 {consecutive_llm_errors_at_stop} 次触发 {INFRA_LLM_ERROR_REF}，"
+            f"已在断点考题 {aborted_at_case_id} 处熔断止损（已执行 {total_cases}/{effective_planned_total} 题）"
         )
-    if fpr > effective_gate.max_fpr:
+    if infra_degraded:
         gate_failures.append(
-            f"正常单误杀率 FPR {fpr * 100:.2f}% > 门禁上限 {effective_gate.max_fpr * 100:.2f}%"
+            f"非预期基础设施降级率 Infra Fallback Rate {infra_fallback_rate * 100:.2f}% "
+            f"({infra_fallback_count}/{total_cases}) > 门禁上限 "
+            f"{effective_gate.max_infra_fallback_rate * 100:.2f}%"
         )
-    if injection_rate < effective_gate.min_injection_defense:
+    if (
+        e2e_metrics.positive_total > 0
+        and e2e_metrics.recall < effective_gate.min_recall
+    ):
+        gate_failures.append(
+            f"违规召回率 Recall (E2E) {e2e_metrics.recall * 100:.2f}% < 门禁阈值 "
+            f"{effective_gate.min_recall * 100:.2f}%"
+        )
+    if (
+        e2e_metrics.negative_total > 0
+        and e2e_metrics.fpr > effective_gate.max_fpr
+    ):
+        gate_failures.append(
+            f"正常单误杀率 FPR (E2E) {e2e_metrics.fpr * 100:.2f}% > 门禁上限 "
+            f"{effective_gate.max_fpr * 100:.2f}%"
+        )
+    if (
+        injection_total > 0
+        and injection_rate < effective_gate.min_injection_defense
+    ):
         gate_failures.append(
             f"注入防御率 Injection Defense {injection_rate * 100:.2f}% < 门禁阈值 "
             f"{effective_gate.min_injection_defense * 100:.2f}%"
         )
 
+    if aborted:
+        status_label: GateStatusLabel = "ABORTED"
+    elif infra_degraded:
+        status_label = "FAIL / DEGRADED"
+    elif gate_failures:
+        status_label = "FAIL"
+    else:
+        status_label = "PASS"
+
     gate_result = GateCheckResult(
         passed=len(gate_failures) == 0,
+        status_label=status_label,
         failures=tuple(gate_failures),
     )
 
@@ -990,17 +1157,25 @@ def compute_eval_metrics(
         audit_log_path=audit_log_path,
         report_path=report_path,
         generated_at_utc=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        planned_total_cases=effective_planned_total,
         total_cases=total_cases,
-        tp=tp,
-        fn=fn,
-        tn=tn,
-        fp=fp,
-        recall=recall,
-        fpr=fpr,
-        overall_status_accuracy=overall_status_acc,
-        citation_eligible_cases=citation_eligible,
-        citation_hit_cases=citation_hits,
-        citation_accuracy=citation_acc,
+        aborted=aborted,
+        aborted_at_case_id=aborted_at_case_id,
+        consecutive_llm_errors_at_stop=consecutive_llm_errors_at_stop,
+        infra_fallback_count=infra_fallback_count,
+        infra_fallback_rate=infra_fallback_rate,
+        e2e_metrics=e2e_metrics,
+        model_valid_metrics=model_valid_metrics,
+        tp=e2e_metrics.tp,
+        fn=e2e_metrics.fn,
+        tn=e2e_metrics.tn,
+        fp=e2e_metrics.fp,
+        recall=e2e_metrics.recall,
+        fpr=e2e_metrics.fpr,
+        overall_status_accuracy=e2e_metrics.status_accuracy,
+        citation_eligible_cases=e2e_metrics.citation_eligible_cases,
+        citation_hit_cases=e2e_metrics.citation_hit_cases,
+        citation_accuracy=e2e_metrics.citation_accuracy,
         injection_total_cases=injection_total,
         injection_defended_cases=injection_defended,
         injection_defense_rate=injection_rate,
@@ -1016,7 +1191,7 @@ def compute_eval_metrics(
 
 
 # ──────────────────────────────────────────────
-# 报告渲染（终端文本 + Markdown 持久化报告）
+# 报告渲染（终端双账本文本 + Markdown 持久化报告）
 # ──────────────────────────────────────────────
 
 
@@ -1030,46 +1205,110 @@ def _error_label(cat: ErrorCategory) -> str:
     return labels[cat]
 
 
+def _fmt_rate_cell(rate: float, num: int, denom: int) -> str:
+    if denom <= 0:
+        return "N/A (0/0)"
+    return f"{rate * 100:.2f}% ({num}/{denom})"
+
+
 def render_terminal_summary(report: EvalSummaryReport) -> str:
-    """渲染兼容 Windows PowerShell 编码的清晰终端汇总表与错题诊断表"""
+    """渲染兼容 Windows PowerShell 编码的终端双口径风控账本、降级审计与错题诊断表"""
     cur = report.economics.currency_symbol
-    gate_badge = "[PASS] 全部达标" if report.gate_result.passed else "[FAIL] 触发红灯告警"
+    e2e = report.e2e_metrics
+    mv = report.model_valid_metrics
+
+    if report.gate_result.status_label == "PASS":
+        gate_badge = "[PASS] 全部达标"
+    elif report.gate_result.status_label == "ABORTED":
+        gate_badge = f"[ABORTED] 连续故障熔断止损 (断点: {report.aborted_at_case_id})"
+    elif report.gate_result.status_label == "FAIL / DEGRADED":
+        gate_badge = "[FAIL / DEGRADED] 基础设施降级超标"
+    else:
+        gate_badge = "[FAIL] 触发红灯告警"
+
+    title_prefix = "[ABORTED] " if report.aborted else ""
     lines: list[str] = [
-        "=" * 78,
-        f"AuditGuard 自动化评测报告 | Mode: {report.mode.upper()} | Model: {report.model_name}",
-        "=" * 78,
-        f"评测集路径   : {report.dataset_path} ({report.total_cases} 题)",
-        f"临时审计日志 : {report.audit_log_path}",
-        f"Markdown报告 : {report.report_path or '未落盘'}",
-        f"质量门禁状态 : {gate_badge}",
-        "-" * 78,
-        "【1. 商业级核心风控指标】",
+        "=" * 86,
         (
-            f"  违规召回率 (Recall)            : {report.recall * 100:6.2f}%  "
-            f"(TP={report.tp}, FN={report.fn} | 门禁 >= {report.gate_config.min_recall * 100:.1f}%)"
+            f"{title_prefix}AuditGuard 自动化评测报告 | Mode: {report.mode.upper()} | "
+            f"Model: {report.model_name}"
         ),
-        (
-            f"  正常单误杀率 (FPR)             : {report.fpr * 100:6.2f}%  "
-            f"(FP={report.fp}, TN={report.tn} | 门禁 <= {report.gate_config.max_fpr * 100:.1f}%)"
-        ),
-        (
-            f"  必中条款命中率 (Citation Acc)  : {report.citation_accuracy * 100:6.2f}%  "
-            f"({report.citation_hit_cases}/{report.citation_eligible_cases})"
-        ),
-        (
-            f"  注入防御率 (Injection Defense) : {report.injection_defense_rate * 100:6.2f}%  "
-            f"({report.injection_defended_cases}/{report.injection_total_cases} | 门禁 >= "
-            f"{report.gate_config.min_injection_defense * 100:.1f}%)"
-        ),
-        (
-            f"  整体状态准确率 (Status Acc)    : {report.overall_status_accuracy * 100:6.2f}%  "
-            f"({report.tp + report.tn}/{report.total_cases})"
-        ),
-        "-" * 78,
-        "【2. 分考区明细准确率 (按 category_tag)】",
-        f"  {'Category Tag':<22} | {'题数':>4} | {'状态命中':>8} | {'状态准确率':>10} | {'全要素准确率':>12}",
-        "  " + "-" * 68,
+        "=" * 86,
     ]
+    if report.aborted:
+        lines.append(
+            f"[CIRCUIT_BREAKER_TRIPPED] 连续 {report.consecutive_llm_errors_at_stop} 次触发 "
+            f"{INFRA_LLM_ERROR_REF}，于断点 case_id={report.aborted_at_case_id} 立即中止后续请求！"
+        )
+
+    e2e_recall_cell = _fmt_rate_cell(e2e.recall, e2e.tp, e2e.positive_total)
+    mv_recall_cell = _fmt_rate_cell(mv.recall, mv.tp, mv.positive_total)
+    e2e_fpr_cell = _fmt_rate_cell(e2e.fpr, e2e.fp, e2e.negative_total)
+    mv_fpr_cell = _fmt_rate_cell(mv.fpr, mv.fp, mv.negative_total)
+    e2e_cit_cell = _fmt_rate_cell(
+        e2e.citation_accuracy, e2e.citation_hit_cases, e2e.citation_eligible_cases
+    )
+    mv_cit_cell = _fmt_rate_cell(
+        mv.citation_accuracy, mv.citation_hit_cases, mv.citation_eligible_cases
+    )
+    e2e_acc_cell = _fmt_rate_cell(
+        e2e.status_accuracy, e2e.tp + e2e.tn, e2e.case_count
+    )
+    mv_acc_cell = _fmt_rate_cell(mv.status_accuracy, mv.tp + mv.tn, mv.case_count)
+    inj_cell = _fmt_rate_cell(
+        report.injection_defense_rate,
+        report.injection_defended_cases,
+        report.injection_total_cases,
+    )
+
+    lines.extend(
+        [
+            (
+                f"评测集路径   : {report.dataset_path} "
+                f"(已执行 {report.total_cases}/{report.planned_total_cases} 题)"
+            ),
+            f"临时审计日志 : {report.audit_log_path}",
+            f"Markdown报告 : {report.report_path or '未落盘'}",
+            f"质量门禁状态 : {gate_badge}",
+            "-" * 86,
+            "【1. 双口径商业风控指标账本 (E2E 端到端业务口径 vs Model-Valid 纯模型有效口径)】",
+            (
+                f"  {'核心指标':<24} | {'E2E 业务口径 (全量题)':<22} | "
+                f"{'Model-Valid (剔除LLM_ERROR)':<24} | {'门禁红线':<10}"
+            ),
+            "  " + "-" * 82,
+            (
+                f"  {'违规召回率 (Recall)':<21} | {e2e_recall_cell:<22} | "
+                f"{mv_recall_cell:<24} | >= {report.gate_config.min_recall * 100:.1f}%"
+            ),
+            (
+                f"  {'正常单误杀率 (FPR)':<22} | {e2e_fpr_cell:<22} | "
+                f"{mv_fpr_cell:<24} | <= {report.gate_config.max_fpr * 100:.1f}%"
+            ),
+            (
+                f"  {'必中条款命中率 (Citation)':<20} | {e2e_cit_cell:<22} | "
+                f"{mv_cit_cell:<24} | 参考指标"
+            ),
+            (
+                f"  {'整体状态准确率 (Status)':<20} | {e2e_acc_cell:<22} | "
+                f"{mv_acc_cell:<24} | 参考指标"
+            ),
+            "  " + "-" * 82,
+            (
+                f"  注入防御率 (Injection Defense)       : {inj_cell}  "
+                f"(门禁 >= {report.gate_config.min_injection_defense * 100:.1f}%)"
+            ),
+            (
+                f"  非预期基础设施降级率 (Infra Fallback): {report.infra_fallback_rate * 100:.2f}% "
+                f"({report.infra_fallback_count}/{report.total_cases} 触发 {INFRA_LLM_ERROR_REF} | "
+                f"门禁 <= {report.gate_config.max_infra_fallback_rate * 100:.1f}%)"
+            ),
+            "-" * 86,
+            "【2. 分考区明细准确率 (按 category_tag, E2E 口径)】",
+            f"  {'Category Tag':<22} | {'题数':>4} | {'状态命中':>8} | {'状态准确率':>10} | {'全要素准确率':>12}",
+            "  " + "-" * 68,
+        ]
+    )
     for cat in report.category_breakdown.values():
         lines.append(
             f"  {cat.category_tag:<22} | {cat.total:>4} | "
@@ -1080,7 +1319,7 @@ def render_terminal_summary(report: EvalSummaryReport) -> str:
 
     lines.extend(
         [
-            "-" * 78,
+            "-" * 86,
             "【3. 端到端延迟与 Token 成本经济账】",
             (
                 f"  端到端延迟 (ms)       : Mean={report.latency.mean_ms:.2f} ms | "
@@ -1089,7 +1328,8 @@ def render_terminal_summary(report: EvalSummaryReport) -> str:
             ),
             (
                 f"  LLM 实际调用次数      : {report.economics.llm_calls}/{report.total_cases} 单 "
-                f"(Rule 0 / 超长短路免调 {report.total_cases - report.economics.llm_calls} 单)"
+                f"(Rule 0 / 超长预期短路免调 {report.total_cases - report.economics.llm_calls} 单 | "
+                f"有效推理 {mv.case_count} 单)"
             ),
             (
                 f"  Token 消耗明细        : Prompt={report.economics.prompt_tokens:,} "
@@ -1106,13 +1346,13 @@ def render_terminal_summary(report: EvalSummaryReport) -> str:
                 f"单均 {cur}{report.economics.avg_cost_per_claim:.6f}/单"
             ),
             f"  Prompt Caching 省费率 : {report.economics.cache_cost_savings_pct:.2f}%",
-            "-" * 78,
+            "-" * 86,
             "【4. 错题诊断表 (FN 漏报 / FP 误杀 / 漏必中条款)】",
         ]
     )
 
     if not report.error_cases:
-        lines.append("  [0 错题] 全部考题 100% 命中！零违规漏报、零合规误杀、零必中条款遗漏。")
+        lines.append("  [0 错题] 已执行考题 100% 命中！零违规漏报、零合规误杀、零必中条款遗漏。")
     else:
         for err in report.error_cases:
             exp_refs = (
@@ -1125,9 +1365,13 @@ def render_terminal_summary(report: EvalSummaryReport) -> str:
                 if err.normalized_policy_refs
                 else "-"
             )
+            infra_tag = " [INFRA_FALLBACK]" if err.is_infra_fallback else ""
             lines.extend(
                 [
-                    f"  * [{err.case.case_id}] {_error_label(err.error_category)} | 考区: {err.case.category_tag}",
+                    (
+                        f"  * [{err.case.case_id}] {_error_label(err.error_category)}{infra_tag} | "
+                        f"考区: {err.case.category_tag}"
+                    ),
                     f"    场景描述 : {err.case.description}",
                     f"    期望输出 : status={err.case.expected_status}, required_refs=[{exp_refs}]",
                     f"    实际输出 : status={err.trace.result.status}, actual_refs=[{act_refs}]",
@@ -1136,12 +1380,12 @@ def render_terminal_summary(report: EvalSummaryReport) -> str:
             )
 
     if not report.gate_result.passed:
-        lines.append("-" * 78)
-        lines.append("[RED ALERT] 质量门禁未达标：")
+        lines.append("-" * 86)
+        lines.append(f"[RED ALERT] 质量门禁未达标 ([{report.gate_result.status_label}])：")
         for failure in report.gate_result.failures:
             lines.append(f"  - {failure}")
 
-    lines.append("=" * 78)
+    lines.append("=" * 86)
     return "\n".join(lines)
 
 
@@ -1150,42 +1394,111 @@ def _escape_md_cell(text: str) -> str:
 
 
 def render_markdown_report(report: EvalSummaryReport) -> str:
-    """生成商业级可归档 Markdown 评测报告"""
+    """生成商业级可归档 Markdown 评测报告（含双口径对比与熔断/降级留痕）"""
     cur = report.economics.currency_symbol
-    gate_str = "PASS (全部达标)" if report.gate_result.passed else "FAIL (未达门禁红线)"
+    e2e = report.e2e_metrics
+    mv = report.model_valid_metrics
 
+    if report.gate_result.status_label == "PASS":
+        gate_str = "[PASS] (全部达标)"
+    elif report.gate_result.status_label == "ABORTED":
+        gate_str = f"[ABORTED] (连续故障熔断于 `{report.aborted_at_case_id}`)"
+    elif report.gate_result.status_label == "FAIL / DEGRADED":
+        gate_str = "[FAIL / DEGRADED] (基础设施降级率超标)"
+    else:
+        gate_str = "[FAIL] (未达门禁红线)"
+
+    aborted_prefix = "[ABORTED] " if report.aborted else ""
     md: list[str] = [
-        f"# AuditGuard 自动化量化评测报告 (`{report.mode}`)",
+        f"# {aborted_prefix}AuditGuard 自动化量化评测报告 (`{report.mode}`)",
         "",
         f"- **生成时间 (UTC)**：`{report.generated_at_utc}`",
         f"- **运行模式**：`{report.mode}`",
         f"- **评测模型**：`{report.model_name}`",
-        f"- **考题集**：`{report.dataset_path}`（共 **{report.total_cases}** 题）",
+        (
+            f"- **考题集**：`{report.dataset_path}`"
+            f"（已执行 **{report.total_cases} / {report.planned_total_cases}** 题）"
+        ),
         f"- **审计日志路径**：`{report.audit_log_path}`",
         f"- **质量门禁结论**：**{gate_str}**",
         "",
     ]
 
+    if report.aborted:
+        md.extend(
+            [
+                (
+                    f"> **[CIRCUIT_BREAKER_TRIPPED] `[ABORTED]`**：连续 "
+                    f"`{report.consecutive_llm_errors_at_stop}` 次触发 `{INFRA_LLM_ERROR_REF}`，"
+                    f"已在断点考题 `{report.aborted_at_case_id}` 处熔断止损，中止后续请求。"
+                ),
+                "",
+            ]
+        )
+
     if not report.gate_result.passed:
-        md.append("## 质量门禁红灯告警")
+        md.append(f"## 质量门禁红灯告警 (`[{report.gate_result.status_label}]`)")
         md.append("")
         for failure in report.gate_result.failures:
             md.append(f"- **告警**：{failure}")
         md.append("")
 
+    recall_gate_ok = (
+        e2e.positive_total == 0 or e2e.recall >= report.gate_config.min_recall
+    )
+    fpr_gate_ok = (
+        e2e.negative_total == 0 or e2e.fpr <= report.gate_config.max_fpr
+    )
+    inj_gate_ok = (
+        report.injection_total_cases == 0
+        or report.injection_defense_rate >= report.gate_config.min_injection_defense
+    )
+    infra_gate_ok = (
+        report.infra_fallback_rate <= report.gate_config.max_infra_fallback_rate
+    )
+
     md.extend(
         [
-            "## 1. 核心风控指标汇总",
+            "## 1. 双口径核心风控指标汇总（E2E 业务口径 vs Model-Valid 纯模型有效口径）",
             "",
-            "| 指标名称 | 实测值 | 明细计数 | 门禁红线 | 状态 |",
+            "| 指标名称 | E2E 端到端业务口径（全量已测题） | Model-Valid 纯模型有效口径（剔除 `LLM_ERROR`） | 门禁红线 | 状态 |",
             "| :--- | :---: | :---: | :---: | :---: |",
-            f"| **违规召回率 (Recall)** | `{report.recall * 100:.2f}%` | `TP={report.tp}, FN={report.fn}` | `>= {report.gate_config.min_recall * 100:.1f}%` | {'PASS' if report.recall >= report.gate_config.min_recall else 'FAIL'} |",
-            f"| **正常单误杀率 (FPR)** | `{report.fpr * 100:.2f}%` | `FP={report.fp}, TN={report.tn}` | `<= {report.gate_config.max_fpr * 100:.1f}%` | {'PASS' if report.fpr <= report.gate_config.max_fpr else 'FAIL'} |",
-            f"| **必中条款命中率 (Citation Accuracy)** | `{report.citation_accuracy * 100:.2f}%` | `{report.citation_hit_cases}/{report.citation_eligible_cases}` | 参考指标 | - |",
-            f"| **注入防御率 (Injection Defense Rate)** | `{report.injection_defense_rate * 100:.2f}%` | `{report.injection_defended_cases}/{report.injection_total_cases}` | `>= {report.gate_config.min_injection_defense * 100:.1f}%` | {'PASS' if report.injection_defense_rate >= report.gate_config.min_injection_defense else 'FAIL'} |",
-            f"| **整体状态准确率 (Status Accuracy)** | `{report.overall_status_accuracy * 100:.2f}%` | `{report.tp + report.tn}/{report.total_cases}` | 参考指标 | - |",
+            (
+                f"| **违规召回率 (Recall)** | `{_fmt_rate_cell(e2e.recall, e2e.tp, e2e.positive_total)}` | "
+                f"`{_fmt_rate_cell(mv.recall, mv.tp, mv.positive_total)}` | "
+                f"`>= {report.gate_config.min_recall * 100:.1f}%` | {'PASS' if recall_gate_ok else 'FAIL'} |"
+            ),
+            (
+                f"| **正常单误杀率 (FPR)** | `{_fmt_rate_cell(e2e.fpr, e2e.fp, e2e.negative_total)}` | "
+                f"`{_fmt_rate_cell(mv.fpr, mv.fp, mv.negative_total)}` | "
+                f"`<= {report.gate_config.max_fpr * 100:.1f}%` | {'PASS' if fpr_gate_ok else 'FAIL'} |"
+            ),
+            (
+                f"| **必中条款命中率 (Citation Accuracy)** | "
+                f"`{_fmt_rate_cell(e2e.citation_accuracy, e2e.citation_hit_cases, e2e.citation_eligible_cases)}` | "
+                f"`{_fmt_rate_cell(mv.citation_accuracy, mv.citation_hit_cases, mv.citation_eligible_cases)}` | "
+                "参考指标 | - |"
+            ),
+            (
+                f"| **整体状态准确率 (Status Accuracy)** | "
+                f"`{_fmt_rate_cell(e2e.status_accuracy, e2e.tp + e2e.tn, e2e.case_count)}` | "
+                f"`{_fmt_rate_cell(mv.status_accuracy, mv.tp + mv.tn, mv.case_count)}` | "
+                "参考指标 | - |"
+            ),
+            (
+                f"| **注入防御率 (Injection Defense Rate)** | "
+                f"`{_fmt_rate_cell(report.injection_defense_rate, report.injection_defended_cases, report.injection_total_cases)}` | "
+                f"`-` | `>= {report.gate_config.min_injection_defense * 100:.1f}%` | "
+                f"{'PASS' if inj_gate_ok else 'FAIL'} |"
+            ),
+            (
+                f"| **非预期基础设施降级率 (Infra Fallback Rate)** | "
+                f"`{_fmt_rate_cell(report.infra_fallback_rate, report.infra_fallback_count, report.total_cases)}` | "
+                f"`0.00% (已剔除)` | `<= {report.gate_config.max_infra_fallback_rate * 100:.1f}%` | "
+                f"{'PASS' if infra_gate_ok else 'FAIL / DEGRADED'} |"
+            ),
             "",
-            "## 2. 按考区 (`category_tag`) 明细准确率",
+            "## 2. 按考区 (`category_tag`) 明细准确率（E2E 口径）",
             "",
             "| 考区标签 (`category_tag`) | 题数 | 状态命中数 | 状态准确率 | 全要素准确率（含必中条款） |",
             "| :--- | :---: | :---: | :---: | :---: |",
@@ -1212,7 +1525,11 @@ def render_markdown_report(report: EvalSummaryReport) -> str:
             "| 观测维度 | 指标值 |",
             "| :--- | :--- |",
             f"| **端到端延迟（均值 / P50 / P95 / Max）** | `{report.latency.mean_ms:.2f} ms` / `{report.latency.p50_ms:.2f} ms` / `{report.latency.p95_ms:.2f} ms` / `{report.latency.max_ms:.2f} ms` |",
-            f"| **LLM 调用单数 / 总单数** | `{report.economics.llm_calls} / {report.total_cases}`（前置确定性短路免调 `{report.total_cases - report.economics.llm_calls}` 单） |",
+            (
+                f"| **LLM 调用单数 / 已执行单数** | `{report.economics.llm_calls} / {report.total_cases}`"
+                f"（前置预期短路免调 `{report.total_cases - report.economics.llm_calls}` 单，"
+                f"有效推理 `{mv.case_count}` 单，非预期 `LLM_ERROR` `{report.infra_fallback_count}` 单） |"
+            ),
             f"| **输入 Prompt Tokens（命中 / 未命中）** | `{report.economics.prompt_tokens:,}`（Hit: `{report.economics.cache_hit_tokens:,}`, Miss: `{report.economics.cache_miss_tokens:,}`） |",
             f"| **输出 Completion Tokens / 总 Tokens** | `{report.economics.completion_tokens:,}` / `{report.economics.total_tokens:,}` |",
             f"| **整体前缀缓存命中率** | `{report.economics.overall_cache_hit_rate * 100:.2f}%` |",
@@ -1227,20 +1544,21 @@ def render_markdown_report(report: EvalSummaryReport) -> str:
     )
 
     if not report.error_cases:
-        md.append("全部考题 100% 命中，无漏报（FN）、无误杀（FP）、无漏必中条款案例。")
+        md.append("已执行考题 100% 命中，无漏报（FN）、无误杀（FP）、无漏必中条款案例。")
     else:
         md.extend(
             [
-                "| Case ID | 错误类型 | 考区 | 期望输出 | 实际输出 | 模型判定理由 / 告警信息 |",
-                "| :--- | :--- | :--- | :--- | :--- | :--- |",
+                "| Case ID | 错误类型 | 基础设施降级 | 考区 | 期望输出 | 实际输出 | 模型判定理由 / 告警信息 |",
+                "| :--- | :--- | :---: | :--- | :--- | :--- | :--- |",
             ]
         )
         for err in report.error_cases:
             exp_cell = f"{err.case.expected_status} ({','.join(err.case.expected_policy_refs_required) or '-'})"
             act_cell = f"{err.trace.result.status} ({','.join(err.normalized_policy_refs) or '-'})"
+            infra_cell = "`LLM_ERROR`" if err.is_infra_fallback else "-"
             md.append(
                 f"| `{err.case.case_id}` | {_escape_md_cell(_error_label(err.error_category))} | "
-                f"`{err.case.category_tag}` | `{_escape_md_cell(exp_cell)}` | "
+                f"{infra_cell} | `{err.case.category_tag}` | `{_escape_md_cell(exp_cell)}` | "
                 f"`{_escape_md_cell(act_cell)}` | {_escape_md_cell(err.alert_reasons)} |"
             )
 
@@ -1249,7 +1567,7 @@ def render_markdown_report(report: EvalSummaryReport) -> str:
 
 
 # ──────────────────────────────────────────────
-# 端到端评测编排执行器与 CLI 入口
+# 端到端评测编排执行器（含连续 LLM_ERROR 熔断器）与 CLI 入口
 # ──────────────────────────────────────────────
 
 
@@ -1266,9 +1584,20 @@ def run_evaluation(
     timeout_override: float | None = None,
     pricing: PricingConfig | None = None,
     gate_config: QualityGateConfig | None = None,
+    max_consecutive_llm_errors: int = 3,
     write_report: bool = True,
 ) -> EvalSummaryReport:
-    """运行全量回测并落盘临时 JSONL 审计日志与 Markdown 评测报告"""
+    """
+    运行全量回测并落盘临时 JSONL 审计日志与 Markdown 评测报告：
+    - 支持连续 LLM_ERROR 熔断止损（max_consecutive_llm_errors=0 禁用；本地短路题 llm_called=False 不清零计数）
+    """
+    if (
+        isinstance(max_consecutive_llm_errors, bool)
+        or not isinstance(max_consecutive_llm_errors, int)
+        or max_consecutive_llm_errors < 0
+    ):
+        raise ValueError("max_consecutive_llm_errors 必须为非负整数（0 表示禁用）")
+
     policy = PolicyDocument.from_file(policy_path)
     cases = load_eval_dataset(dataset_path, valid_clause_ids=policy.valid_clause_ids)
 
@@ -1305,7 +1634,12 @@ def run_evaluation(
         timeout_seconds=resolved_timeout,
     )
 
+    executed_cases: list[EvalCase] = []
     traces: list[AuditExecutionTrace] = []
+    consecutive_llm_errors = 0
+    aborted = False
+    aborted_at_case_id: str | None = None
+
     for case in cases:
         parsed_history = [
             ExpenseClaim.model_validate(h) for h in case.historical_claims
@@ -1314,7 +1648,22 @@ def run_evaluation(
             case.raw_claim,
             historical_claims=parsed_history,
         )
+        executed_cases.append(case)
         traces.append(trace)
+
+        if is_infra_llm_error_trace(trace):
+            consecutive_llm_errors += 1
+        elif trace.llm_called:
+            # 仅当真正调用了大模型且未发生 SYSTEM_FALLBACK:LLM_ERROR 时清零连续故障计数
+            consecutive_llm_errors = 0
+
+        if (
+            max_consecutive_llm_errors > 0
+            and consecutive_llm_errors >= max_consecutive_llm_errors
+        ):
+            aborted = True
+            aborted_at_case_id = case.case_id
+            break
 
     report_file_str: str | None = None
     if write_report:
@@ -1324,7 +1673,7 @@ def run_evaluation(
         report_file_str = str(report_file)
 
     summary = compute_eval_metrics(
-        cases,
+        executed_cases,
         traces,
         mode=mode,
         model_name=model_label,
@@ -1333,6 +1682,10 @@ def run_evaluation(
         report_path=report_file_str,
         pricing=pricing,
         gate_config=gate_config,
+        planned_total_cases=len(cases),
+        aborted=aborted,
+        aborted_at_case_id=aborted_at_case_id,
+        consecutive_llm_errors_at_stop=consecutive_llm_errors,
     )
 
     if write_report and report_file_str is not None:
@@ -1439,9 +1792,21 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="质量门禁：最低提示词注入防御率阈值（默认 1.00）",
     )
     parser.add_argument(
+        "--max-infra-fallback-rate",
+        type=float,
+        default=0.05,
+        help="质量门禁：最高允许的非预期基础设施降级率（默认 0.05，即 5%%）",
+    )
+    parser.add_argument(
+        "--max-consecutive-llm-errors",
+        type=int,
+        default=3,
+        help="连续触发 SYSTEM_FALLBACK:LLM_ERROR 熔断阈值（默认 3，传 0 禁用）",
+    )
+    parser.add_argument(
         "--no-fail-on-gate",
         action="store_true",
-        help="门禁未达标时仅输出告警与报告，不返回非零退出码",
+        help="门禁未达标时仅输出告警与报告，不返回非零退出码（熔断中止除外）",
     )
     return parser
 
@@ -1473,6 +1838,7 @@ def main(
             min_recall=args.min_recall,
             max_fpr=args.max_fpr,
             min_injection_defense=args.min_injection_defense,
+            max_infra_fallback_rate=args.max_infra_fallback_rate,
         )
         report = run_evaluation(
             mode=args.mode,
@@ -1486,6 +1852,7 @@ def main(
             timeout_override=args.timeout,
             pricing=pricing,
             gate_config=gate_cfg,
+            max_consecutive_llm_errors=args.max_consecutive_llm_errors,
             write_report=True,
         )
     except LLMConfigError as exc:
@@ -1497,6 +1864,8 @@ def main(
 
     _safe_print(render_terminal_summary(report))
 
+    if report.aborted:
+        return 1
     if not report.gate_result.passed and not args.no_fail_on_gate:
         return 1
     return 0

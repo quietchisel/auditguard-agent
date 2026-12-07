@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -49,6 +50,9 @@ __all__ = [
     "MAX_AUDIT_STEPS",
     "MAX_CLAIM_FIELD_LENGTH",
     "MAX_LLM_RESPONSE_BYTES",
+    "MAX_LLM_RETRIES",
+    "MAX_RETRY_DELAY_SECONDS",
+    "RETRYABLE_HTTP_STATUS_CODES",
     "AuditAgent",
     "DuplicateJSONKeyError",
     "LLMClient",
@@ -73,6 +77,9 @@ MAX_AUDIT_STEPS = 4
 DEFAULT_CONFIDENCE_THRESHOLD = 0.80
 MAX_CLAIM_FIELD_LENGTH = 2000
 MAX_LLM_RESPONSE_BYTES = 1_048_576  # 1 MiB 响应体硬上限
+MAX_LLM_RETRIES = 5
+MAX_RETRY_DELAY_SECONDS = 5.0
+RETRYABLE_HTTP_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
 _LOCALHOST_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -415,6 +422,8 @@ class OpenAIConfig:
     timeout_seconds: float = 15.0
     use_json_mode: bool = True
     allow_insecure_http: bool = False
+    max_retries: int = 2
+    retry_base_delay_seconds: float = 0.5
 
     def __post_init__(self) -> None:
         if isinstance(self.timeout_seconds, bool) or not isinstance(
@@ -425,6 +434,22 @@ class OpenAIConfig:
         if math.isnan(timeout_val) or math.isinf(timeout_val) or timeout_val <= 0:
             raise LLMConfigError("non_positive_or_non_finite_timeout")
         object.__setattr__(self, "timeout_seconds", timeout_val)
+
+        if (
+            isinstance(self.max_retries, bool)
+            or not isinstance(self.max_retries, int)
+            or not (0 <= self.max_retries <= MAX_LLM_RETRIES)
+        ):
+            raise LLMConfigError("invalid_max_retries")
+
+        if isinstance(self.retry_base_delay_seconds, bool) or not isinstance(
+            self.retry_base_delay_seconds, (int, float)
+        ):
+            raise LLMConfigError("invalid_retry_base_delay_type")
+        delay_val = float(self.retry_base_delay_seconds)
+        if math.isnan(delay_val) or math.isinf(delay_val) or delay_val < 0.0:
+            raise LLMConfigError("negative_or_non_finite_retry_base_delay")
+        object.__setattr__(self, "retry_base_delay_seconds", delay_val)
 
         validated_url = _validate_base_url(
             self.base_url,
@@ -439,7 +464,9 @@ class OpenAIConfig:
             f"OpenAIConfig(api_key={masked_key!r}, base_url={safe_url!r}, "
             f"model={self.model!r}, timeout_seconds={self.timeout_seconds!r}, "
             f"use_json_mode={self.use_json_mode!r}, "
-            f"allow_insecure_http={self.allow_insecure_http!r})"
+            f"allow_insecure_http={self.allow_insecure_http!r}, "
+            f"max_retries={self.max_retries!r}, "
+            f"retry_base_delay_seconds={self.retry_base_delay_seconds!r})"
         )
 
     @classmethod
@@ -466,6 +493,18 @@ class OpenAIConfig:
         except ValueError:
             raise LLMConfigError("invalid_timeout_env") from None
 
+        retries_raw = (os.getenv("AUDITGUARD_LLM_MAX_RETRIES") or "2").strip()
+        try:
+            retries_val = int(retries_raw)
+        except ValueError:
+            raise LLMConfigError("invalid_max_retries_env") from None
+
+        delay_raw = (os.getenv("AUDITGUARD_LLM_RETRY_BASE_DELAY") or "0.5").strip()
+        try:
+            delay_val = float(delay_raw)
+        except ValueError:
+            raise LLMConfigError("invalid_retry_base_delay_env") from None
+
         use_json_mode = _parse_bool_env(
             os.getenv("AUDITGUARD_LLM_USE_JSON_MODE"),
             default=True,
@@ -483,6 +522,8 @@ class OpenAIConfig:
             timeout_seconds=timeout_val,
             use_json_mode=use_json_mode,
             allow_insecure_http=allow_insecure_http,
+            max_retries=retries_val,
+            retry_base_delay_seconds=delay_val,
         )
 
 
@@ -502,10 +543,17 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 class OpenAICompatibleClient:
-    """加固版 OpenAI 兼容客户端（禁重定向、限响应体 ≤ 1MB、主动关 Socket、切断异常链）"""
+    """加固版 OpenAI 兼容客户端（禁重定向、限响应体 ≤ 1MB、有界瞬时消抖重试、主动关句柄、切断异常链）"""
 
-    def __init__(self, config: OpenAIConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: OpenAIConfig | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if not callable(sleep_fn):
+            raise TypeError("sleep_fn 必须为可调用对象")
         self._config = config
+        self._sleep_fn = sleep_fn
         self._opener = urllib.request.build_opener(_NoRedirectHandler())
 
     def _resolve_config(self) -> OpenAIConfig:
@@ -580,11 +628,16 @@ class OpenAICompatibleClient:
             else:
                 cache_hit = 0
 
+            if cache_hit > prompt_tokens:
+                return None
+
             if ds_miss is not None:
+                if ds_miss > prompt_tokens:
+                    return None
+                if ds_hit is not None and (cache_hit + ds_miss > prompt_tokens):
+                    return None
                 cache_miss = ds_miss
             elif ds_hit is not None or oai_cached is not None:
-                if cache_hit > prompt_tokens:
-                    return None
                 cache_miss = prompt_tokens - cache_hit
             else:
                 cache_miss = 0
@@ -599,6 +652,10 @@ class OpenAICompatibleClient:
         except (ValidationError, ValueError, TypeError):
             return None
 
+    @staticmethod
+    def _compute_backoff_delay(base_delay: float, attempt: int) -> float:
+        return min(MAX_RETRY_DELAY_SECONDS, base_delay * (2**attempt))
+
     def complete_json_with_usage(
         self,
         *,
@@ -606,7 +663,7 @@ class OpenAICompatibleClient:
         user_prompt: str,
         timeout_seconds: float = 15.0,
     ) -> LLMCompletion:
-        """执行单轮 JSON 结构化补全，同时返回模型文本与无侵入解析的 LLMUsage"""
+        """执行 JSON 结构化补全（含针对瞬时基础设施故障的有界指数退避重试）并返回 LLMUsage"""
         cfg = self._resolve_config()
         if not cfg.api_key:
             raise LLMConfigError("missing_api_key")
@@ -628,30 +685,60 @@ class OpenAICompatibleClient:
             payload["response_format"] = {"type": "json_object"}
 
         encoded_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        request = urllib.request.Request(
-            endpoint,
-            data=encoded_body,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {cfg.api_key}",
-            },
-            method="POST",
-        )
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {cfg.api_key}",
+        }
 
-        try:
-            with self._opener.open(request, timeout=effective_timeout) as resp:
-                raw_bytes = resp.read(MAX_LLM_RESPONSE_BYTES + 1)
-        except urllib.error.HTTPError as exc:
-            status_code = int(exc.code)
+        raw_bytes = b""
+        for attempt in range(cfg.max_retries + 1):
+            request = urllib.request.Request(
+                endpoint,
+                data=encoded_body,
+                headers=headers,
+                method="POST",
+            )
             try:
-                exc.close()
-            except OSError:
-                pass
-            raise LLMHTTPError(status_code) from None
-        except urllib.error.URLError as exc:
-            if isinstance(exc.reason, TimeoutError):
+                with self._opener.open(request, timeout=effective_timeout) as resp:
+                    raw_bytes = resp.read(MAX_LLM_RESPONSE_BYTES + 1)
+                break
+            except urllib.error.HTTPError as exc:
+                status_code = int(exc.code)
+                try:
+                    exc.close()
+                except OSError:
+                    pass
+                if (
+                    status_code in RETRYABLE_HTTP_STATUS_CODES
+                    and attempt < cfg.max_retries
+                ):
+                    self._sleep_fn(
+                        self._compute_backoff_delay(
+                            cfg.retry_base_delay_seconds, attempt
+                        )
+                    )
+                    continue
+                raise LLMHTTPError(status_code) from None
+            except TimeoutError:
+                if attempt < cfg.max_retries:
+                    self._sleep_fn(
+                        self._compute_backoff_delay(
+                            cfg.retry_base_delay_seconds, attempt
+                        )
+                    )
+                    continue
                 raise TimeoutError from None
-            raise ConnectionError("upstream_network_error") from None
+            except urllib.error.URLError as exc:
+                if attempt < cfg.max_retries:
+                    self._sleep_fn(
+                        self._compute_backoff_delay(
+                            cfg.retry_base_delay_seconds, attempt
+                        )
+                    )
+                    continue
+                if isinstance(exc.reason, TimeoutError):
+                    raise TimeoutError from None
+                raise ConnectionError("upstream_network_error") from None
 
         if len(raw_bytes) > MAX_LLM_RESPONSE_BYTES:
             raise LLMResponseFormatError("response_exceeds_max_bytes")
