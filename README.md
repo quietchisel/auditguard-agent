@@ -1,14 +1,60 @@
 # auditguard-agent
 
-新项目工作区，独立于 obsidian-agent。
+企业费用报销合规审计 AI Agent。采用 **Python 确定性硬规则拦截 + LLM 语义合规审查 + 不可篡改 JSONL 审计日志** 的混合架构，正在演进为带可视化复核界面的审计工作台（M2）。
 
-## 目录结构
+## 里程碑进度
 
-```
+- **M1（已完成，`v1.0-m1-baseline`）**：核心审单引擎、不可篡改审计日志与 40 题自动化评测集（违规召回率 100%、误报率 0%、提示词注入防御 100%）。
+- **M2（进行中）**：
+  - **PR #4（已完成）**：FastAPI 只读 BFF 接口层、SQLite WAL 投影索引、回环 Host 白名单与 OpenAPI 单一真值源契约（421 条单测全绿）。
+  - **PR #5（下一阶段）**：React + TypeScript 前端工作台脚手架与 OpenAPI 类型自动生成。
+
+## 项目目录地图
+
+> 根目录中以 `.` 开头的目录（如 `.venv/`、`.pytest_cache/`、`.vscode/`）及 `logs/` 均为本地工具缓存或运行产物，由 `.gitignore` 忽略，无需手动维护。
+
+```text
 auditguard-agent/
-├── README.md
-├── .gitignore
-├── src/
-├── tests/
-└── docs/
+├── AGENTS.md                   # AI 施工队开发规范与门禁家规（最高约束）
+├── pyproject.toml              # Python 项目配置与依赖清单
+├── README.md                   # 项目总览与常用命令地图（本文件）
+│
+├── docs/                       # 【图纸室】需求、架构决策与避坑红线
+│   ├── spec.md                 # 产品需求规格书
+│   ├── architecture_checklist.md # 活文档：踩坑沉淀的回归红线清单
+│   └── research/m2_workbench/  # M2 工作台调研与 D1–D11 架构方案库
+│
+├── src/                        # 【核心源码】后端业务程序
+│   └── auditguard/             # M1 核心审单引擎 + M2 BFF 接口层（web/）
+├── frontend/                   # 【前端源码】M2 网页工作台与 OpenAPI 契约（openapi.json）
+├── scripts/                    # 【工具脚本】如无服务器导出 OpenAPI 契约脚本
+│
+├── data/                       # 【业务原料】静态制度原文（如 policy_v1.md）
+├── tests/                      # 【质检车间】pytest 自动化单元测试套件
+└── evals/                      # 【AI 考场】40 题合规评测集与评测脚本
 ```
+
+## 本地常用命令（Windows PowerShell）
+
+```powershell
+# 1. 激活虚拟环境
+.\.venv\Scripts\Activate.ps1
+
+# 2. 代码规范体检（要求 0 警告）
+.\.venv\Scripts\ruff.exe check src/ tests/ evals/ scripts/
+
+# 3. 运行全量单元测试
+.\.venv\Scripts\pytest.exe -q
+
+# 4. 启动本地 BFF 后端服务（默认监听 [http://127.0.0.1:8000](http://127.0.0.1:8000)）
+.\.venv\Scripts\python.exe -m auditguard.web
+
+# 5. 运行 40 题合规评测（Mock 离线验证）
+.\.venv\Scripts\python.exe evals/run_eval.py --mode mock
+```
+
+## 核心文档索引
+
+- 开发与审计门禁规范：`AGENTS.md`
+- 历史回归红线清单：`docs/architecture_checklist.md`
+- M2 路线图与 D1–D11 决策汇总：`docs/research/m2_workbench/05_m2_staged_roadmap_and_decision_summary.md`
