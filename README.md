@@ -7,7 +7,8 @@
 - **M1（已完成，`v1.0-m1-baseline`）**：核心审单引擎、不可篡改审计日志与 40 题自动化评测集（违规召回率 100%、误报率 0%、提示词注入防御 100%）。
 - **M2（进行中）**：
   - **PR #4（已完成）**：FastAPI 只读 BFF 接口层、SQLite WAL 投影索引、回环 Host 白名单与 OpenAPI 单一真值源契约（421 条单测全绿）。
-  - **PR #5（下一阶段）**：React + TypeScript 前端工作台脚手架与 OpenAPI 类型自动生成。
+  - **PR #5（已完成）**：React + TypeScript + Vite 前端工作台脚手架、OpenAPI 单向契约流水线、FinTech 设计系统与 6 道前端质量门禁（Vitest 46 passed，回环代理实机联通）。
+  - **PR #6（下一阶段）**：同步单笔审单（Mock/Live 引擎）+ 审单沙盒 v1（前置补齐 `pyright` 门禁与纯 ASGI 流式限流中间件）。
 
 ## 项目目录地图
 
@@ -51,6 +52,12 @@ auditguard-agent/
 
 # 5. 运行 40 题合规评测（Mock 离线验证）
 .\.venv\Scripts\python.exe evals/run_eval.py --mode mock
+
+# 6. 前端 6 道质量门禁全检
+pnpm --dir frontend check
+
+# 7. 启动本地前端开发服务（监听 http://127.0.0.1:5173，代理 /api 至 8000）
+pnpm --dir frontend dev
 ```
 
 ## 核心文档索引
