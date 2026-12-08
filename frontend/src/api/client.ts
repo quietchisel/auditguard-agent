@@ -1,0 +1,385 @@
+import createClient, { type Client } from "openapi-fetch";
+import type { components, paths } from "./generated/schema.d.ts";
+
+export type SystemStatusResponse =
+  components["schemas"]["SystemStatusResponse"];
+export type AutoPassLimitsView = components["schemas"]["AutoPassLimitsView"];
+export type PolicyResponse = components["schemas"]["PolicyResponse"];
+export type PolicyClauseSummary = components["schemas"]["PolicyClauseSummary"];
+export type PolicyClauseResponse =
+  components["schemas"]["PolicyClauseResponse"];
+export type SystemPresetsResponse =
+  components["schemas"]["SystemPresetsResponse"];
+export type SystemPresetItem = components["schemas"]["SystemPresetItem"];
+export type ClaimListResponse = components["schemas"]["ClaimListResponse"];
+export type ClaimSummaryItem = components["schemas"]["ClaimSummaryItem"];
+export type ErrorEnvelope = components["schemas"]["ErrorEnvelope"];
+export type ErrorResponse = components["schemas"]["ErrorResponse"];
+
+export type ClaimsQueryParams =
+  paths["/api/v1/claims"]["get"]["parameters"]["query"];
+
+export type ApiErrorKind = "network" | "timeout" | "http";
+
+export const DEFAULT_READ_TIMEOUT_MS = 10_000;
+
+export interface ApiErrorInit {
+  kind: ApiErrorKind;
+  status: number | null;
+  code: string;
+  message: string;
+  requestId: string | null;
+  details: Record<string, unknown>;
+  retryable: boolean;
+  cause?: unknown;
+}
+
+/**
+ * Strongly typed API error distinguishing network/timeout disconnects from
+ * structured backend business errors (4xx/5xx ErrorResponse).
+ */
+export class ApiError extends Error {
+  public readonly kind: ApiErrorKind;
+  public readonly status: number | null;
+  public readonly code: string;
+  public readonly requestId: string | null;
+  public readonly details: Record<string, unknown>;
+  public readonly retryable: boolean;
+
+  public constructor(init: ApiErrorInit) {
+    super(
+      init.message,
+      init.cause !== undefined ? { cause: init.cause } : undefined,
+    );
+    this.name = "ApiError";
+    this.kind = init.kind;
+    this.status = init.status;
+    this.code = init.code;
+    this.requestId = init.requestId;
+    this.details = init.details;
+    this.retryable = init.retryable;
+  }
+
+  public get isConnectionFailure(): boolean {
+    return this.kind === "network" || this.kind === "timeout";
+  }
+
+  public get isClientError(): boolean {
+    return (
+      this.kind === "http" &&
+      this.status !== null &&
+      this.status >= 400 &&
+      this.status < 500
+    );
+  }
+}
+
+export function isApiError(error: unknown): error is ApiError {
+  return error instanceof ApiError;
+}
+
+export function shouldRetryApiError(error: unknown): boolean {
+  if (!isApiError(error)) {
+    return false;
+  }
+  if (error.isConnectionFailure) {
+    return true;
+  }
+  if (error.retryable === false) {
+    return false;
+  }
+  if (error.isClientError) {
+    return false;
+  }
+  return error.retryable;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Parses backend ErrorResponse `{ error: { code, message, request_id, details, retryable } }`
+ * into an ApiError instance without leaking raw stack traces.
+ *
+ * Non-JSON / empty gateway responses (502/503/504 or proxy-synthesized 500) are
+ * classified as `kind: "network"` so the UI distinguishes BFF/proxy disconnects
+ * from structured backend business errors.
+ */
+export function parseBackendErrorResponse(
+  status: number,
+  body: unknown,
+): ApiError {
+  const defaultRetryable = status >= 500;
+
+  if (isRecord(body) && isRecord(body.error)) {
+    const envelope = body.error;
+    const code =
+      typeof envelope.code === "string" && envelope.code.trim().length > 0
+        ? envelope.code.trim()
+        : `HTTP_${status}`;
+    const message =
+      typeof envelope.message === "string" && envelope.message.trim().length > 0
+        ? envelope.message.trim()
+        : `请求失败 (HTTP ${status})`;
+    const requestId =
+      typeof envelope.request_id === "string" &&
+      envelope.request_id.trim().length > 0
+        ? envelope.request_id.trim()
+        : null;
+    const details = isRecord(envelope.details) ? envelope.details : {};
+    const retryable =
+      typeof envelope.retryable === "boolean"
+        ? envelope.retryable
+        : defaultRetryable;
+
+    return new ApiError({
+      kind: "http",
+      status,
+      code,
+      message,
+      requestId,
+      details,
+      retryable,
+    });
+  }
+
+  const isProxyDisconnectStatus =
+    status === 502 || status === 503 || status === 504 || status === 500;
+
+  if (isProxyDisconnectStatus) {
+    return new ApiError({
+      kind: "network",
+      status,
+      code: "BFF_PROXY_UNREACHABLE",
+      message: `无法连接到 BFF 服务（网关返回 HTTP ${status}），请确认本地后端已启动`,
+      requestId: null,
+      details: {},
+      retryable: true,
+    });
+  }
+
+  return new ApiError({
+    kind: "http",
+    status,
+    code: `HTTP_${status}`,
+    message:
+      status >= 500
+        ? `BFF 服务异常 (HTTP ${status})，请稍后重试`
+        : `请求被拒绝 (HTTP ${status})`,
+    requestId: null,
+    details: {},
+    retryable: defaultRetryable,
+  });
+}
+
+function normalizeFetchException(
+  err: unknown,
+  timeoutTriggered: boolean,
+): ApiError {
+  if (isApiError(err)) {
+    return err;
+  }
+
+  if (err instanceof SyntaxError) {
+    return new ApiError({
+      kind: "http",
+      status: null,
+      code: "INVALID_JSON_RESPONSE",
+      message: "服务端返回了非 JSON 响应体，请检查代理配置或 BFF 状态",
+      requestId: null,
+      details: {},
+      retryable: false,
+      cause: err,
+    });
+  }
+
+  const isTimeoutDomException =
+    err instanceof Error &&
+    (err.name === "TimeoutError" ||
+      (timeoutTriggered && err.name === "AbortError"));
+
+  if (isTimeoutDomException) {
+    return new ApiError({
+      kind: "timeout",
+      status: null,
+      code: "REQUEST_TIMEOUT",
+      message: "请求 BFF 超时，请检查本地后端服务状态或网络连接",
+      requestId: null,
+      details: {},
+      retryable: true,
+      cause: err,
+    });
+  }
+
+  return new ApiError({
+    kind: "network",
+    status: null,
+    code: "BFF_UNREACHABLE",
+    message: "无法连接到 BFF 服务（127.0.0.1:8000），请确认后端已启动",
+    requestId: null,
+    details: {},
+    retryable: true,
+    cause: err,
+  });
+}
+
+/**
+ * Combines a caller AbortSignal with a read timeout AbortSignal.timeout(ms).
+ */
+export function buildReadSignal(
+  callerSignal?: AbortSignal,
+  timeoutMs: number = DEFAULT_READ_TIMEOUT_MS,
+): { signal: AbortSignal; didTimeout: () => boolean } {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+
+  if (!callerSignal) {
+    return {
+      signal: timeoutSignal,
+      didTimeout: () => timeoutSignal.aborted,
+    };
+  }
+
+  if (typeof AbortSignal.any === "function") {
+    return {
+      signal: AbortSignal.any([callerSignal, timeoutSignal]),
+      didTimeout: () => timeoutSignal.aborted && !callerSignal.aborted,
+    };
+  }
+
+  const controller = new AbortController();
+  const onAbort = (): void => {
+    controller.abort(
+      callerSignal.aborted ? callerSignal.reason : timeoutSignal.reason,
+    );
+  };
+  if (callerSignal.aborted || timeoutSignal.aborted) {
+    onAbort();
+  } else {
+    callerSignal.addEventListener("abort", onAbort, { once: true });
+    timeoutSignal.addEventListener("abort", onAbort, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    didTimeout: () => timeoutSignal.aborted && !callerSignal.aborted,
+  };
+}
+
+export interface ApiClientOptions {
+  baseUrl?: string;
+  fetch?: typeof globalThis.fetch;
+  defaultTimeoutMs?: number;
+}
+
+export interface AuditGuardApiClient {
+  raw: Client<paths>;
+  getSystemStatus: (signal?: AbortSignal) => Promise<SystemStatusResponse>;
+  getPolicy: (version: string, signal?: AbortSignal) => Promise<PolicyResponse>;
+  getPolicyClause: (
+    version: string,
+    clauseRef: string,
+    signal?: AbortSignal,
+  ) => Promise<PolicyClauseResponse>;
+  getSystemPresets: (signal?: AbortSignal) => Promise<SystemPresetsResponse>;
+  getClaims: (
+    query?: ClaimsQueryParams,
+    signal?: AbortSignal,
+  ) => Promise<ClaimListResponse>;
+}
+
+export function createApiClient(
+  options: ApiClientOptions = {},
+): AuditGuardApiClient {
+  const defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS;
+  const raw = createClient<paths>({
+    baseUrl: options.baseUrl ?? "",
+    fetch: options.fetch,
+  });
+
+  async function executeRead<T>(
+    run: (signal: AbortSignal) => Promise<{
+      data?: T;
+      error?: unknown;
+      response: Response;
+    }>,
+    callerSignal?: AbortSignal,
+  ): Promise<T> {
+    const { signal, didTimeout } = buildReadSignal(
+      callerSignal,
+      defaultTimeoutMs,
+    );
+
+    try {
+      const { data, error, response } = await run(signal);
+      if (error !== undefined || !response.ok) {
+        throw parseBackendErrorResponse(response.status, error);
+      }
+      if (data === undefined) {
+        throw new ApiError({
+          kind: "http",
+          status: response.status,
+          code: "EMPTY_RESPONSE",
+          message: "服务端返回空响应体",
+          requestId: null,
+          details: {},
+          retryable: false,
+        });
+      }
+      return data;
+    } catch (err) {
+      if (callerSignal?.aborted && !didTimeout()) {
+        throw err;
+      }
+      throw normalizeFetchException(err, didTimeout());
+    }
+  }
+
+  return {
+    raw,
+    getSystemStatus: (signal?: AbortSignal) =>
+      executeRead(
+        (readSignal) =>
+          raw.GET("/api/v1/system/status", { signal: readSignal }),
+        signal,
+      ),
+    getPolicy: (version: string, signal?: AbortSignal) =>
+      executeRead(
+        (readSignal) =>
+          raw.GET("/api/v1/policies/{version}", {
+            params: { path: { version } },
+            signal: readSignal,
+          }),
+        signal,
+      ),
+    getPolicyClause: (
+      version: string,
+      clauseRef: string,
+      signal?: AbortSignal,
+    ) =>
+      executeRead(
+        (readSignal) =>
+          raw.GET("/api/v1/policies/{version}/clauses/{clause_ref}", {
+            params: { path: { version, clause_ref: clauseRef } },
+            signal: readSignal,
+          }),
+        signal,
+      ),
+    getSystemPresets: (signal?: AbortSignal) =>
+      executeRead(
+        (readSignal) =>
+          raw.GET("/api/v1/system/presets", { signal: readSignal }),
+        signal,
+      ),
+    getClaims: (query?: ClaimsQueryParams, signal?: AbortSignal) =>
+      executeRead(
+        (readSignal) =>
+          raw.GET("/api/v1/claims", {
+            params: { query },
+            signal: readSignal,
+          }),
+        signal,
+      ),
+  };
+}
+
+export const apiClient = createApiClient();

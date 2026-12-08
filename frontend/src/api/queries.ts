@@ -1,0 +1,151 @@
+import { type UseQueryResult, useQuery } from "@tanstack/react-query";
+import {
+  type AuditGuardApiClient,
+  apiClient,
+  type ClaimListResponse,
+  type ClaimsQueryParams,
+  type PolicyClauseResponse,
+  type PolicyResponse,
+  type SystemPresetsResponse,
+  type SystemStatusResponse,
+  shouldRetryApiError,
+} from "./client.ts";
+
+export const SYSTEM_STATUS_POLL_INTERVAL_MS = 15_000;
+export const MAX_BACKOFF_DELAY_MS = 30_000;
+
+export type BffConnectionState = "connected" | "reconnecting" | "offline";
+
+export const queryKeys = {
+  systemStatus: () => ["system", "status"] as const,
+  systemPresets: () => ["system", "presets"] as const,
+  policy: (version: string) => ["policies", version] as const,
+  policyClause: (version: string, clauseRef: string) =>
+    ["policies", version, "clauses", clauseRef] as const,
+  claims: (params?: ClaimsQueryParams) => ["claims", params ?? {}] as const,
+};
+
+/**
+ * Exponential backoff for health probe retries: 1s, 2s, 4s, 8s, 16s capped at 30s.
+ */
+export function computeHealthRetryDelay(attemptIndex: number): number {
+  const delay = 1000 * 2 ** Math.max(0, attemptIndex);
+  return Math.min(delay, MAX_BACKOFF_DELAY_MS);
+}
+
+/**
+ * Standard retry gate: never retries 4xx or retryable===false backend errors.
+ */
+export function defaultQueryRetry(
+  failureCount: number,
+  error: unknown,
+): boolean {
+  if (!shouldRetryApiError(error)) {
+    return false;
+  }
+  return failureCount < 2;
+}
+
+/**
+ * Maps TanStack Query state for /api/v1/system/status into 3-state BFF health.
+ */
+export function deriveBffConnectionState(state: {
+  status: "pending" | "error" | "success";
+  fetchStatus: "fetching" | "paused" | "idle";
+  failureCount: number;
+}): BffConnectionState {
+  if (state.status === "success" && state.failureCount === 0) {
+    return "connected";
+  }
+  if (
+    state.fetchStatus === "fetching" &&
+    (state.status === "error" || state.failureCount > 0)
+  ) {
+    return "reconnecting";
+  }
+  if (state.status === "pending") {
+    return "reconnecting";
+  }
+  return "offline";
+}
+
+export function useSystemStatus(
+  client: AuditGuardApiClient = apiClient,
+): UseQueryResult<SystemStatusResponse> & {
+  connectionState: BffConnectionState;
+} {
+  const query = useQuery({
+    queryKey: queryKeys.systemStatus(),
+    queryFn: ({ signal }) => client.getSystemStatus(signal),
+    refetchInterval: SYSTEM_STATUS_POLL_INTERVAL_MS,
+    refetchIntervalInBackground: false,
+    retry: (failureCount, error) => {
+      if (!shouldRetryApiError(error)) {
+        return false;
+      }
+      return failureCount < 4;
+    },
+    retryDelay: computeHealthRetryDelay,
+  });
+
+  const connectionState = deriveBffConnectionState({
+    status: query.status,
+    fetchStatus: query.fetchStatus,
+    failureCount: query.failureCount,
+  });
+
+  return {
+    ...query,
+    connectionState,
+  };
+}
+
+export function usePolicy(
+  version: string | undefined,
+  client: AuditGuardApiClient = apiClient,
+): UseQueryResult<PolicyResponse> {
+  return useQuery({
+    queryKey: queryKeys.policy(version ?? ""),
+    queryFn: ({ signal }) => client.getPolicy(version ?? "", signal),
+    enabled: Boolean(version),
+    staleTime: Number.POSITIVE_INFINITY,
+    retry: (failureCount, error) => defaultQueryRetry(failureCount, error),
+  });
+}
+
+export function usePolicyClause(
+  version: string | undefined,
+  clauseRef: string | undefined,
+  client: AuditGuardApiClient = apiClient,
+): UseQueryResult<PolicyClauseResponse> {
+  return useQuery({
+    queryKey: queryKeys.policyClause(version ?? "", clauseRef ?? ""),
+    queryFn: ({ signal }) =>
+      client.getPolicyClause(version ?? "", clauseRef ?? "", signal),
+    enabled: Boolean(version && clauseRef),
+    staleTime: Number.POSITIVE_INFINITY,
+    retry: (failureCount, error) => defaultQueryRetry(failureCount, error),
+  });
+}
+
+export function useSystemPresets(
+  client: AuditGuardApiClient = apiClient,
+): UseQueryResult<SystemPresetsResponse> {
+  return useQuery({
+    queryKey: queryKeys.systemPresets(),
+    queryFn: ({ signal }) => client.getSystemPresets(signal),
+    staleTime: 60_000,
+    retry: (failureCount, error) => defaultQueryRetry(failureCount, error),
+  });
+}
+
+export function useClaims(
+  params?: ClaimsQueryParams,
+  client: AuditGuardApiClient = apiClient,
+): UseQueryResult<ClaimListResponse> {
+  return useQuery({
+    queryKey: queryKeys.claims(params),
+    queryFn: ({ signal }) => client.getClaims(params, signal),
+    retry: (failureCount, error) => defaultQueryRetry(failureCount, error),
+  });
+}
