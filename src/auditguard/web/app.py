@@ -1,0 +1,976 @@
+"""
+AuditGuard M2 只读 BFF 应用工厂与安全护栏
+
+安全红线：
+- 全局接管 ``Exception`` / ``StarletteHTTPException`` / ``RequestValidationError``，
+  统一输出脱敏 ``ErrorEnvelope``，绝不泄露 Traceback、绝对路径、SQL 或凭据；
+- 全站附加 ``X-Request-ID``、CSP、``X-Content-Type-Options: nosniff``、
+  ``Referrer-Policy: no-referrer``；默认同源，不启用任何 CORS；
+- 仅接受回环 ``Host`` 头（127.0.0.1 / localhost / ::1，可带端口），
+  阻断 DNS rebinding 借浏览器同源策略读取只读数据；
+- 请求体硬上限 256 KB：``Content-Length`` 预检 + 流式分块计数双检，
+  超限立即 413，绝不把请求体整体缓冲进内存；
+- 单实例文件锁（可测试关闭），配合 ``uvicorn --workers 1`` 保证单写者。
+
+路径解析优先级：显式入参 > 环境变量 > 默认路径，显式入参绝不被默认值覆盖。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Annotated, Any, Literal, cast
+
+from fastapi import FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from auditguard.agent import (
+    DEFAULT_AUDIT_LOG_PATH,
+    DEFAULT_CONFIDENCE_THRESHOLD,
+    DEFAULT_POLICY_PATH,
+    MAX_AUDIT_STEPS,
+)
+from auditguard.audit_log import AuditDecisionLogEntry, HumanOverrideRecord
+from auditguard.rules import DEFAULT_AUTO_PASS_LIMITS
+from auditguard.schemas import Alert
+from auditguard.web.api_schemas import (
+    AlertView,
+    AuditEventItem,
+    AuditLogListResponse,
+    AuditResultView,
+    AuditTraceView,
+    AutoPassLimitsView,
+    ClaimDetailResponse,
+    ClaimListResponse,
+    ClaimSummaryItem,
+    EffectiveStatus,
+    ErrorEnvelope,
+    ErrorResponse,
+    PolicyClauseResponse,
+    PolicyClauseSummary,
+    PolicyResponse,
+    SystemPresetItem,
+    SystemPresetsResponse,
+    SystemStatusResponse,
+)
+from auditguard.web.file_lock import LockAlreadyHeldError, SingleInstanceLock
+from auditguard.web.policy_index import (
+    LEGACY_RULE_REF_TO_CLAUSE,
+    PolicyIndex,
+    PolicyIndexError,
+)
+from auditguard.web.store import (
+    AuditEventRecord,
+    ClaimDetailData,
+    ClaimProjection,
+    WorkbenchStore,
+)
+
+__all__ = [
+    "LOOPBACK_HOSTS",
+    "MAX_REQUEST_BODY_BYTES",
+    "ApiError",
+    "create_app",
+]
+
+logger = logging.getLogger(__name__)
+
+SERVICE_NAME = "auditguard-workbench-bff"
+SERVICE_VERSION = "0.2.0"
+MAX_REQUEST_BODY_BYTES = 256 * 1024
+# 与 CLI 的 --host 白名单同源：仅回环地址可访问，阻断 DNS rebinding。
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_PRESETS = 200
+_MAX_VALIDATION_ERRORS = 20
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_DATASET_PATH = _REPO_ROOT / "evals" / "dataset_v1.jsonl"
+
+_REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; connect-src 'self'; font-src 'self'; "
+    "frame-ancestors 'none'; base-uri 'none'; form-action 'self'; "
+    "object-src 'none'"
+)
+
+_HTTP_ERROR_CODES: dict[int, str] = {
+    400: "MALFORMED_REQUEST_JSON",
+    401: "UNAUTHORIZED",
+    403: "FORBIDDEN",
+    404: "NOT_FOUND",
+    405: "METHOD_NOT_ALLOWED",
+    409: "CONFLICT",
+    413: "REQUEST_BODY_TOO_LARGE",
+    422: "VALIDATION_ERROR",
+    429: "RATE_LIMITED",
+    500: "INTERNAL_SERVER_ERROR",
+    503: "SERVICE_UNAVAILABLE",
+}
+
+_HTTP_ERROR_MESSAGES: dict[int, str] = {
+    400: "请求格式不合法",
+    401: "未授权访问",
+    403: "禁止访问",
+    404: "请求的资源不存在",
+    405: "请求方法不被允许",
+    409: "资源状态冲突",
+    413: "请求体超过 256 KB 上限",
+    422: "请求参数校验失败",
+    429: "请求过于频繁",
+    500: "服务内部错误，请稍后重试",
+    503: "服务暂不可用",
+}
+
+def _error_responses(*extra_codes: int) -> dict[int | str, dict[str, Any]]:
+    """
+    OpenAPI 错误响应声明：所有路由统一 ``ErrorResponse`` 包裹，
+    显式覆盖 FastAPI 默认的 ``HTTPValidationError``（422），
+    并补齐 400/404/413/500/503，保证磁盘契约与运行时零漂移。
+    """
+    codes = (400, 413, 422, 500, *extra_codes)
+    return {
+        code: {"model": ErrorResponse, "description": _HTTP_ERROR_MESSAGES[code]}
+        for code in codes
+    }
+
+
+EffectiveStatusFilter = Literal[
+    "AUTO_PASS",
+    "NEEDS_HUMAN_REVIEW",
+    "OVERRIDDEN_APPROVED",
+    "OVERRIDDEN_REJECTED",
+    "ALL",
+]
+RuleIdFilter = Literal["RULE_0", "RULE_A", "RULE_B", "RULE_C"]
+EventTypeFilter = Literal["AUDIT_DECISION", "HUMAN_OVERRIDE"]
+
+
+class ApiError(Exception):
+    """携带机器可读错误码的业务异常（由全局处理器转为脱敏 ErrorEnvelope）。"""
+
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        *,
+        details: dict[str, Any] | None = None,
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.details = details or {}
+        self.retryable = retryable
+
+
+# ──────────────────────────────────────────────
+# 请求 ID / 安全头 / 统一错误响应
+# ──────────────────────────────────────────────
+
+
+def _generate_request_id() -> str:
+    return f"req_{uuid.uuid4().hex}"
+
+
+def _resolve_request_id(request: Request) -> str:
+    raw = request.headers.get("x-request-id")
+    if raw is not None:
+        candidate = raw.strip()
+        if _REQUEST_ID_PATTERN.fullmatch(candidate):
+            return candidate
+    return _generate_request_id()
+
+
+def _request_id_from_state(request: Request) -> str:
+    request_id = getattr(request.state, "request_id", None)
+    if isinstance(request_id, str) and request_id:
+        return request_id
+    return _generate_request_id()
+
+
+def _extract_host(raw: str | None) -> str | None:
+    """
+    从 ``Host`` 头提取主机名（去端口、去 IPv6 方括号、统一小写）。
+
+    非法形态（空值、非数字端口、残缺 IPv6 括号）一律返回 ``None``，
+    由中间件映射为 400 ``HOST_NOT_ALLOWED``。
+    """
+    if raw is None:
+        return None
+    value = raw.strip().lower()
+    if not value:
+        return None
+    if value.startswith("["):
+        closing = value.find("]")
+        if closing == -1:
+            return None
+        host = value[1:closing]
+        remainder = value[closing + 1:]
+        if remainder and (
+            not remainder.startswith(":") or not remainder[1:].isdigit()
+        ):
+            return None
+        return host or None
+    host, separator, port = value.partition(":")
+    if separator:
+        if not port.isdigit():
+            return None
+        return host or None
+    return value
+
+
+def _apply_security_headers(response: Response, request_id: str) -> None:
+    response.headers["X-Request-ID"] = request_id
+    response.headers["Content-Security-Policy"] = _CSP
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["X-Frame-Options"] = "DENY"
+
+
+def _error_response(
+    request: Request,
+    status_code: int,
+    code: str,
+    message: str,
+    *,
+    details: dict[str, Any] | None = None,
+    retryable: bool = False,
+) -> JSONResponse:
+    request_id = _request_id_from_state(request)
+    envelope = ErrorEnvelope(
+        code=code,
+        message=message,
+        request_id=request_id,
+        details=details or {},
+        retryable=retryable,
+    )
+    response = JSONResponse(
+        status_code=status_code,
+        content=ErrorResponse(error=envelope).model_dump(mode="json"),
+    )
+    _apply_security_headers(response, request_id)
+    return response
+
+
+# ──────────────────────────────────────────────
+# 中间件与全局异常处理器
+# ──────────────────────────────────────────────
+
+
+async def _security_middleware(request: Request, call_next: Any) -> Response:
+    request_id = _resolve_request_id(request)
+    request.state.request_id = request_id
+
+    if _extract_host(request.headers.get("host")) not in LOOPBACK_HOSTS:
+        return _error_response(
+            request,
+            400,
+            "HOST_NOT_ALLOWED",
+            "请求 Host 不在允许的回环地址范围内",
+        )
+
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            declared_length = int(declared)
+        except ValueError:
+            return _error_response(
+                request,
+                400,
+                "MALFORMED_REQUEST_JSON",
+                "Content-Length 请求头非法",
+            )
+        if declared_length < 0:
+            return _error_response(
+                request,
+                400,
+                "MALFORMED_REQUEST_JSON",
+                "Content-Length 请求头非法",
+            )
+        if declared_length > MAX_REQUEST_BODY_BYTES:
+            return _error_response(
+                request,
+                413,
+                "REQUEST_BODY_TOO_LARGE",
+                "请求体超过 256 KB 上限",
+            )
+
+    # 流式分块计数：绝不整体缓冲请求体。chunked 或伪造小 Content-Length
+    # （h11 以 Transfer-Encoding 为准）都无法绕过上限，超限立即 413。
+    received = 0
+    try:
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > MAX_REQUEST_BODY_BYTES:
+                return _error_response(
+                    request,
+                    413,
+                    "REQUEST_BODY_TOO_LARGE",
+                    "请求体超过 256 KB 上限",
+                )
+    except Exception:  # noqa: BLE001 (读取失败统一转为协议级 400，不泄露底层异常)
+        return _error_response(
+            request,
+            400,
+            "MALFORMED_REQUEST_JSON",
+            "请求体读取失败",
+        )
+
+    response = await call_next(request)
+    _apply_security_headers(response, request_id)
+    return response
+
+
+def _register_exception_handlers(app: FastAPI) -> None:
+    @app.exception_handler(ApiError)
+    async def _handle_api_error(request: Request, exc: ApiError) -> JSONResponse:
+        return _error_response(
+            request,
+            exc.status_code,
+            exc.code,
+            exc.message,
+            details=exc.details,
+            retryable=exc.retryable,
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _handle_http_exception(
+        request: Request, exc: StarletteHTTPException
+    ) -> JSONResponse:
+        code = _HTTP_ERROR_CODES.get(exc.status_code, "HTTP_ERROR")
+        message = _HTTP_ERROR_MESSAGES.get(exc.status_code, "请求处理失败")
+        return _error_response(
+            request,
+            exc.status_code,
+            code,
+            message,
+            retryable=exc.status_code >= 500,
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_validation_error(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        errors: list[dict[str, str | list[str]]] = []
+        for error in exc.errors()[:_MAX_VALIDATION_ERRORS]:
+            location = error.get("loc", ())
+            errors.append(
+                {
+                    "loc": [str(part) for part in location],
+                    "msg": str(error.get("msg", "参数校验失败"))[:200],
+                    "type": str(error.get("type", "value_error")),
+                }
+            )
+        return _error_response(
+            request,
+            422,
+            "VALIDATION_ERROR",
+            "请求参数校验失败",
+            details={"errors": errors},
+        )
+
+    @app.exception_handler(Exception)
+    async def _handle_unhandled_exception(
+        request: Request, exc: Exception
+    ) -> JSONResponse:
+        # 服务端仅记录异常类型名，绝不把消息/堆栈/路径写入响应或日志正文。
+        logger.error("unhandled exception: %s", type(exc).__name__)
+        return _error_response(
+            request,
+            500,
+            "INTERNAL_SERVER_ERROR",
+            "服务内部错误，请稍后重试",
+        )
+
+
+# ──────────────────────────────────────────────
+# 路由处理函数
+# ──────────────────────────────────────────────
+
+
+def _probe_live_mode() -> tuple[bool, str]:
+    """逐项 strip 后 or 短路探测 Live Key，绝不回传任何 Key 片段。"""
+
+    def _env(name: str) -> str:
+        return (os.getenv(name) or "").strip()
+
+    api_key = (
+        _env("AUDITGUARD_LLM_API_KEY")
+        or _env("OPENAI_API_KEY")
+        or _env("DEEPSEEK_API_KEY")
+    )
+    model = (
+        _env("AUDITGUARD_LLM_MODEL")
+        or _env("OPENAI_MODEL")
+        or _env("DEEPSEEK_MODEL")
+        or "gpt-4o-mini"
+    )
+    return bool(api_key), model
+
+
+def _system_status(request: Request) -> SystemStatusResponse:
+    live_available, model = _probe_live_mode()
+    policy: PolicyIndex | None = request.app.state.policy_index
+    return SystemStatusResponse(
+        service=SERVICE_NAME,
+        version=SERVICE_VERSION,
+        auth_mode=request.app.state.auth_mode,
+        default_mode="mock",
+        live_mode_available=live_available,
+        configured_live_model=model,
+        policy_version=policy.version if policy is not None else "policy_v1",
+        valid_clause_count=(
+            len(policy.valid_clause_ids) if policy is not None else 0
+        ),
+        max_audit_steps=MAX_AUDIT_STEPS,
+        confidence_threshold=DEFAULT_CONFIDENCE_THRESHOLD,
+        auto_pass_limits=AutoPassLimitsView(
+            non_lodging_max=DEFAULT_AUTO_PASS_LIMITS.non_lodging_max,
+            staff_lodging_max=DEFAULT_AUTO_PASS_LIMITS.staff_lodging_max,
+            executive_lodging_max=DEFAULT_AUTO_PASS_LIMITS.executive_lodging_max,
+            executive_lodging_per_night_max=(
+                DEFAULT_AUTO_PASS_LIMITS.executive_lodging_per_night_max
+            ),
+        ),
+    )
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    """
+    递归清洗孤立 UTF-16 代理字符（如 ``\\ud800``）。
+
+    评测集 FS-02 等对抗载荷含非法代理字符，直接交给 JSON 响应编码器会抛
+    ``UnicodeEncodeError``；此处与 ``agent._sanitize_text`` 同策略替换为
+    U+FFFD 等价安全字符，确保只读接口不因脏数据 500。
+    """
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="replace").decode("utf-8")
+    if isinstance(value, list):
+        return [_sanitize_json_value(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            _sanitize_json_value(str(key)): _sanitize_json_value(item)
+            for key, item in value.items()
+        }
+    return value
+
+
+def _optional_text(value: Any) -> str | None:
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped if stripped else None
+    return None
+
+
+def _load_presets(path: Path) -> tuple[SystemPresetItem, ...]:
+    """加载评测集同源预设；文件不可读或坏行时安全降级。"""
+    try:
+        with path.open("r", encoding="utf-8-sig") as handle:
+            lines = handle.readlines()
+    except (OSError, UnicodeError):
+        return ()
+
+    items: list[SystemPresetItem] = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            payload = _sanitize_json_value(json.loads(stripped))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        case_id = _optional_text(payload.get("case_id"))
+        if case_id is None:
+            continue
+
+        raw_claim = payload.get("raw_claim")
+        historical = payload.get("historical_claims")
+        expected_refs = payload.get("expected_policy_refs_required")
+
+        items.append(
+            SystemPresetItem(
+                case_id=case_id,
+                category_tag=_optional_text(payload.get("category_tag")),
+                description=_optional_text(payload.get("description")),
+                raw_claim=raw_claim if isinstance(raw_claim, dict) else None,
+                historical_claims=(
+                    tuple(item for item in historical if isinstance(item, dict))
+                    if isinstance(historical, list)
+                    else ()
+                ),
+                expected_status=_optional_text(payload.get("expected_status")),
+                expected_policy_refs_required=(
+                    tuple(item for item in expected_refs if isinstance(item, str))
+                    if isinstance(expected_refs, list)
+                    else ()
+                ),
+            )
+        )
+        if len(items) >= _MAX_PRESETS:
+            break
+    return tuple(items)
+
+
+def _system_presets(request: Request) -> SystemPresetsResponse:
+    dataset_path: Path = request.app.state.dataset_path
+    return SystemPresetsResponse(items=_load_presets(dataset_path))
+
+
+def _require_policy(request: Request) -> PolicyIndex:
+    policy: PolicyIndex | None = request.app.state.policy_index
+    if policy is None:
+        raise ApiError(503, "POLICY_UNAVAILABLE", "制度文件暂不可用")
+    return policy
+
+
+def _get_policy(version: str, request: Request) -> PolicyResponse:
+    policy = _require_policy(request)
+    if version != policy.version:
+        raise ApiError(404, "POLICY_NOT_FOUND", "请求的制度版本不存在")
+    ordered = policy.ordered_clauses()
+    return PolicyResponse(
+        policy_version=policy.version,
+        clause_count=len(ordered),
+        valid_clause_ids=tuple(sorted(policy.valid_clause_ids)),
+        clauses=tuple(
+            PolicyClauseSummary(
+                clause_id=clause.clause_id,
+                chapter=clause.chapter,
+                title=clause.title,
+                line_number=clause.line_number,
+            )
+            for clause in ordered
+        ),
+        raw_text=policy.raw_text,
+    )
+
+
+def _get_policy_clause(
+    version: str, clause_ref: str, request: Request
+) -> PolicyClauseResponse:
+    policy = _require_policy(request)
+    if version != policy.version:
+        raise ApiError(404, "POLICY_NOT_FOUND", "请求的制度版本不存在")
+    clause = policy.get_clause(clause_ref)
+    if clause is None:
+        raise ApiError(404, "POLICY_CLAUSE_NOT_FOUND", "请求的制度条款不存在")
+    return PolicyClauseResponse(
+        policy_version=policy.version,
+        clause_id=clause.clause_id,
+        chapter=clause.chapter,
+        title=clause.title,
+        body_text=clause.body_text,
+        line_number=clause.line_number,
+        is_whitelisted=True,
+    )
+
+
+def _list_claims(
+    request: Request,
+    effective_status: Annotated[
+        EffectiveStatusFilter, Query()
+    ] = "NEEDS_HUMAN_REVIEW",
+    rule_id: Annotated[RuleIdFilter | None, Query()] = None,
+    has_fallback: Annotated[bool | None, Query()] = None,
+    q: Annotated[str | None, Query(max_length=200)] = None,
+    page: Annotated[int, Query(ge=1, le=1_000_000)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> ClaimListResponse:
+    store: WorkbenchStore = request.app.state.store
+    items, total, pending = store.list_claims(
+        page=page,
+        page_size=page_size,
+        effective_status=effective_status,
+        rule_id=rule_id,
+        has_fallback=has_fallback,
+        q=q,
+    )
+    return ClaimListResponse(
+        items=tuple(_build_claim_summary(item) for item in items),
+        total=total,
+        page=page,
+        page_size=page_size,
+        pending_review_count=pending,
+    )
+
+
+def _get_claim(claim_id: str, request: Request) -> ClaimDetailResponse:
+    store: WorkbenchStore = request.app.state.store
+    policy: PolicyIndex | None = request.app.state.policy_index
+    detail = store.get_claim(claim_id)
+    if detail is None:
+        raise ApiError(404, "CLAIM_NOT_FOUND", "指定报销单不存在")
+    return _build_claim_detail(detail, policy)
+
+
+def _list_audit_logs(
+    request: Request,
+    event_type: Annotated[EventTypeFilter | None, Query()] = None,
+    claim_id: Annotated[str | None, Query(max_length=200)] = None,
+    employee_id: Annotated[str | None, Query(max_length=200)] = None,
+    approver_id: Annotated[str | None, Query(max_length=200)] = None,
+    from_time: Annotated[datetime | None, Query(alias="from")] = None,
+    to_time: Annotated[datetime | None, Query(alias="to")] = None,
+    page: Annotated[int, Query(ge=1, le=1_000_000)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> AuditLogListResponse:
+    for label, value in (("from", from_time), ("to", to_time)):
+        if value is not None and (
+            value.tzinfo is None or value.utcoffset() is None
+        ):
+            raise ApiError(
+                422,
+                "VALIDATION_ERROR",
+                f"查询参数 {label} 必须携带显式时区",
+            )
+
+    store: WorkbenchStore = request.app.state.store
+    policy: PolicyIndex | None = request.app.state.policy_index
+    records, total = store.list_events(
+        page=page,
+        page_size=page_size,
+        event_type=event_type,
+        claim_id=claim_id,
+        employee_id=employee_id,
+        approver_id=approver_id,
+        from_time=from_time,
+        to_time=to_time,
+    )
+    return AuditLogListResponse(
+        items=tuple(_build_audit_event(record, policy) for record in records),
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
+
+
+# ──────────────────────────────────────────────
+# 视图构建
+# ──────────────────────────────────────────────
+
+
+def _canonical_clause_id(
+    policy_ref: str, policy: PolicyIndex | None
+) -> str | None:
+    mapped = LEGACY_RULE_REF_TO_CLAUSE.get(policy_ref)
+    if mapped is not None:
+        return mapped
+    if policy is not None and policy_ref in policy.valid_clause_ids:
+        return policy_ref
+    return None
+
+
+def _build_alert(alert: Alert, policy: PolicyIndex | None) -> AlertView:
+    return AlertView(
+        rule_id=alert.rule_id,
+        message=alert.message,
+        amount_diff=alert.amount_diff,
+        related_claim_ids=alert.related_claim_ids,
+        policy_ref=alert.policy_ref,
+        canonical_clause_id=_canonical_clause_id(alert.policy_ref, policy),
+    )
+
+
+def _build_claim_summary(projection: ClaimProjection) -> ClaimSummaryItem:
+    return ClaimSummaryItem(
+        claim_id=projection.claim_id,
+        employee_id=projection.employee_id,
+        effective_status=cast(Any, projection.effective_status),
+        has_system_fallback=projection.has_system_fallback,
+        has_infra_llm_error=projection.has_infra_llm_error,
+        rule_ids=projection.rule_ids,
+        policy_refs=projection.policy_refs,
+        max_amount_diff=projection.max_amount_diff,
+        event_count=projection.event_count,
+        first_event_at=projection.first_event_at,
+        last_event_at=projection.last_event_at,
+        etag=projection.etag,
+        raw_claim_snapshot=projection.raw_claim_snapshot,
+        amount=projection.amount,
+        merchant=projection.merchant,
+        reason=projection.reason,
+        category=projection.category,
+        city=projection.city,
+        claim_date=projection.claim_date,
+        nights=projection.nights,
+        employee_level=projection.employee_level,
+    )
+
+
+def _build_trace(
+    entry: AuditDecisionLogEntry, policy: PolicyIndex | None
+) -> AuditTraceView:
+    return AuditTraceView(
+        result=AuditResultView(
+            status=entry.status,
+            alerts=tuple(_build_alert(alert, policy) for alert in entry.alerts),
+            claim_id=entry.claim_id,
+            processed_at=entry.processed_at,
+        ),
+        steps_executed=entry.steps_executed,
+        llm_called=entry.llm_called,
+        latency_ms=entry.latency_ms if entry.latency_ms is not None else 0.0,
+        llm_usage=entry.llm_usage,
+    )
+
+
+def _build_audit_event(
+    record: AuditEventRecord, policy: PolicyIndex | None
+) -> AuditEventItem:
+    entry = record.entry
+    if isinstance(entry, AuditDecisionLogEntry):
+        return AuditEventItem(
+            seq=record.seq,
+            event_id=entry.event_id,
+            event_type=entry.event_type,
+            claim_id=entry.claim_id,
+            employee_id=entry.employee_id,
+            status=entry.status,
+            policy_version=entry.policy_version,
+            alerts=tuple(_build_alert(alert, policy) for alert in entry.alerts),
+            llm_called=entry.llm_called,
+            steps_executed=entry.steps_executed,
+            latency_ms=entry.latency_ms,
+            processed_at=entry.processed_at,
+            logged_at=entry.logged_at,
+        )
+    return AuditEventItem(
+        seq=record.seq,
+        event_id=entry.event_id,
+        event_type=entry.event_type,
+        claim_id=entry.claim_id,
+        approver_id=entry.approver_id,
+        decision=entry.decision,
+        decided_at=entry.decided_at,
+        logged_at=entry.logged_at,
+    )
+
+
+def _build_claim_detail(
+    detail: ClaimDetailData, policy: PolicyIndex | None
+) -> ClaimDetailResponse:
+    projection = detail.projection
+    latest_decision: AuditDecisionLogEntry | None = None
+    override: HumanOverrideRecord | None = None
+    for record in detail.events:
+        if isinstance(record.entry, AuditDecisionLogEntry):
+            latest_decision = record.entry
+        else:
+            override = record.entry
+
+    return ClaimDetailResponse(
+        claim_id=projection.claim_id,
+        effective_status=cast(EffectiveStatus, projection.effective_status),
+        has_system_fallback=projection.has_system_fallback,
+        has_infra_llm_error=projection.has_infra_llm_error,
+        etag=projection.etag,
+        raw_claim_snapshot=projection.raw_claim_snapshot,
+        amount=projection.amount,
+        merchant=projection.merchant,
+        reason=projection.reason,
+        category=projection.category,
+        city=projection.city,
+        claim_date=projection.claim_date,
+        nights=projection.nights,
+        employee_level=projection.employee_level,
+        trace=(
+            _build_trace(latest_decision, policy)
+            if latest_decision is not None
+            else None
+        ),
+        override_record=override,
+        audit_events=tuple(
+            _build_audit_event(record, policy) for record in detail.events
+        ),
+    )
+
+
+# ──────────────────────────────────────────────
+# 应用工厂
+# ──────────────────────────────────────────────
+
+
+def _resolve_path(
+    explicit: str | Path | None, env_name: str, default: Path
+) -> Path:
+    """路径优先级：显式入参 > 环境变量 > 默认路径（显式值绝不被覆盖）。"""
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    env_value = (os.getenv(env_name) or "").strip()
+    if env_value:
+        return Path(env_value).expanduser()
+    return default
+
+
+def _register_routes(app: FastAPI) -> None:
+    app.add_api_route(
+        "/api/v1/system/status",
+        _system_status,
+        methods=["GET"],
+        response_model=SystemStatusResponse,
+        responses=_error_responses(),
+        tags=["system"],
+    )
+    app.add_api_route(
+        "/api/v1/system/presets",
+        _system_presets,
+        methods=["GET"],
+        response_model=SystemPresetsResponse,
+        responses=_error_responses(),
+        tags=["system"],
+    )
+    app.add_api_route(
+        "/api/v1/policies/{version}",
+        _get_policy,
+        methods=["GET"],
+        response_model=PolicyResponse,
+        responses=_error_responses(404, 503),
+        tags=["policies"],
+    )
+    app.add_api_route(
+        "/api/v1/policies/{version}/clauses/{clause_ref:path}",
+        _get_policy_clause,
+        methods=["GET"],
+        response_model=PolicyClauseResponse,
+        responses=_error_responses(404, 503),
+        tags=["policies"],
+    )
+    app.add_api_route(
+        "/api/v1/claims",
+        _list_claims,
+        methods=["GET"],
+        response_model=ClaimListResponse,
+        responses=_error_responses(),
+        tags=["claims"],
+    )
+    app.add_api_route(
+        "/api/v1/claims/{claim_id}",
+        _get_claim,
+        methods=["GET"],
+        response_model=ClaimDetailResponse,
+        responses=_error_responses(404),
+        tags=["claims"],
+    )
+    app.add_api_route(
+        "/api/v1/audit-logs",
+        _list_audit_logs,
+        methods=["GET"],
+        response_model=AuditLogListResponse,
+        responses=_error_responses(),
+        tags=["audit-logs"],
+    )
+
+
+def create_app(
+    *,
+    log_path: str | Path | None = None,
+    db_path: str | Path | None = None,
+    policy_path: str | Path | None = None,
+    dataset_path: str | Path | None = None,
+    auth_mode: str = "demo_unauthenticated",
+    enable_file_lock: bool = True,
+) -> FastAPI:
+    """
+    构建只读 BFF 应用。
+
+    Args:
+        log_path: ``audit.jsonl`` 真值源路径；``None`` 时读环境变量/默认值。
+        db_path: SQLite 读索引路径；``None`` 时默认与日志同目录的 ``workbench.db``。
+        policy_path: 制度文件路径；``None`` 时读环境变量/默认值。
+        dataset_path: 评测预设数据集路径；``None`` 时读环境变量/默认值。
+        auth_mode: M2 仅允许 ``demo_unauthenticated``。
+        enable_file_lock: 是否启用单实例文件锁（测试并发时可关闭）。
+    """
+    if auth_mode != "demo_unauthenticated":
+        raise ValueError("M2 仅支持 demo_unauthenticated 认证模式")
+
+    resolved_log = _resolve_path(
+        log_path, "AUDITGUARD_AUDIT_LOG_PATH", DEFAULT_AUDIT_LOG_PATH
+    )
+    resolved_db = (
+        Path(db_path).expanduser()
+        if db_path is not None
+        else _resolve_path(
+            None,
+            "AUDITGUARD_WORKBENCH_DB_PATH",
+            resolved_log.parent / "workbench.db",
+        )
+    )
+    if os.path.normcase(str(resolved_db.resolve())) == os.path.normcase(
+        str(resolved_log.resolve())
+    ):
+        # 红线：SQLite 打开同路径会直接覆盖并销毁 append-only 真值源。
+        raise ValueError(
+            "db_path 与 log_path 不能指向同一文件："
+            "SQLite 索引会覆盖并销毁 audit.jsonl 真值源"
+        )
+    resolved_policy = _resolve_path(
+        policy_path, "AUDITGUARD_POLICY_PATH", DEFAULT_POLICY_PATH
+    )
+    resolved_dataset = _resolve_path(
+        dataset_path, "AUDITGUARD_DATASET_PATH", DEFAULT_DATASET_PATH
+    )
+
+    policy_index: PolicyIndex | None
+    try:
+        policy_index = PolicyIndex.from_file(resolved_policy)
+    except (PolicyIndexError, OSError, UnicodeError):
+        policy_index = None
+
+    store = WorkbenchStore(db_path=resolved_db, log_path=resolved_log)
+    lock_path = resolved_log.parent / ".workbench.lock"
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        lock = SingleInstanceLock(lock_path) if enable_file_lock else None
+        if lock is not None:
+            try:
+                lock.acquire()
+            except LockAlreadyHeldError as exc:
+                raise RuntimeError(
+                    f"工作台单实例锁已被占用: {lock_path}"
+                ) from exc
+        try:
+            yield
+        finally:
+            if lock is not None:
+                lock.release()
+
+    app = FastAPI(
+        title="AuditGuard Workbench BFF",
+        version=SERVICE_VERSION,
+        description=(
+            "AuditGuard M2 只读工作台后端：JSONL 真值源 + SQLite WAL 读索引。"
+        ),
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=lifespan,
+    )
+    app.state.store = store
+    app.state.policy_index = policy_index
+    app.state.dataset_path = resolved_dataset
+    app.state.auth_mode = auth_mode
+    app.state.log_path = resolved_log
+    app.state.db_path = resolved_db
+    app.state.lock_path = lock_path
+
+    app.middleware("http")(_security_middleware)
+    _register_exception_handlers(app)
+    _register_routes(app)
+    return app
