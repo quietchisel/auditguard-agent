@@ -1,0 +1,50 @@
+@import "tailwindcss";
+
+:root {
+  /* Surface & Neutrals (Institutional Light Mode) */
+  --ag-bg-canvas: #f8fafc;
+  --ag-bg-surface: #ffffff;
+  --ag-bg-subtle: #f1f5f9;
+  --ag-border-default: #e2e8f0;
+  --ag-border-strong: #cbd5e1;
+
+  /* Text Hierarchy */
+  --ag-text-primary: #0f172a;
+  --ag-text-secondary: #475569;
+  --ag-text-muted: #64748b;
+
+  /* Brand (Institutional Navy / Cobalt) */
+  --ag-brand-primary: #1e3a8a;
+  --ag-brand-accent: #1d4ed8;
+
+  /* Offline-safe System Financial Font Stacks */
+  --ag-font-sans:
+    "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC",
+    "Microsoft YaHei UI", "Segoe UI", sans-serif;
+  --ag-font-mono:
+    "JetBrains Mono", "Cascadia Mono", "Consolas", ui-monospace, SFMono-Regular,
+    monospace;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background-color: var(--ag-bg-canvas);
+    color: var(--ag-text-primary);
+    font-family: var(--ag-font-sans);
+    font-size: 13px;
+    line-height: 18px;
+    -webkit-font-smoothing: antialiased;
+  }
+}
+
+.font-mono-ag {
+  font-family: var(--ag-font-mono);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
