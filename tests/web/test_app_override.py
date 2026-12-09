@@ -684,3 +684,78 @@ class TestDetailRelatedClaimsRegression:
             for a in alerts
         )
         assert detail["related_claims_detail"] == []
+
+    def test_concurrent_audit_and_override_endpoints_share_path_lock(
+        self,
+        client: TestClient,
+        audit_log,
+        build_alert,
+        log_path: Path,
+    ) -> None:
+        """P1-1 回归：/audit 与 /override 并发写同一 audit.jsonl 零损坏行且记录总数精确匹配。"""
+        override_claims: list[tuple[str, str]] = []
+        for idx in range(4):
+            claim_id = f"EXP-CROSS-OVR-{idx:02d}"
+            entry = audit_log.decision(
+                claim_id,
+                employee_id=f"EMP-CROSS-O-{idx:02d}",
+                alerts=(build_alert(policy_ref="POL-3.1", amount_diff="100.00"),),
+            )
+            override_claims.append((claim_id, entry.event_id))
+
+        audit_count = 4
+        total_workers = len(override_claims) + audit_count
+        barrier = threading.Barrier(total_workers)
+
+        def _call_audit(idx: int) -> int:
+            barrier.wait(timeout=10)
+            resp = client.post(
+                "/api/v1/claims/audit",
+                json={
+                    "mode": "mock",
+                    "raw_claim": {
+                        "claim_id": f"EXP-CROSS-AUD-{idx:02d}",
+                        "employee_id": f"EMP-CROSS-A-{idx:02d}",
+                        "employee_level": "staff",
+                        "amount": "150.00",
+                        "claim_date": "2026-03-16",
+                        "reason": "跨端点并发写盘回归测试差旅交通费",
+                        "merchant": "滴滴出行",
+                        "category": "transport",
+                        "city": "北京",
+                        "nights": None,
+                    },
+                    "historical_claims": [],
+                    "auto_attach_db_history": False,
+                },
+                headers={"Idempotency-Key": f"cross-aud-{uuid.uuid4().hex}"},
+            )
+            return resp.status_code
+
+        def _call_override(claim_id: str, etag: str, idx: int) -> int:
+            barrier.wait(timeout=10)
+            resp = client.post(
+                f"/api/v1/claims/{claim_id}/override",
+                json=_valid_override_body(
+                    approver_id=f"FIN-CROSS-{idx:02d}",
+                    decision="APPROVE",
+                    override_reason="跨端点并发写盘回归验证特批放行",
+                ),
+                headers=_override_headers(
+                    etag,
+                    idempotency_key=f"cross-ovr-{uuid.uuid4().hex}",
+                ),
+            )
+            return resp.status_code
+
+        with ThreadPoolExecutor(max_workers=total_workers) as pool:
+            futures = [pool.submit(_call_audit, i) for i in range(audit_count)]
+            futures.extend(
+                pool.submit(_call_override, cid, etag, i)
+                for i, (cid, etag) in enumerate(override_claims)
+            )
+            statuses = [fut.result() for fut in futures]
+
+        assert all(code == 200 for code in statuses), statuses
+        entries = AuditLogger(log_path).read_entries(ignore_corrupted=False)
+        assert len(entries) == len(override_claims) * 2 + audit_count

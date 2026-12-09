@@ -12,6 +12,8 @@ AuditGuard JSONL 审计留痕与人工特批模块单元测试
 from __future__ import annotations
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -577,3 +579,91 @@ class TestOverrideExceptionSubclasses:
                 override_reason="尝试重复特批覆盖已有终态",
                 decided_at=t0 + timedelta(seconds=20),
             )
+
+
+class TestProcessLevelPathLockConcurrency:
+    """P1-1 回归：指向同一 audit.jsonl 的多个独立 AuditLogger 实例共享进程级路径锁。"""
+
+    def test_concurrent_independent_loggers_write_without_corruption(
+        self, tmp_path: Path
+    ) -> None:
+        log_file = tmp_path / "audit.jsonl"
+        alias_dir = tmp_path / "nested"
+        alias_dir.mkdir(parents=True, exist_ok=True)
+        alias_path = alias_dir / ".." / "audit.jsonl"
+
+        # 1. 验证不同路径表示法的独立实例复用同一把进程级 RLock
+        logger_primary = AuditLogger(log_file)
+        logger_alias = AuditLogger(alias_path)
+        assert logger_primary._lock is logger_alias._lock
+
+        # 2. 预置 8 条 NEEDS_HUMAN_REVIEW 初审记录供并发 HUMAN_OVERRIDE 使用
+        t0 = datetime(2026, 12, 8, 8, 0, 0, tzinfo=UTC)
+        override_targets: list[AuditResult] = []
+        for idx in range(8):
+            review_res = _make_review_result(
+                f"EXP-CONC-OVR-{idx:02d}",
+                processed_at=t0,
+            )
+            logger_primary.log_decision(
+                review_res,
+                steps_executed=4,
+                llm_called=True,
+                employee_id=f"EMP-OVR-{idx:02d}",
+            )
+            override_targets.append(review_res)
+
+        decision_workers = 12
+        override_workers = len(override_targets)
+        total_workers = decision_workers + override_workers
+        barrier = threading.Barrier(total_workers)
+
+        def _write_decision(idx: int) -> None:
+            independent = AuditLogger(log_file if idx % 2 == 0 else alias_path)
+            res = AuditResult(
+                status="AUTO_PASS",
+                claim_id=f"EXP-CONC-DEC-{idx:02d}",
+                processed_at=t0 + timedelta(seconds=idx),
+            )
+            trace = AuditExecutionTrace(
+                result=res,
+                steps_executed=4,
+                llm_called=False,
+                latency_ms=12.5,
+            )
+            barrier.wait(timeout=10)
+            independent.log_decision(
+                trace.result,
+                steps_executed=trace.steps_executed,
+                llm_called=trace.llm_called,
+                employee_id=f"EMP-DEC-{idx:02d}",
+                latency_ms=trace.latency_ms,
+                llm_usage=trace.llm_usage,
+            )
+
+        def _write_override(idx: int) -> None:
+            independent = AuditLogger(alias_path if idx % 2 == 0 else log_file)
+            barrier.wait(timeout=10)
+            independent.log_human_override(
+                override_targets[idx],
+                approver_id=f"FIN-CONC-{idx:02d}",
+                decision="APPROVE" if idx % 2 == 0 else "REJECT",
+                override_reason=f"并发路径锁回归验证特批记录编号 {idx:02d}",
+                decided_at=t0 + timedelta(seconds=30 + idx),
+            )
+
+        with ThreadPoolExecutor(max_workers=total_workers) as pool:
+            futures = [pool.submit(_write_decision, i) for i in range(decision_workers)]
+            futures.extend(
+                pool.submit(_write_override, i) for i in range(override_workers)
+            )
+            for fut in futures:
+                fut.result()
+
+        # 3. 严格模式读取：零损坏行，总数 = 预置 8 + 新增 12 初审 + 8 特批 = 28
+        entries = AuditLogger(log_file).read_entries(ignore_corrupted=False)
+        assert len(entries) == 8 + decision_workers + override_workers
+        decision_count = sum(1 for e in entries if e.event_type == "AUDIT_DECISION")
+        override_count = sum(1 for e in entries if e.event_type == "HUMAN_OVERRIDE")
+        assert decision_count == 8 + decision_workers
+        assert override_count == override_workers

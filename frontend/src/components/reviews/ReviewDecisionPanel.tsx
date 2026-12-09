@@ -9,7 +9,7 @@ import {
   UserCheck,
   XOctagon,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   type ClaimDetailResponse,
   type ClaimOverrideRequest,
@@ -71,7 +71,10 @@ export function ReviewDecisionPanel({
   const [conflict412Notice, setConflict412Notice] = useState<string | null>(
     null,
   );
+  const [refresh412Error, setRefresh412Error] = useState<string | null>(null);
   const [isRefreshingEtag, setIsRefreshingEtag] = useState<boolean>(false);
+  const activeClaimIdRef = useRef<string>(selectedClaimId);
+  const submitSeqRef = useRef<number>(0);
 
   // Sync approverId when topbar demo persona changes
   useEffect(() => {
@@ -81,12 +84,15 @@ export function ReviewDecisionPanel({
 
   // Reset draft, banners, and idempotency key on claim switch
   useEffect(() => {
-    void selectedClaimId;
+    activeClaimIdRef.current = selectedClaimId;
+    submitSeqRef.current += 1;
     setDecision("APPROVE");
     setOverrideReason("");
     setSubmitError(null);
     setConflict409Notice(null);
     setConflict412Notice(null);
+    setRefresh412Error(null);
+    setIsRefreshingEtag(false);
     setIdempotencyKey(generateIdempotencyKey());
   }, [selectedClaimId]);
 
@@ -124,9 +130,14 @@ export function ReviewDecisionPanel({
     if (!detail || !isPendingReview) {
       return;
     }
+    const submittedClaimId = selectedClaimId;
+    const seq = submitSeqRef.current + 1;
+    submitSeqRef.current = seq;
+
     setSubmitError(null);
     setConflict409Notice(null);
     setConflict412Notice(null);
+    setRefresh412Error(null);
 
     try {
       await onSubmitOverride({
@@ -139,22 +150,39 @@ export function ReviewDecisionPanel({
         idempotencyKey: keyToUse,
         ifMatch: detail.etag,
       });
+      if (
+        activeClaimIdRef.current !== submittedClaimId ||
+        submitSeqRef.current !== seq
+      ) {
+        return;
+      }
       setOverrideReason("");
       setIdempotencyKey(generateIdempotencyKey());
     } catch (err) {
+      if (
+        activeClaimIdRef.current !== submittedClaimId ||
+        submitSeqRef.current !== seq
+      ) {
+        return;
+      }
       if (isApiError(err)) {
         if (err.status === 409 && err.code === "OVERRIDE_ALREADY_EXISTS") {
           setConflict409Notice(
             "该单据已由其他审核员完成终审，已自动同步最新终审记录。",
           );
           setSubmitError(null);
-          await onSyncLatestDetail();
+          try {
+            await onSyncLatestDetail();
+          } catch {
+            // Keep 409 notice visible if background refresh fails
+          }
           return;
         }
         if (err.status === 412 && err.code === "PRECONDITION_FAILED") {
           setConflict412Notice(
             "当前单据版本 (ETag) 已过期，请拉取最新状态核对后再提交。",
           );
+          setRefresh412Error(null);
           setSubmitError(null);
           return;
         }
@@ -164,14 +192,37 @@ export function ReviewDecisionPanel({
   }
 
   async function handleRefreshLatestEtag(): Promise<void> {
+    const refreshClaimId = selectedClaimId;
+    const seq = submitSeqRef.current;
     setIsRefreshingEtag(true);
+    setRefresh412Error(null);
     try {
       await onSyncLatestDetail();
+      if (
+        activeClaimIdRef.current !== refreshClaimId ||
+        submitSeqRef.current !== seq
+      ) {
+        return;
+      }
       setConflict412Notice(null);
+      setRefresh412Error(null);
       setSubmitError(null);
       setIdempotencyKey(generateIdempotencyKey());
+    } catch {
+      if (
+        activeClaimIdRef.current !== refreshClaimId ||
+        submitSeqRef.current !== seq
+      ) {
+        return;
+      }
+      setRefresh412Error("刷新最新状态失败，请检查连接后重试");
     } finally {
-      setIsRefreshingEtag(false);
+      if (
+        activeClaimIdRef.current === refreshClaimId &&
+        submitSeqRef.current === seq
+      ) {
+        setIsRefreshingEtag(false);
+      }
     }
   }
 
@@ -286,6 +337,14 @@ export function ReviewDecisionPanel({
               <p className="text-[11px] text-amber-900">{conflict412Notice}</p>
             </div>
           </div>
+          {refresh412Error ? (
+            <p
+              data-testid="refresh-etag-error"
+              className="text-[11px] font-medium text-red-700"
+            >
+              {refresh412Error}
+            </p>
+          ) : null}
           <button
             type="button"
             data-testid="refresh-etag-btn"
@@ -567,7 +626,8 @@ export function ReviewDecisionPanel({
               </p>
             ) : (
               <p className="text-[11px] text-slate-500">
-                需至少 4 个非空白有效字符，且不能为纯数字或纯标点。
+                需至少 4
+                个非空白有效字符，不能为纯数字或纯标点，且审批理由不支持换行符或控制字符。
               </p>
             )}
           </div>

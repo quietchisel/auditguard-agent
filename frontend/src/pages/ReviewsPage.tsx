@@ -62,6 +62,9 @@ function ReviewsWorkbenchContent() {
   // Focus-safe J/K keyboard navigation across current page items
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.isComposing || event.keyCode === 229) {
+        return;
+      }
       if (event.ctrlKey || event.metaKey || event.altKey) {
         return;
       }
@@ -143,8 +146,8 @@ function ReviewsWorkbenchContent() {
   );
 
   const handleSyncLatestDetail = useCallback(async () => {
+    await detailQuery.refetch({ throwOnError: true });
     await Promise.all([
-      detailQuery.refetch(),
       queryClient.invalidateQueries({ queryKey: ["claims"] }),
       queryClient.invalidateQueries({ queryKey: ["auditLogs"] }),
     ]);
@@ -202,7 +205,10 @@ function ReviewsWorkbenchContent() {
             claimEmployeeId={claimEmployeeId}
             personaId={personaId}
             validClauseIds={validClauseIds}
-            isSubmitting={overrideMutation.isPending}
+            isSubmitting={
+              overrideMutation.isPending &&
+              overrideMutation.variables?.claimId === urlState.claimId
+            }
             onSelectClause={openClause}
             onSubmitOverride={handleSubmitOverride}
             onSyncLatestDetail={handleSyncLatestDetail}

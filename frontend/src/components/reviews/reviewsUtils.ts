@@ -45,13 +45,7 @@ const HAS_LETTER_RE = /\p{L}/u;
 function hasControlChar(text: string): boolean {
   for (let i = 0; i < text.length; i += 1) {
     const code = text.charCodeAt(i);
-    if (
-      (code >= 0x0000 && code <= 0x0008) ||
-      code === 0x000b ||
-      code === 0x000c ||
-      (code >= 0x000e && code <= 0x001f) ||
-      code === 0x007f
-    ) {
+    if (code < 0x20 || code === 0x7f) {
       return true;
     }
   }
@@ -59,6 +53,8 @@ function hasControlChar(text: string): boolean {
 }
 
 export const DEFAULT_REVIEWS_PAGE_SIZE = 20;
+export const MAX_REVIEWS_PAGE = 1_000_000;
+export const MAX_REVIEWS_QUERY_LENGTH = 200;
 
 export function parseReviewsSearchParams(
   searchParams: URLSearchParams,
@@ -80,10 +76,20 @@ export function parseReviewsSearchParams(
   const hasFallback: "" | "true" | "false" =
     rawFallback === "true" || rawFallback === "false" ? rawFallback : "";
 
-  const q = searchParams.get("q") ?? "";
+  const rawQ = searchParams.get("q") ?? "";
+  const q =
+    rawQ.length > MAX_REVIEWS_QUERY_LENGTH
+      ? rawQ.slice(0, MAX_REVIEWS_QUERY_LENGTH)
+      : rawQ;
 
   const rawPage = searchParams.get("page") ?? "";
-  const page = POSITIVE_INT_RE.test(rawPage) ? parseInt(rawPage, 10) : 1;
+  const parsedPage = POSITIVE_INT_RE.test(rawPage) ? parseInt(rawPage, 10) : 1;
+  const page =
+    !Number.isSafeInteger(parsedPage) ||
+    parsedPage < 1 ||
+    parsedPage > MAX_REVIEWS_PAGE
+      ? 1
+      : parsedPage;
 
   const claimId = searchParams.get("claimId")?.trim() ?? "";
 
@@ -205,7 +211,7 @@ export function validateOverrideReason(
     return {
       valid: false,
       effectiveLength: reason.replace(/\s+/g, "").length,
-      message: "特批理由包含非法控制字符，请清理后重试",
+      message: "审批理由不支持换行符或控制字符，请清理后重试",
     };
   }
   const compact = reason.replace(/\s+/g, "");

@@ -70,13 +70,27 @@ AuditLogRecord = Annotated[
 ]
 _AUDIT_LOG_ADAPTER: TypeAdapter[AuditLogRecord] = TypeAdapter(AuditLogRecord)
 
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_path_lock(path: Path) -> threading.RLock:
+    """按规范化绝对路径获取进程内共享的 RLock，防止跨实例并发写同一 JSONL 文件。"""
+    key = os.path.normcase(str(path.resolve()))
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
 
 class AuditLogger:
     """线程安全、追加写入（Append-only）JSONL 审计日志记录器"""
 
     def __init__(self, log_path: Path | str) -> None:
         self._log_path = Path(log_path)
-        self._lock = threading.RLock()
+        self._lock = _get_path_lock(self._log_path)
 
     @property
     def log_path(self) -> Path:

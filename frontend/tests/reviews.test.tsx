@@ -7,11 +7,14 @@ import {
   type AuditGuardApiClient,
   type ClaimDetailResponse,
   type ClaimListResponse,
+  type ClaimOverrideResponse,
   type ClaimSummaryItem,
+  type ClaimsQueryParams,
   type PolicyResponse,
   type SystemStatusResponse,
 } from "../src/api/client.ts";
 import { AppShell } from "../src/components/AppShell.tsx";
+import { parseReviewsSearchParams } from "../src/components/reviews/reviewsUtils.ts";
 import { WorkbenchProvider } from "../src/context/WorkbenchContext.tsx";
 import { ReviewsPage } from "../src/pages/ReviewsPage.tsx";
 
@@ -331,7 +334,10 @@ function renderReviews(
   initialEntry: string = "/reviews",
 ) {
   const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    defaultOptions: {
+      queries: { retry: false, retryDelay: 0 },
+      mutations: { retry: false },
+    },
   });
 
   return render(
@@ -714,5 +720,263 @@ describe("ReviewsPage 3-column HITL Workbench", () => {
     expect(capturedCalls[1]?.idempotencyKey).not.toBe(
       capturedCalls[0]?.idempotencyKey,
     );
+  });
+
+  it("ignores stale in-flight override callbacks after switching claims (P1-2)", async () => {
+    const scenarios = ["resolve", "reject412", "reject500"] as const;
+
+    for (const scenario of scenarios) {
+      const deferred: {
+        resolve?: (value: ClaimOverrideResponse) => void;
+        reject?: (reason: unknown) => void;
+      } = {};
+
+      const overrideMock = vi.fn(
+        () =>
+          new Promise<ClaimOverrideResponse>((resolve, reject) => {
+            deferred.resolve = resolve;
+            deferred.reject = reject;
+          }),
+      );
+
+      const client = createReviewsClient({
+        overrideClaim: overrideMock,
+      });
+
+      const { unmount } = renderReviews(client, "/reviews?claimId=CLM-REV-001");
+
+      await waitFor(() => {
+        expect(screen.getByTestId("evidence-claim-id")).toHaveTextContent(
+          "CLM-REV-001",
+        );
+      });
+
+      // Start submitting override on Claim A
+      fireEvent.change(screen.getByTestId("override-reason-input"), {
+        target: { value: "单据A的在途特批审批理由" },
+      });
+      fireEvent.click(screen.getByTestId("submit-override-btn"));
+
+      await waitFor(() => {
+        expect(overrideMock).toHaveBeenCalledTimes(1);
+      });
+
+      // Switch to Claim B while Claim A override is still in flight
+      fireEvent.click(screen.getByTestId("queue-select-CLM-REV-002"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("evidence-claim-id")).toHaveTextContent(
+          "CLM-REV-002",
+        );
+      });
+
+      // Type new draft reason on Claim B; Claim B should not be blocked by Claim A's submission
+      const reasonInputB = screen.getByTestId(
+        "override-reason-input",
+      ) as HTMLTextAreaElement;
+      fireEvent.change(reasonInputB, {
+        target: { value: "单据B的新草稿审批理由" },
+      });
+      expect(screen.getByTestId("submit-override-btn")).not.toBeDisabled();
+
+      // Now settle Claim A's in-flight Promise
+      if (scenario === "resolve") {
+        deferred.resolve?.({
+          claim_id: "CLM-REV-001",
+          effective_status: "OVERRIDDEN_APPROVED",
+          etag: "evt_a_done",
+          idempotency_replayed: false,
+          override_record: {
+            event_id: "evt_a_done",
+            event_type: "HUMAN_OVERRIDE",
+            claim_id: "CLM-REV-001",
+            original_status: "NEEDS_HUMAN_REVIEW",
+            original_policy_refs: ["POL-3.1"],
+            decision: "APPROVE",
+            approver_id: "FIN-AUDITOR-01",
+            override_reason: "单据A的在途特批审批理由",
+            decided_at: "2026-03-16T08:00:00Z",
+            logged_at: "2026-03-16T08:00:01Z",
+          },
+        });
+      } else if (scenario === "reject412") {
+        deferred.reject?.(
+          new ApiError({
+            kind: "http",
+            status: 412,
+            code: "PRECONDITION_FAILED",
+            message: "单据A ETag 过期",
+            requestId: "req-a-412",
+            details: {},
+            retryable: false,
+          }),
+        );
+      } else {
+        deferred.reject?.(
+          new ApiError({
+            kind: "http",
+            status: 500,
+            code: "INTERNAL_SERVER_ERROR",
+            message: "单据A 服务端异常",
+            requestId: "req-a-500",
+            details: {},
+            retryable: true,
+          }),
+        );
+      }
+
+      // Flush microtasks & assert Claim B draft and banners remain clean
+      await waitFor(() => {
+        expect(
+          (screen.getByTestId("override-reason-input") as HTMLTextAreaElement)
+            .value,
+        ).toBe("单据B的新草稿审批理由");
+      });
+      expect(
+        screen.queryByTestId("conflict-412-banner"),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.queryByTestId("override-unknown-outcome-banner"),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByTestId("error-banner")).not.toBeInTheDocument();
+
+      unmount();
+    }
+  });
+
+  it("ignores J/K navigation events during IME composition (P1-3)", async () => {
+    const client = createReviewsClient();
+    renderReviews(client, "/reviews?claimId=CLM-REV-001");
+
+    await waitFor(() => {
+      expect(screen.getByTestId("evidence-claim-id")).toHaveTextContent(
+        "CLM-REV-001",
+      );
+    });
+
+    const composingJ = new KeyboardEvent("keydown", {
+      key: "j",
+      isComposing: true,
+      bubbles: true,
+    });
+    window.dispatchEvent(composingJ);
+
+    const composingK = new KeyboardEvent("keydown", {
+      key: "k",
+      isComposing: true,
+      bubbles: true,
+    });
+    window.dispatchEvent(composingK);
+
+    // Must remain on CLM-REV-001
+    expect(screen.getByTestId("evidence-claim-id")).toHaveTextContent(
+      "CLM-REV-001",
+    );
+  });
+
+  it("rejects newline characters in override reason and disables submit button (P2-1)", async () => {
+    const client = createReviewsClient();
+    renderReviews(client, "/reviews?claimId=CLM-REV-001");
+
+    await waitFor(() => {
+      expect(screen.getByTestId("override-form")).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByTestId("override-reason-input"), {
+      target: { value: "第一行审批说明\n第二行审批说明" },
+    });
+
+    expect(screen.getByTestId("override-reason-hint")).toHaveTextContent(
+      "审批理由不支持换行符或控制字符",
+    );
+    expect(screen.getByTestId("submit-override-btn")).toBeDisabled();
+  });
+
+  it("clamps excessive page and query length from URL search params (P2-2)", async () => {
+    const longQ = "a".repeat(250);
+    const parsed = parseReviewsSearchParams(
+      new URLSearchParams(`page=999999999&q=${longQ}`),
+    );
+    expect(parsed.page).toBe(1);
+    expect(parsed.q.length).toBe(200);
+    expect(parsed.q).toBe("a".repeat(200));
+
+    const getClaimsMock = vi.fn(async (_params?: ClaimsQueryParams) => ({
+      items: [CLAIM_A_SUMMARY],
+      total: 1,
+      page: 1,
+      page_size: 20,
+      pending_review_count: 1,
+    }));
+    const client = createReviewsClient({
+      getClaims: getClaimsMock,
+    });
+    renderReviews(client, `/reviews?page=999999999&q=${longQ}`);
+
+    await waitFor(() => {
+      expect(getClaimsMock).toHaveBeenCalled();
+    });
+    const firstCallParams = getClaimsMock.mock.calls[0]?.[0];
+    expect(firstCallParams?.page).toBe(1);
+    expect(firstCallParams?.q?.length).toBe(200);
+  });
+
+  it("preserves 412 banner and keeps submit disabled when refreshing ETag fails offline (P2-3)", async () => {
+    let detailFetchCount = 0;
+    const client = createReviewsClient({
+      getClaim: vi.fn(async () => {
+        detailFetchCount += 1;
+        if (detailFetchCount === 1) {
+          return CLAIM_A_DETAIL;
+        }
+        throw new ApiError({
+          kind: "network",
+          status: null,
+          code: "NETWORK_ERROR",
+          message: "网络连接已断开",
+          requestId: null,
+          details: {},
+          retryable: true,
+        });
+      }),
+      overrideClaim: vi.fn(async () => {
+        throw new ApiError({
+          kind: "http",
+          status: 412,
+          code: "PRECONDITION_FAILED",
+          message: "单据 ETag 已过期，请刷新单据详情后重试",
+          requestId: "req-412-offline",
+          details: {},
+          retryable: false,
+        });
+      }),
+    });
+
+    renderReviews(client, "/reviews?claimId=CLM-REV-001");
+
+    await waitFor(() => {
+      expect(screen.getByTestId("override-form")).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByTestId("override-reason-input"), {
+      target: { value: "核对最新状态后批准放行" },
+    });
+    fireEvent.click(screen.getByTestId("submit-override-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("conflict-412-banner")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("submit-override-btn")).toBeDisabled();
+
+    // Click refresh while offline -> 412 banner must stay and show error notice
+    fireEvent.click(screen.getByTestId("refresh-etag-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("refresh-etag-error")).toHaveTextContent(
+        "刷新最新状态失败，请检查连接后重试",
+      );
+    });
+    expect(screen.getByTestId("conflict-412-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("submit-override-btn")).toBeDisabled();
   });
 });
