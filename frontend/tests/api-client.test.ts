@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   ApiError,
+  AUDIT_SUBMIT_TIMEOUT_MS,
+  type ClaimAuditResponse,
   createApiClient,
   parseBackendErrorResponse,
   shouldRetryApiError,
@@ -314,5 +316,184 @@ describe("Health probe backoff & 3-state connection mapping", () => {
         failureCount: 0,
       }),
     ).toBe("connected");
+  });
+});
+
+describe("auditClaim client contract", () => {
+  it("uses 36_000ms default submit timeout and forwards Idempotency-Key header", async () => {
+    expect(AUDIT_SUBMIT_TIMEOUT_MS).toBe(36_000);
+
+    let capturedHeader: string | null = null;
+    let capturedMethod = "";
+    let capturedUrl = "";
+
+    const mockResponse: ClaimAuditResponse = {
+      claim_record_id: "CLM-TEST-1",
+      effective_status: "AUTO_PASS",
+      has_infra_llm_error: false,
+      has_system_fallback: false,
+      history_source: "none",
+      idempotency_replayed: false,
+      mode: "mock",
+      queued_for_review: false,
+      raw_claim_snapshot: { claim_id: "CLM-TEST-1", amount: "1200.00" },
+      sanitized_prompt_preview: null,
+      trace: {
+        latency_ms: 15,
+        llm_called: false,
+        llm_usage: null,
+        steps_executed: 2,
+        result: {
+          claim_id: "CLM-TEST-1",
+          status: "AUTO_PASS",
+          processed_at: "2026-03-15T10:00:00Z",
+          alerts: [],
+        },
+      },
+    };
+
+    const customFetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (input instanceof Request) {
+        capturedHeader = input.headers.get("Idempotency-Key");
+        capturedMethod = input.method;
+        capturedUrl = input.url;
+      }
+      return new Response(JSON.stringify(mockResponse), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof globalThis.fetch;
+
+    const client = createApiClient({
+      baseUrl: "http://127.0.0.1:8000",
+      fetch: customFetch,
+    });
+
+    const data = await client.auditClaim(
+      {
+        raw_claim: { claim_id: "CLM-TEST-1", amount: "1200.00" },
+        mode: "mock",
+        auto_attach_db_history: true,
+      },
+      { idempotencyKey: "idem-key-uuid-001" },
+    );
+
+    expect(data.claim_record_id).toBe("CLM-TEST-1");
+    expect(capturedMethod).toBe("POST");
+    expect(capturedUrl).toBe("http://127.0.0.1:8000/api/v1/claims/audit");
+    expect(capturedHeader).toBe("idem-key-uuid-001");
+  });
+
+  it("unpacks 422/429/409/413 structured audit error envelopes accurately", async () => {
+    const cases = [
+      {
+        status: 422,
+        code: "LIVE_API_KEY_NOT_CONFIGURED",
+        message: "后端未配置实弹模型 API Key",
+        retryable: false,
+      },
+      {
+        status: 429,
+        code: "RATE_LIMIT_LOCAL",
+        message: "请求过于频繁，请稍后重试",
+        retryable: true,
+      },
+      {
+        status: 409,
+        code: "IDEMPOTENCY_CONFLICT_IN_PROGRESS",
+        message: "相同幂等键请求正在处理中",
+        retryable: true,
+      },
+      {
+        status: 422,
+        code: "IDEMPOTENCY_PAYLOAD_MISMATCH",
+        message: "相同幂等键对应的请求体摘要不一致",
+        retryable: false,
+      },
+      {
+        status: 413,
+        code: "PAYLOAD_TOO_LARGE",
+        message: "请求体超过 256 KB 上限",
+        retryable: false,
+      },
+    ];
+
+    for (const c of cases) {
+      const customFetch = vi.fn(async () => {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: c.code,
+              message: c.message,
+              request_id: `req-${c.code}`,
+              details: {},
+              retryable: c.retryable,
+            },
+          }),
+          {
+            status: c.status,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }) as unknown as typeof globalThis.fetch;
+
+      const client = createApiClient({
+        baseUrl: "http://127.0.0.1:8000",
+        fetch: customFetch,
+      });
+
+      await expect(
+        client.auditClaim({
+          raw_claim: { claim_id: "CLM-ERR" },
+          mode: "mock",
+          auto_attach_db_history: true,
+        }),
+      ).rejects.toMatchObject({
+        name: "ApiError",
+        kind: "http",
+        status: c.status,
+        code: c.code,
+        message: c.message,
+        requestId: `req-${c.code}`,
+      });
+    }
+  });
+
+  it("preserves kind=timeout on auditClaim timeout for unknown-outcome retry", async () => {
+    const slowFetch = vi.fn(
+      (_input: RequestInfo | URL, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          const signal =
+            _input instanceof Request ? _input.signal : init?.signal;
+          if (signal) {
+            signal.addEventListener("abort", () => {
+              const abortErr = new Error("Aborted due to timeout");
+              abortErr.name = "TimeoutError";
+              reject(abortErr);
+            });
+          }
+        }),
+    ) as unknown as typeof globalThis.fetch;
+
+    const client = createApiClient({
+      baseUrl: "http://127.0.0.1:8000",
+      fetch: slowFetch,
+    });
+
+    await expect(
+      client.auditClaim(
+        {
+          raw_claim: { claim_id: "CLM-SLOW" },
+          mode: "mock",
+          auto_attach_db_history: true,
+        },
+        { idempotencyKey: "idem-slow-1", timeoutMs: 25 },
+      ),
+    ).rejects.toMatchObject({
+      name: "ApiError",
+      kind: "timeout",
+      code: "REQUEST_TIMEOUT",
+      isConnectionFailure: true,
+    });
   });
 });

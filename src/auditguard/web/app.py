@@ -28,20 +28,34 @@ from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
-from fastapi import FastAPI, Query, Request
+import anyio
+from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
+from pydantic import ValidationError
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from auditguard.agent import (
     DEFAULT_AUDIT_LOG_PATH,
     DEFAULT_CONFIDENCE_THRESHOLD,
     DEFAULT_POLICY_PATH,
     MAX_AUDIT_STEPS,
+    AuditAgent,
+    LLMClient,
+    OpenAICompatibleClient,
+    PolicyDocument,
+    build_user_prompt,
 )
-from auditguard.audit_log import AuditDecisionLogEntry, HumanOverrideRecord
+from auditguard.audit_log import (
+    AuditDecisionLogEntry,
+    AuditLogger,
+    HumanOverrideRecord,
+)
+from auditguard.mock_llm import DeterministicMockEvalLLMClient
 from auditguard.rules import DEFAULT_AUTO_PASS_LIMITS
-from auditguard.schemas import Alert
+from auditguard.schemas import Alert, AuditExecutionTrace, ExpenseClaim
 from auditguard.web.api_schemas import (
     AlertView,
     AuditEventItem,
@@ -49,18 +63,30 @@ from auditguard.web.api_schemas import (
     AuditResultView,
     AuditTraceView,
     AutoPassLimitsView,
+    ClaimAuditRequest,
+    ClaimAuditResponse,
     ClaimDetailResponse,
     ClaimListResponse,
     ClaimSummaryItem,
     EffectiveStatus,
     ErrorEnvelope,
     ErrorResponse,
+    HistorySource,
     PolicyClauseResponse,
     PolicyClauseSummary,
     PolicyResponse,
     SystemPresetItem,
     SystemPresetsResponse,
     SystemStatusResponse,
+)
+from auditguard.web.audit_service import (
+    WEB_LIVE_WALL_CLOCK_DEADLINE_SECONDS,
+    LiveApiKeyNotConfiguredError,
+    LiveQuotaGate,
+    SandboxInMemoryAuditLogger,
+    build_web_live_openai_config,
+    compute_request_sha256,
+    validate_idempotency_key,
 )
 from auditguard.web.file_lock import LockAlreadyHeldError, SingleInstanceLock
 from auditguard.web.policy_index import (
@@ -185,8 +211,8 @@ def _generate_request_id() -> str:
     return f"req_{uuid.uuid4().hex}"
 
 
-def _resolve_request_id(request: Request) -> str:
-    raw = request.headers.get("x-request-id")
+def _resolve_request_id_from_headers(headers: Headers) -> str:
+    raw = headers.get("x-request-id")
     if raw is not None:
         candidate = raw.strip()
         if _REQUEST_ID_PATTERN.fullmatch(candidate):
@@ -270,68 +296,183 @@ def _error_response(
 # ──────────────────────────────────────────────
 
 
-async def _security_middleware(request: Request, call_next: Any) -> Response:
-    request_id = _resolve_request_id(request)
-    request.state.request_id = request_id
-
-    if _extract_host(request.headers.get("host")) not in LOOPBACK_HOSTS:
-        return _error_response(
-            request,
-            400,
-            "HOST_NOT_ALLOWED",
-            "请求 Host 不在允许的回环地址范围内",
-        )
-
-    declared = request.headers.get("content-length")
-    if declared is not None:
-        try:
-            declared_length = int(declared)
-        except ValueError:
-            return _error_response(
-                request,
-                400,
-                "MALFORMED_REQUEST_JSON",
-                "Content-Length 请求头非法",
-            )
-        if declared_length < 0:
-            return _error_response(
-                request,
-                400,
-                "MALFORMED_REQUEST_JSON",
-                "Content-Length 请求头非法",
-            )
-        if declared_length > MAX_REQUEST_BODY_BYTES:
-            return _error_response(
-                request,
-                413,
-                "REQUEST_BODY_TOO_LARGE",
-                "请求体超过 256 KB 上限",
-            )
-
-    # 流式分块计数：绝不整体缓冲请求体。chunked 或伪造小 Content-Length
-    # （h11 以 Transfer-Encoding 为准）都无法绕过上限，超限立即 413。
-    received = 0
-    try:
-        async for chunk in request.stream():
-            received += len(chunk)
-            if received > MAX_REQUEST_BODY_BYTES:
-                return _error_response(
-                    request,
-                    413,
-                    "REQUEST_BODY_TOO_LARGE",
-                    "请求体超过 256 KB 上限",
-                )
-    except Exception:  # noqa: BLE001 (读取失败统一转为协议级 400，不泄露底层异常)
-        return _error_response(
-            request,
-            400,
-            "MALFORMED_REQUEST_JSON",
-            "请求体读取失败",
-        )
-
-    response = await call_next(request)
+async def _send_asgi_error(
+    scope: Scope,
+    receive: Receive,
+    send: Send,
+    *,
+    request_id: str,
+    status_code: int,
+    code: str,
+    message: str,
+    details: dict[str, Any] | None = None,
+    retryable: bool = False,
+) -> None:
+    envelope = ErrorEnvelope(
+        code=code,
+        message=message,
+        request_id=request_id,
+        details=details or {},
+        retryable=retryable,
+    )
+    response = JSONResponse(
+        status_code=status_code,
+        content=ErrorResponse(error=envelope).model_dump(mode="json"),
+    )
     _apply_security_headers(response, request_id)
-    return response
+    await response(scope, receive, send)
+
+
+class _SecurityAndBodyLimitMiddleware:
+    """
+    纯 ASGI 安全头 + 回环 Host + 256 KB 流式请求体上限中间件。
+
+    不依赖 Starlette ``BaseHTTPMiddleware``，避免 POST JSON 消费挂起与 SSE 流式缓冲问题：
+    - 预检 ``Content-Length``；
+    - 流式累加 ``http.request`` body chunk 字节数，超限时立即返回脱敏 413；
+    - 正常请求将每个 body chunk 无损转发给下游路由，并在 ``http.response.start`` 注入安全响应头。
+    """
+
+    def __init__(
+        self, app: ASGIApp, *, max_body_bytes: int = MAX_REQUEST_BODY_BYTES
+    ) -> None:
+        self.app = app
+        self.max_body_bytes = max_body_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        request_id = _resolve_request_id_from_headers(headers)
+        state = scope.setdefault("state", {})
+        if isinstance(state, dict):
+            state["request_id"] = request_id
+
+        if _extract_host(headers.get("host")) not in LOOPBACK_HOSTS:
+            await _send_asgi_error(
+                scope,
+                receive,
+                send,
+                request_id=request_id,
+                status_code=400,
+                code="HOST_NOT_ALLOWED",
+                message="请求 Host 不在允许的回环地址范围内",
+            )
+            return
+
+        declared = headers.get("content-length")
+        if declared is not None:
+            try:
+                declared_length = int(declared)
+            except ValueError:
+                await _send_asgi_error(
+                    scope,
+                    receive,
+                    send,
+                    request_id=request_id,
+                    status_code=400,
+                    code="MALFORMED_REQUEST_JSON",
+                    message="Content-Length 请求头非法",
+                )
+                return
+            if declared_length < 0:
+                await _send_asgi_error(
+                    scope,
+                    receive,
+                    send,
+                    request_id=request_id,
+                    status_code=400,
+                    code="MALFORMED_REQUEST_JSON",
+                    message="Content-Length 请求头非法",
+                )
+                return
+            if declared_length > self.max_body_bytes:
+                await _send_asgi_error(
+                    scope,
+                    receive,
+                    send,
+                    request_id=request_id,
+                    status_code=413,
+                    code="REQUEST_BODY_TOO_LARGE",
+                    message="请求体超过 256 KB 上限",
+                )
+                return
+
+        chunks: list[bytes] = []
+        received = 0
+        try:
+            while True:
+                message = await receive()
+                msg_type = message.get("type")
+                if msg_type == "http.disconnect":
+                    return
+                if msg_type != "http.request":
+                    continue
+                body = message.get("body", b"")
+                if body:
+                    received += len(body)
+                    if received > self.max_body_bytes:
+                        await _send_asgi_error(
+                            scope,
+                            receive,
+                            send,
+                            request_id=request_id,
+                            status_code=413,
+                            code="REQUEST_BODY_TOO_LARGE",
+                            message="请求体超过 256 KB 上限",
+                        )
+                        return
+                    chunks.append(body)
+                if not message.get("more_body", False):
+                    break
+        except Exception:  # noqa: BLE001 (读取失败统一转为协议级 400，不泄露底层异常)
+            try:
+                await _send_asgi_error(
+                    scope,
+                    receive,
+                    send,
+                    request_id=request_id,
+                    status_code=400,
+                    code="MALFORMED_REQUEST_JSON",
+                    message="请求体读取失败",
+                )
+            except Exception:  # noqa: BLE001 (客户端已断连，优雅收敛)
+                return
+            return
+
+
+        chunk_index = 0
+        total_chunks = len(chunks)
+        empty_sent = False
+
+        async def replay_receive() -> Message:
+            nonlocal chunk_index, empty_sent
+            if chunk_index < total_chunks:
+                chunk = chunks[chunk_index]
+                chunk_index += 1
+                return {
+                    "type": "http.request",
+                    "body": chunk,
+                    "more_body": chunk_index < total_chunks,
+                }
+            if total_chunks == 0 and not empty_sent:
+                empty_sent = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            return await receive()
+
+        async def send_with_security_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                response_headers = MutableHeaders(scope=message)
+                response_headers["X-Request-ID"] = request_id
+                response_headers["Content-Security-Policy"] = _CSP
+                response_headers["X-Content-Type-Options"] = "nosniff"
+                response_headers["Referrer-Policy"] = "no-referrer"
+                response_headers["X-Frame-Options"] = "DENY"
+            await send(message)
+
+        await self.app(scope, replay_receive, send_with_security_headers)
 
 
 def _register_exception_handlers(app: FastAPI) -> None:
@@ -618,6 +759,247 @@ def _get_claim(claim_id: str, request: Request) -> ClaimDetailResponse:
     return _build_claim_detail(detail, policy)
 
 
+_AUDIT_ENDPOINT = "POST /api/v1/claims/audit"
+
+
+def _default_live_llm_client() -> LLMClient:
+    return OpenAICompatibleClient(build_web_live_openai_config())
+
+
+def _build_trace_from_execution(
+    trace: AuditExecutionTrace, policy: PolicyIndex | None
+) -> AuditTraceView:
+    return AuditTraceView(
+        result=AuditResultView(
+            status=trace.result.status,
+            alerts=tuple(
+                _build_alert(alert, policy) for alert in trace.result.alerts
+            ),
+            claim_id=trace.result.claim_id,
+            processed_at=trace.result.processed_at,
+        ),
+        steps_executed=trace.steps_executed,
+        llm_called=trace.llm_called,
+        latency_ms=trace.latency_ms,
+        llm_usage=trace.llm_usage,
+    )
+
+
+async def _audit_claim(
+    payload: ClaimAuditRequest,
+    request: Request,
+    idempotency_key: Annotated[
+        str | None, Header(alias="Idempotency-Key")
+    ] = None,
+) -> ClaimAuditResponse:
+    try:
+        validated_key = validate_idempotency_key(idempotency_key)
+    except ValueError as exc:
+        raise ApiError(422, "INVALID_IDEMPOTENCY_KEY", str(exc)) from None
+
+    store: WorkbenchStore = request.app.state.store
+    policy_index: PolicyIndex | None = request.app.state.policy_index
+    live_gate: LiveQuotaGate = request.app.state.live_quota_gate
+
+    acquired_idempotency = False
+    if validated_key is not None:
+        request_sha256 = compute_request_sha256(payload)
+        idem = store.begin_idempotency(
+            key=validated_key,
+            endpoint=_AUDIT_ENDPOINT,
+            request_sha256=request_sha256,
+        )
+        if idem.state == "PAYLOAD_MISMATCH":
+            raise ApiError(
+                422,
+                "IDEMPOTENCY_PAYLOAD_MISMATCH",
+                "复用的 Idempotency-Key 与首次请求体不一致",
+            )
+        if idem.state == "IN_PROGRESS":
+            raise ApiError(
+                409,
+                "IDEMPOTENCY_CONFLICT_IN_PROGRESS",
+                "相同 Idempotency-Key 正在处理中，请稍后重试",
+                retryable=True,
+            )
+        if idem.state == "REPLAY" and idem.response_json is not None:
+            cached = ClaimAuditResponse.model_validate_json(idem.response_json)
+            return cached.model_copy(update={"idempotency_replayed": True})
+        acquired_idempotency = True
+
+    try:
+        validated_client_history: list[ExpenseClaim] = []
+        for idx, hist_raw in enumerate(payload.historical_claims):
+            try:
+                validated_client_history.append(
+                    ExpenseClaim.model_validate(hist_raw)
+                )
+            except (ValidationError, ValueError, TypeError, ArithmeticError):
+                raise ApiError(
+                    422,
+                    "INVALID_HISTORICAL_CLAIM",
+                    f"historical_claims[{idx}] 未通过报销单契约校验",
+                ) from None
+
+        cleaned_claim: ExpenseClaim | None
+        try:
+            cleaned_claim = ExpenseClaim.model_validate(payload.raw_claim)
+        except (ValidationError, ValueError, TypeError, ArithmeticError):
+            cleaned_claim = None
+
+        history_source: HistorySource
+        resolved_history: list[ExpenseClaim]
+        queued_for_review: bool
+        audit_logger: AuditLogger
+
+        if validated_client_history:
+            history_source = "client_supplied"
+            resolved_history = validated_client_history
+            queued_for_review = False
+            audit_logger = SandboxInMemoryAuditLogger()
+        else:
+            queued_for_review = True
+            audit_logger = AuditLogger(request.app.state.log_path)
+            if payload.auto_attach_db_history and cleaned_claim is not None:
+                resolved_history = store.find_historical_claims(
+                    employee_id=cleaned_claim.employee_id,
+                    claim_date=cleaned_claim.claim_date,
+                    exclude_claim_id=cleaned_claim.claim_id,
+                )
+                history_source = "db_auto" if resolved_history else "none"
+            else:
+                resolved_history = []
+                history_source = "none"
+
+        llm_client: LLMClient
+        if payload.mode == "live":
+            try:
+                llm_client = request.app.state.live_llm_factory()
+            except LiveApiKeyNotConfiguredError:
+                raise ApiError(
+                    422,
+                    "LIVE_API_KEY_NOT_CONFIGURED",
+                    "服务端未配置有效的 Live LLM API Key",
+                    retryable=False,
+                ) from None
+            if cleaned_claim is not None and not live_gate.try_consume_quota():
+                raise ApiError(
+                    429,
+                    "RATE_LIMIT_LOCAL",
+                    "Live 模式每小时调用配额已耗尽，请稍后重试",
+                    retryable=True,
+                )
+        else:
+            llm_client = request.app.state.mock_llm_factory()
+
+        policy_doc = (
+            PolicyDocument(
+                version=policy_index.version,
+                raw_text=policy_index.raw_text,
+                valid_clause_ids=policy_index.valid_clause_ids,
+            )
+            if policy_index is not None
+            else None
+        )
+        agent = AuditAgent(
+            llm_client=llm_client,
+            policy=policy_doc,
+            audit_logger=audit_logger,
+        )
+
+        if payload.mode == "live":
+            trace: AuditExecutionTrace | None = None
+            with anyio.move_on_after(
+                WEB_LIVE_WALL_CLOCK_DEADLINE_SECONDS
+            ) as cancel_scope:
+                async with live_gate.get_semaphore():
+                    trace = await anyio.to_thread.run_sync(
+                        agent.audit_with_trace,
+                        payload.raw_claim,
+                        resolved_history,
+                        abandon_on_cancel=True,
+                    )
+            if cancel_scope.cancelled_caught or trace is None:
+                raise ApiError(
+                    503,
+                    "LIVE_AUDIT_TIMEOUT",
+                    "Live 语义审查超过墙钟超时上限，请稍后重试",
+                    retryable=True,
+                )
+        else:
+            trace = await anyio.to_thread.run_sync(
+                agent.audit_with_trace,
+                payload.raw_claim,
+                resolved_history,
+            )
+
+        has_audit_log_error = any(
+            alert.policy_ref == "SYSTEM_FALLBACK:AUDIT_LOG_ERROR"
+            for alert in trace.result.alerts
+        )
+        if has_audit_log_error:
+            queued_for_review = False
+
+        raw_claim_snapshot = _sanitize_json_value(payload.raw_claim)
+        sanitized_prompt_preview = (
+            build_user_prompt(cleaned_claim)
+            if cleaned_claim is not None
+            else None
+        )
+
+        effective_status: EffectiveStatus = trace.result.status
+        if queued_for_review:
+            store.record_claim_snapshot(
+                claim_id=trace.result.claim_id,
+                raw_claim_snapshot=raw_claim_snapshot,
+                claim=cleaned_claim,
+            )
+            detail = store.get_claim(trace.result.claim_id)
+            if detail is not None:
+                effective_status = cast(
+                    EffectiveStatus, detail.projection.effective_status
+                )
+
+        has_system_fallback = any(
+            alert.policy_ref.startswith("SYSTEM_FALLBACK:")
+            for alert in trace.result.alerts
+        )
+        has_infra_llm_error = any(
+            alert.policy_ref == "SYSTEM_FALLBACK:LLM_ERROR"
+            for alert in trace.result.alerts
+        )
+
+        response = ClaimAuditResponse(
+            claim_record_id=trace.result.claim_id,
+            mode=payload.mode,
+            effective_status=effective_status,
+            has_system_fallback=has_system_fallback,
+            has_infra_llm_error=has_infra_llm_error,
+            history_source=history_source,
+            queued_for_review=queued_for_review,
+            raw_claim_snapshot=raw_claim_snapshot,
+            sanitized_prompt_preview=sanitized_prompt_preview,
+            trace=_build_trace_from_execution(trace, policy_index),
+            idempotency_replayed=False,
+        )
+
+        if acquired_idempotency and validated_key is not None:
+            store.complete_idempotency(
+                key=validated_key,
+                endpoint=_AUDIT_ENDPOINT,
+                status_code=200,
+                response_json=response.model_dump_json(),
+            )
+        return response
+    except BaseException:
+        if acquired_idempotency and validated_key is not None:
+            store.abort_idempotency(
+                key=validated_key,
+                endpoint=_AUDIT_ENDPOINT,
+            )
+        raise
+
+
 def _list_audit_logs(
     request: Request,
     event_type: Annotated[EventTypeFilter | None, Query()] = None,
@@ -859,6 +1241,14 @@ def _register_routes(app: FastAPI) -> None:
         tags=["claims"],
     )
     app.add_api_route(
+        "/api/v1/claims/audit",
+        _audit_claim,
+        methods=["POST"],
+        response_model=ClaimAuditResponse,
+        responses=_error_responses(409, 429, 503),
+        tags=["claims"],
+    )
+    app.add_api_route(
         "/api/v1/claims/{claim_id}",
         _get_claim,
         methods=["GET"],
@@ -945,6 +1335,7 @@ def create_app(
                 raise RuntimeError(
                     f"工作台单实例锁已被占用: {lock_path}"
                 ) from exc
+        store.cleanup_orphaned_in_progress_keys()
         try:
             yield
         finally:
@@ -969,8 +1360,11 @@ def create_app(
     app.state.log_path = resolved_log
     app.state.db_path = resolved_db
     app.state.lock_path = lock_path
+    app.state.live_quota_gate = LiveQuotaGate()
+    app.state.mock_llm_factory = DeterministicMockEvalLLMClient
+    app.state.live_llm_factory = _default_live_llm_client
 
-    app.middleware("http")(_security_middleware)
+    app.add_middleware(_SecurityAndBodyLimitMiddleware)
     _register_exception_handlers(app)
     _register_routes(app)
     return app

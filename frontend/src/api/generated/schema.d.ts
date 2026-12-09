@@ -38,6 +38,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/claims/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Audit Claim */
+        post: operations["_audit_claim_api_v1_claims_audit_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/claims/{claim_id}": {
         parameters: {
             query?: never;
@@ -280,6 +297,80 @@ export interface components {
              * @description 定点金额字符串，常规保留两位小数（如 "1560.00"）；历史数据超过两位小数时按原值输出，绝不四舍五入
              */
             staff_lodging_max: string;
+        };
+        /**
+         * ClaimAuditRequest
+         * @description 同步单笔审单请求体（严格 extra='forbid'，拒绝伪造状态或告警字段）。
+         */
+        ClaimAuditRequest: {
+            /**
+             * Auto Attach Db History
+             * @description 当 historical_claims 为空时，是否自动关联同员工 ±2 日已落盘历史单
+             * @default true
+             */
+            auto_attach_db_history: boolean;
+            /**
+             * Historical Claims
+             * @description 客户端手工构造的沙盒历史单列表（最多 50 条）
+             */
+            historical_claims?: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Mode
+             * @description 审查模式：mock 或 live
+             * @default mock
+             * @enum {string}
+             */
+            mode: "mock" | "live";
+            /**
+             * Raw Claim
+             * @description 原始待审报销单字典
+             */
+            raw_claim: {
+                [key: string]: unknown;
+            };
+        };
+        /**
+         * ClaimAuditResponse
+         * @description 同步单笔审单响应体（含攻防转义预览、审计轨迹与幂等重放标记）。
+         */
+        ClaimAuditResponse: {
+            /** Claim Record Id */
+            claim_record_id: string;
+            /**
+             * Effective Status
+             * @enum {string}
+             */
+            effective_status: "AUTO_PASS" | "NEEDS_HUMAN_REVIEW" | "OVERRIDDEN_APPROVED" | "OVERRIDDEN_REJECTED";
+            /** Has Infra Llm Error */
+            has_infra_llm_error: boolean;
+            /** Has System Fallback */
+            has_system_fallback: boolean;
+            /**
+             * History Source
+             * @enum {string}
+             */
+            history_source: "db_auto" | "client_supplied" | "none";
+            /**
+             * Idempotency Replayed
+             * @default false
+             */
+            idempotency_replayed: boolean;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "mock" | "live";
+            /** Queued For Review */
+            queued_for_review: boolean;
+            /** Raw Claim Snapshot */
+            raw_claim_snapshot: {
+                [key: string]: unknown;
+            };
+            /** Sanitized Prompt Preview */
+            sanitized_prompt_preview?: string | null;
+            trace: components["schemas"]["AuditTraceView"];
         };
         /**
          * ClaimDetailResponse
@@ -796,6 +887,95 @@ export interface operations {
             };
             /** @description 服务内部错误，请稍后重试 */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    _audit_claim_api_v1_claims_audit_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClaimAuditRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClaimAuditResponse"];
+                };
+            };
+            /** @description 请求格式不合法 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求体超过 256 KB 上限 */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁 */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误，请稍后重试 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务暂不可用 */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

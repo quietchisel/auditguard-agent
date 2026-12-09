@@ -369,6 +369,135 @@
         "title": "AutoPassLimitsView",
         "type": "object"
       },
+      "ClaimAuditRequest": {
+        "additionalProperties": false,
+        "description": "同步单笔审单请求体（严格 extra='forbid'，拒绝伪造状态或告警字段）。",
+        "properties": {
+          "auto_attach_db_history": {
+            "default": true,
+            "description": "当 historical_claims 为空时，是否自动关联同员工 ±2 日已落盘历史单",
+            "title": "Auto Attach Db History",
+            "type": "boolean"
+          },
+          "historical_claims": {
+            "description": "客户端手工构造的沙盒历史单列表（最多 50 条）",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "maxItems": 50,
+            "title": "Historical Claims",
+            "type": "array"
+          },
+          "mode": {
+            "default": "mock",
+            "description": "审查模式：mock 或 live",
+            "enum": [
+              "mock",
+              "live"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "raw_claim": {
+            "additionalProperties": true,
+            "description": "原始待审报销单字典",
+            "title": "Raw Claim",
+            "type": "object"
+          }
+        },
+        "required": [
+          "raw_claim"
+        ],
+        "title": "ClaimAuditRequest",
+        "type": "object"
+      },
+      "ClaimAuditResponse": {
+        "additionalProperties": false,
+        "description": "同步单笔审单响应体（含攻防转义预览、审计轨迹与幂等重放标记）。",
+        "properties": {
+          "claim_record_id": {
+            "title": "Claim Record Id",
+            "type": "string"
+          },
+          "effective_status": {
+            "enum": [
+              "AUTO_PASS",
+              "NEEDS_HUMAN_REVIEW",
+              "OVERRIDDEN_APPROVED",
+              "OVERRIDDEN_REJECTED"
+            ],
+            "title": "Effective Status",
+            "type": "string"
+          },
+          "has_infra_llm_error": {
+            "title": "Has Infra Llm Error",
+            "type": "boolean"
+          },
+          "has_system_fallback": {
+            "title": "Has System Fallback",
+            "type": "boolean"
+          },
+          "history_source": {
+            "enum": [
+              "db_auto",
+              "client_supplied",
+              "none"
+            ],
+            "title": "History Source",
+            "type": "string"
+          },
+          "idempotency_replayed": {
+            "default": false,
+            "title": "Idempotency Replayed",
+            "type": "boolean"
+          },
+          "mode": {
+            "enum": [
+              "mock",
+              "live"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "queued_for_review": {
+            "title": "Queued For Review",
+            "type": "boolean"
+          },
+          "raw_claim_snapshot": {
+            "additionalProperties": true,
+            "title": "Raw Claim Snapshot",
+            "type": "object"
+          },
+          "sanitized_prompt_preview": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sanitized Prompt Preview"
+          },
+          "trace": {
+            "$ref": "#/components/schemas/AuditTraceView"
+          }
+        },
+        "required": [
+          "claim_record_id",
+          "mode",
+          "effective_status",
+          "has_system_fallback",
+          "has_infra_llm_error",
+          "history_source",
+          "queued_for_review",
+          "raw_claim_snapshot",
+          "trace"
+        ],
+        "title": "ClaimAuditResponse",
+        "type": "object"
+      },
       "ClaimDetailResponse": {
         "additionalProperties": false,
         "description": "单据全貌：聚合状态 + 初审轨迹 + 特批记录 + 事件时间线。",
@@ -1610,6 +1739,125 @@
           }
         },
         "summary": " List Claims",
+        "tags": [
+          "claims"
+        ]
+      }
+    },
+    "/api/v1/claims/audit": {
+      "post": {
+        "operationId": "_audit_claim_api_v1_claims_audit_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimAuditRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimAuditResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求格式不合法"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "资源状态冲突"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求体超过 256 KB 上限"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求参数校验失败"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求过于频繁"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "服务内部错误，请稍后重试"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "服务暂不可用"
+          }
+        },
+        "summary": " Audit Claim",
         "tags": [
           "claims"
         ]

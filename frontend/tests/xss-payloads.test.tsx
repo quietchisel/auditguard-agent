@@ -101,6 +101,9 @@ function createMockClauseClient(payload: string): AuditGuardApiClient {
       total: 0,
       pending_review_count: 0,
     }),
+    auditClaim: async () => {
+      throw new Error("not used");
+    },
   };
 }
 

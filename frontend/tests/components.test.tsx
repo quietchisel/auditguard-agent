@@ -79,6 +79,30 @@ function createStubClient(
       total: 0,
       pending_review_count: 0,
     })),
+    auditClaim: vi.fn(async () => ({
+      claim_record_id: "CLM-STUB-001",
+      effective_status: "AUTO_PASS" as const,
+      has_infra_llm_error: false,
+      has_system_fallback: false,
+      history_source: "none" as const,
+      idempotency_replayed: false,
+      mode: "mock" as const,
+      queued_for_review: false,
+      raw_claim_snapshot: { amount: "100.00" },
+      sanitized_prompt_preview: null,
+      trace: {
+        latency_ms: 12,
+        llm_called: false,
+        llm_usage: null,
+        steps_executed: 2,
+        result: {
+          claim_id: "CLM-STUB-001",
+          status: "AUTO_PASS" as const,
+          processed_at: "2026-03-15T10:00:00Z",
+          alerts: [],
+        },
+      },
+    })),
     ...overrides,
   };
 }

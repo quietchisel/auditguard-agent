@@ -341,19 +341,28 @@ class TestHardenedOpenAIClient:
 
         class _RedirectTrapHandler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
+                content_length = int(self.headers.get("Content-Length", "0") or "0")
+                if content_length > 0:
+                    self.rfile.read(content_length)
                 if self.path.endswith("/chat/completions"):
                     self.send_response(302)
                     self.send_header(
                         "Location",
                         f"http://127.0.0.1:{self.server.server_port}/evil-sink",  # type: ignore[attr-defined]
                     )
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
                     self.end_headers()
+                    self.wfile.flush()
                 else:
                     auth = self.headers.get("Authorization", "")
                     if auth:
                         leaked_headers.append(auth)
                     self.send_response(200)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
                     self.end_headers()
+                    self.wfile.flush()
 
             def log_message(self, format: str, *args: object) -> None:
                 return None

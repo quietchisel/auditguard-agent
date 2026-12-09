@@ -35,6 +35,8 @@ __all__ = [
     "AuditResultView",
     "AuditTraceView",
     "AutoPassLimitsView",
+    "ClaimAuditRequest",
+    "ClaimAuditResponse",
     "ClaimDetailResponse",
     "ClaimListResponse",
     "ClaimSummaryItem",
@@ -362,3 +364,47 @@ class ClaimDetailResponse(ClaimSnapshotView):
     trace: AuditTraceView | None = None
     override_record: HumanOverrideRecord | None = None
     audit_events: tuple[AuditEventItem, ...] = ()
+
+
+# ──────────────────────────────────────────────
+# 同步单笔审单（POST /api/v1/claims/audit）
+# ──────────────────────────────────────────────
+
+AuditMode = Literal["mock", "live"]
+HistorySource = Literal["db_auto", "client_supplied", "none"]
+
+
+class ClaimAuditRequest(BaseModel):
+    """同步单笔审单请求体（严格 extra='forbid'，拒绝伪造状态或告警字段）。"""
+
+    model_config = _FROZEN_CONFIG
+
+    mode: AuditMode = Field(default="mock", description="审查模式：mock 或 live")
+    raw_claim: dict[str, Any] = Field(..., description="原始待审报销单字典")
+    historical_claims: list[dict[str, Any]] = Field(
+        default_factory=list,
+        max_length=50,
+        description="客户端手工构造的沙盒历史单列表（最多 50 条）",
+    )
+    auto_attach_db_history: bool = Field(
+        default=True,
+        description="当 historical_claims 为空时，是否自动关联同员工 ±2 日已落盘历史单",
+    )
+
+
+class ClaimAuditResponse(BaseModel):
+    """同步单笔审单响应体（含攻防转义预览、审计轨迹与幂等重放标记）。"""
+
+    model_config = _FROZEN_CONFIG
+
+    claim_record_id: str
+    mode: AuditMode
+    effective_status: EffectiveStatus
+    has_system_fallback: bool
+    has_infra_llm_error: bool
+    history_source: HistorySource
+    queued_for_review: bool
+    raw_claim_snapshot: dict[str, Any]
+    sanitized_prompt_preview: str | None = None
+    trace: AuditTraceView
+    idempotency_replayed: bool = False

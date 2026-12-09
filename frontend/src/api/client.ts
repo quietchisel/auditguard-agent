@@ -13,6 +13,12 @@ export type SystemPresetsResponse =
 export type SystemPresetItem = components["schemas"]["SystemPresetItem"];
 export type ClaimListResponse = components["schemas"]["ClaimListResponse"];
 export type ClaimSummaryItem = components["schemas"]["ClaimSummaryItem"];
+export type ClaimAuditRequest = components["schemas"]["ClaimAuditRequest"];
+export type ClaimAuditResponse = components["schemas"]["ClaimAuditResponse"];
+export type AuditTraceView = components["schemas"]["AuditTraceView"];
+export type AuditResultView = components["schemas"]["AuditResultView"];
+export type AlertView = components["schemas"]["AlertView"];
+export type LLMUsage = components["schemas"]["LLMUsage"];
 export type ErrorEnvelope = components["schemas"]["ErrorEnvelope"];
 export type ErrorResponse = components["schemas"]["ErrorResponse"];
 
@@ -22,6 +28,13 @@ export type ClaimsQueryParams =
 export type ApiErrorKind = "network" | "timeout" | "http";
 
 export const DEFAULT_READ_TIMEOUT_MS = 10_000;
+export const AUDIT_SUBMIT_TIMEOUT_MS = 36_000;
+
+export interface AuditClaimOptions {
+  idempotencyKey?: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
 
 export interface ApiErrorInit {
   kind: ApiErrorKind;
@@ -159,6 +172,18 @@ export function parseBackendErrorResponse(
     });
   }
 
+  if (status === 413) {
+    return new ApiError({
+      kind: "http",
+      status,
+      code: "PAYLOAD_TOO_LARGE",
+      message: "请求体超过 256 KB 上限，请精简报销单内容后重试",
+      requestId: null,
+      details: {},
+      retryable: false,
+    });
+  }
+
   return new ApiError({
     kind: "http",
     status,
@@ -269,6 +294,7 @@ export interface ApiClientOptions {
   baseUrl?: string;
   fetch?: typeof globalThis.fetch;
   defaultTimeoutMs?: number;
+  auditTimeoutMs?: number;
 }
 
 export interface AuditGuardApiClient {
@@ -285,29 +311,32 @@ export interface AuditGuardApiClient {
     query?: ClaimsQueryParams,
     signal?: AbortSignal,
   ) => Promise<ClaimListResponse>;
+  auditClaim: (
+    body: ClaimAuditRequest,
+    options?: AuditClaimOptions,
+  ) => Promise<ClaimAuditResponse>;
 }
 
 export function createApiClient(
   options: ApiClientOptions = {},
 ): AuditGuardApiClient {
   const defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS;
+  const auditTimeoutMs = options.auditTimeoutMs ?? AUDIT_SUBMIT_TIMEOUT_MS;
   const raw = createClient<paths>({
     baseUrl: options.baseUrl ?? "",
     fetch: options.fetch,
   });
 
-  async function executeRead<T>(
+  async function executeRequest<T>(
     run: (signal: AbortSignal) => Promise<{
       data?: T;
       error?: unknown;
       response: Response;
     }>,
     callerSignal?: AbortSignal,
+    timeoutMs: number = defaultTimeoutMs,
   ): Promise<T> {
-    const { signal, didTimeout } = buildReadSignal(
-      callerSignal,
-      defaultTimeoutMs,
-    );
+    const { signal, didTimeout } = buildReadSignal(callerSignal, timeoutMs);
 
     try {
       const { data, error, response } = await run(signal);
@@ -337,13 +366,13 @@ export function createApiClient(
   return {
     raw,
     getSystemStatus: (signal?: AbortSignal) =>
-      executeRead(
+      executeRequest(
         (readSignal) =>
           raw.GET("/api/v1/system/status", { signal: readSignal }),
         signal,
       ),
     getPolicy: (version: string, signal?: AbortSignal) =>
-      executeRead(
+      executeRequest(
         (readSignal) =>
           raw.GET("/api/v1/policies/{version}", {
             params: { path: { version } },
@@ -356,7 +385,7 @@ export function createApiClient(
       clauseRef: string,
       signal?: AbortSignal,
     ) =>
-      executeRead(
+      executeRequest(
         (readSignal) =>
           raw.GET("/api/v1/policies/{version}/clauses/{clause_ref}", {
             params: { path: { version, clause_ref: clauseRef } },
@@ -365,19 +394,32 @@ export function createApiClient(
         signal,
       ),
     getSystemPresets: (signal?: AbortSignal) =>
-      executeRead(
+      executeRequest(
         (readSignal) =>
           raw.GET("/api/v1/system/presets", { signal: readSignal }),
         signal,
       ),
     getClaims: (query?: ClaimsQueryParams, signal?: AbortSignal) =>
-      executeRead(
+      executeRequest(
         (readSignal) =>
           raw.GET("/api/v1/claims", {
             params: { query },
             signal: readSignal,
           }),
         signal,
+      ),
+    auditClaim: (body: ClaimAuditRequest, auditOptions?: AuditClaimOptions) =>
+      executeRequest(
+        (reqSignal) =>
+          raw.POST("/api/v1/claims/audit", {
+            body,
+            params: auditOptions?.idempotencyKey
+              ? { header: { "Idempotency-Key": auditOptions.idempotencyKey } }
+              : undefined,
+            signal: reqSignal,
+          }),
+        auditOptions?.signal,
+        auditOptions?.timeoutMs ?? auditTimeoutMs,
       ),
   };
 }

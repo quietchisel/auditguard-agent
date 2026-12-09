@@ -18,5 +18,7 @@ description: AuditGuard Agent 项目全局默认工程规范与编码前架构�
 
 - 本项目所有 Python 脚本执行、依赖检查、单元测试与评测运行，**默认必须使用本项目虚拟环境 `.venv`**：
   - Python 解释器：`.\.venv\Scripts\python.exe`
-  - 运行测试：`.\.venv\Scripts\python.exe -m pytest`
+  - 代码规范门禁：`.\.venv\Scripts\ruff.exe check src/ tests/ evals/ scripts/`
+  - 静态类型门禁：`.\.venv\Scripts\python.exe -m pyright src/`（`src/` 必须保持 0 errors；**严禁使用 `# type: ignore` 敷衍屏蔽类型错误**）
+  - 单元测试门禁：`.\.venv\Scripts\python.exe -m pytest`
 - 严禁调用系统全局 Python 安装包，未经编码前架构门禁（第六维：造轮子 vs. 成熟生态）对比与用户拍板，禁止向 `pyproject.toml` 或 `.venv` 新增第三方依赖。
