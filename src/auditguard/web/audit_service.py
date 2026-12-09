@@ -19,6 +19,7 @@ import os
 import threading
 import time
 from collections import deque
+from collections.abc import Sequence
 from pathlib import Path
 
 from auditguard.agent import (
@@ -27,8 +28,12 @@ from auditguard.agent import (
     _parse_bool_env,
 )
 from auditguard.audit_log import AuditDecisionLogEntry, AuditLogger
-from auditguard.schemas import AuditResult, LLMUsage
-from auditguard.web.api_schemas import ClaimAuditRequest
+from auditguard.schemas import Alert, AuditResult, ExpenseClaim, LLMUsage
+from auditguard.web.api_schemas import (
+    ClaimAuditRequest,
+    RelatedClaimDetail,
+    _serialize_money,
+)
 
 __all__ = [
     "DEFAULT_WEB_LIVE_HOURLY_QUOTA",
@@ -40,6 +45,7 @@ __all__ = [
     "LiveApiKeyNotConfiguredError",
     "LiveQuotaGate",
     "SandboxInMemoryAuditLogger",
+    "build_related_claims_detail",
     "build_web_live_openai_config",
     "compute_request_sha256",
     "resolve_web_live_hourly_quota",
@@ -226,6 +232,8 @@ class SandboxInMemoryAuditLogger(AuditLogger):
     ``AuditDecisionLogEntry`` 契约但不写入生产 ``audit.jsonl``，避免伪造历史污染账本。
     """
 
+    is_in_memory_sandbox: bool = True
+
     def __init__(self) -> None:
         super().__init__(Path("_sandbox_in_memory.jsonl"))
         self.entries: list[AuditDecisionLogEntry] = []
@@ -255,3 +263,50 @@ class SandboxInMemoryAuditLogger(AuditLogger):
         )
         self.entries.append(entry)
         return entry
+
+
+def build_related_claims_detail(
+    cleaned_claim: ExpenseClaim | None,
+    historical_claims: Sequence[ExpenseClaim],
+    alerts: Sequence[Alert],
+) -> list[RelatedClaimDetail]:
+    """
+    组装 3 日拆单窗口结构化明细（同步与流式响应共用）：
+    - 仅当 ``cleaned_claim`` 有效且存在关联历史单或命中 ``RULE_B`` 时返回；
+    - 目标单 ``is_target=True``；``claim_id`` 落在 ``RULE_B`` 告警
+      ``related_claim_ids`` 内时 ``in_triggered_window=True``；
+    - 金额严格使用 ``Decimal`` 定点字符串，按 ``(claim_date, claim_id)`` 升序排列。
+    """
+    if cleaned_claim is None:
+        return []
+
+    rule_b_alerts = [alert for alert in alerts if alert.rule_id == "RULE_B"]
+    if not historical_claims and not rule_b_alerts:
+        return []
+
+    triggered_ids: set[str] = set()
+    for alert in rule_b_alerts:
+        triggered_ids.update(alert.related_claim_ids)
+
+    by_claim_id: dict[str, ExpenseClaim] = {}
+    for hist in historical_claims:
+        by_claim_id[hist.claim_id] = hist
+    # 目标单优先，确保同 claim_id 时保留目标单快照并标为 is_target=True
+    by_claim_id[cleaned_claim.claim_id] = cleaned_claim
+
+    details = [
+        RelatedClaimDetail(
+            claim_id=claim.claim_id,
+            employee_id=claim.employee_id,
+            claim_date=claim.claim_date.isoformat(),
+            amount=_serialize_money(claim.amount),
+            merchant=claim.merchant,
+            purpose=claim.reason,
+            category=claim.category,
+            is_target=(claim.claim_id == cleaned_claim.claim_id),
+            in_triggered_window=(claim.claim_id in triggered_ids),
+        )
+        for claim in by_claim_id.values()
+    ]
+    details.sort(key=lambda item: (item.claim_date, item.claim_id))
+    return details

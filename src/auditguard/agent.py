@@ -16,6 +16,7 @@ import math
 import os
 import re
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -26,7 +27,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from auditguard.audit_log import AuditLogger
 from auditguard.rules import (
@@ -55,6 +56,10 @@ __all__ = [
     "MAX_RETRY_DELAY_SECONDS",
     "RETRYABLE_HTTP_STATUS_CODES",
     "AuditAgent",
+    "AuditCancelledError",
+    "AuditStepCode",
+    "AuditStepEvent",
+    "AuditStepStatus",
     "DuplicateJSONKeyError",
     "LLMClient",
     "LLMCompletion",
@@ -168,6 +173,33 @@ def _strict_unique_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, 
 # ──────────────────────────────────────────────
 # 脱敏异常体系（严禁携带 API Key / Header / 敏感原文）
 # ──────────────────────────────────────────────
+
+
+class AuditCancelledError(Exception):
+    """审单流程在协作式取消检查点被中断（不继承 ValueError，避免被业务校验吞掉）。"""
+
+
+AuditStepCode = Literal[
+    "RULE_0",
+    "DETERMINISTIC_RULES",
+    "RULE_C_LLM",
+    "AUDIT_LOG_FSYNC",
+]
+AuditStepStatus = Literal["RUNNING", "PASSED", "ALERT", "SHORT_CIRCUITED"]
+
+
+class AuditStepEvent(BaseModel):
+    """单笔审单四步流水线的实时步进事件（对齐 SSE step_update 契约）。"""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    step_index: int = Field(..., ge=1, le=MAX_AUDIT_STEPS)
+    step_code: AuditStepCode
+    status: AuditStepStatus
+    latency_ms: float | None = Field(default=None, ge=0.0)
+    alerts_count: int | None = Field(default=None, ge=0)
+    llm_called: bool | None = None
+    summary: str
 
 
 class LLMError(Exception):
@@ -1236,10 +1268,72 @@ class AuditAgent:
             llm_usage=llm_usage,
         )
 
+    def _finalize_step4_with_event(
+        self,
+        result: AuditResult,
+        *,
+        steps_executed: int,
+        llm_called: bool,
+        employee_id: str | None,
+        t_start: float,
+        llm_usage: LLMUsage | None,
+        step_callback: Callable[[AuditStepEvent], None] | None,
+        cancel_event: threading.Event | None,
+    ) -> AuditExecutionTrace:
+        """检查点 2（落盘前防迟到写幽灵账本）+ Step 4 落盘与事件发射。"""
+        if cancel_event is not None and cancel_event.is_set():
+            raise AuditCancelledError("audit cancelled before AUDIT_LOG_FSYNC")
+
+        t_step4 = time.perf_counter()
+        trace = self._finalize_and_log(
+            result,
+            steps_executed=steps_executed,
+            llm_called=llm_called,
+            employee_id=employee_id,
+            t_start=t_start,
+            llm_usage=llm_usage,
+        )
+        if step_callback is not None:
+            step4_ms = round(max(0.0, (time.perf_counter() - t_step4) * 1000.0), 2)
+            has_log_error = any(
+                alert.policy_ref == "SYSTEM_FALLBACK:AUDIT_LOG_ERROR"
+                for alert in trace.result.alerts
+            )
+            if has_log_error:
+                step4_status: AuditStepStatus = "ALERT"
+                step4_summary = "审计日志落盘失败，已触发 Fail-Closed 拦截转人工复核"
+            else:
+                step4_status = "PASSED"
+                is_sandbox = bool(
+                    getattr(self._audit_logger, "is_in_memory_sandbox", False)
+                ) or (
+                    type(self._audit_logger).__name__ == "SandboxInMemoryAuditLogger"
+                )
+                step4_summary = (
+                    "沙盒内存记录（未落盘）"
+                    if is_sandbox
+                    else "审计结论已落盘主账本"
+                )
+            step_callback(
+                AuditStepEvent(
+                    step_index=4,
+                    step_code="AUDIT_LOG_FSYNC",
+                    status=step4_status,
+                    latency_ms=step4_ms,
+                    alerts_count=len(trace.result.alerts),
+                    llm_called=trace.llm_called,
+                    summary=step4_summary,
+                )
+            )
+        return trace
+
     def audit_with_trace(
         self,
         raw_claim: ExpenseClaim | dict[str, Any] | Any,
         historical_claims: list[ExpenseClaim] | None = None,
+        *,
+        step_callback: Callable[[AuditStepEvent], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> AuditExecutionTrace:
         """执行完整四步合规预审，返回含端到端耗时与 Token 用量的不可变 AuditExecutionTrace"""
         t_start = time.perf_counter()
@@ -1247,7 +1341,12 @@ class AuditAgent:
         llm_called = False
         llm_usage: LLMUsage | None = None
 
+        def _emit(event: AuditStepEvent) -> None:
+            if step_callback is not None:
+                step_callback(event)
+
         # Step 1: Rule 0 入口清洗与契约校验
+        t_step1 = time.perf_counter()
         steps += 1
         if isinstance(raw_claim, ExpenseClaim):
             claim = raw_claim
@@ -1257,14 +1356,49 @@ class AuditAgent:
                 historical_claims,
                 limits=self._auto_pass_limits,
             )
+            step1_ms = round(max(0.0, (time.perf_counter() - t_step1) * 1000.0), 2)
+            _emit(
+                AuditStepEvent(
+                    step_index=1,
+                    step_code="RULE_0",
+                    status="ALERT",
+                    latency_ms=step1_ms,
+                    alerts_count=len(rule0_result.alerts),
+                    summary="Rule 0 入口契约拦截，触发零 Token 短路",
+                )
+            )
+            _emit(
+                AuditStepEvent(
+                    step_index=2,
+                    step_code="DETERMINISTIC_RULES",
+                    status="SHORT_CIRCUITED",
+                    latency_ms=0.0,
+                    alerts_count=0,
+                    llm_called=False,
+                    summary="命中 Rule 0 脏数据拦截，短路跳过确定性规则",
+                )
+            )
+            _emit(
+                AuditStepEvent(
+                    step_index=3,
+                    step_code="RULE_C_LLM",
+                    status="SHORT_CIRCUITED",
+                    latency_ms=0.0,
+                    alerts_count=0,
+                    llm_called=False,
+                    summary="命中 Rule 0 脏数据拦截，零 Token 短路跳过语义审查",
+                )
+            )
             steps += 1
-            return self._finalize_and_log(
+            return self._finalize_step4_with_event(
                 rule0_result,
                 steps_executed=steps,
                 llm_called=False,
                 employee_id=None,
                 t_start=t_start,
                 llm_usage=None,
+                step_callback=step_callback,
+                cancel_event=cancel_event,
             )
         else:
             try:
@@ -1275,17 +1409,67 @@ class AuditAgent:
                     historical_claims,
                     limits=self._auto_pass_limits,
                 )
+                step1_ms = round(
+                    max(0.0, (time.perf_counter() - t_step1) * 1000.0), 2
+                )
+                _emit(
+                    AuditStepEvent(
+                        step_index=1,
+                        step_code="RULE_0",
+                        status="ALERT",
+                        latency_ms=step1_ms,
+                        alerts_count=len(rule0_result.alerts),
+                        summary="Rule 0 入口契约拦截，触发零 Token 短路",
+                    )
+                )
+                _emit(
+                    AuditStepEvent(
+                        step_index=2,
+                        step_code="DETERMINISTIC_RULES",
+                        status="SHORT_CIRCUITED",
+                        latency_ms=0.0,
+                        alerts_count=0,
+                        llm_called=False,
+                        summary="命中 Rule 0 脏数据拦截，短路跳过确定性规则",
+                    )
+                )
+                _emit(
+                    AuditStepEvent(
+                        step_index=3,
+                        step_code="RULE_C_LLM",
+                        status="SHORT_CIRCUITED",
+                        latency_ms=0.0,
+                        alerts_count=0,
+                        llm_called=False,
+                        summary="命中 Rule 0 脏数据拦截，零 Token 短路跳过语义审查",
+                    )
+                )
                 steps += 1
-                return self._finalize_and_log(
+                return self._finalize_step4_with_event(
                     rule0_result,
                     steps_executed=steps,
                     llm_called=False,
                     employee_id=_extract_safe_employee_id(raw_claim),
                     t_start=t_start,
                     llm_usage=None,
+                    step_callback=step_callback,
+                    cancel_event=cancel_event,
                 )
 
+        step1_ms = round(max(0.0, (time.perf_counter() - t_step1) * 1000.0), 2)
+        _emit(
+            AuditStepEvent(
+                step_index=1,
+                step_code="RULE_0",
+                status="PASSED",
+                latency_ms=step1_ms,
+                alerts_count=0,
+                summary="入口契约清洗通过",
+            )
+        )
+
         # Step 2: 确定性规则审查（Rule A + Rule B + 风险分级上限，全部委托 rules.py）
+        t_step2 = time.perf_counter()
         steps += 1
         det_result = audit_claim(
             claim,
@@ -1293,10 +1477,50 @@ class AuditAgent:
             limits=self._auto_pass_limits,
         )
         all_alerts: list[Alert] = list(det_result.alerts)
+        step2_ms = round(max(0.0, (time.perf_counter() - t_step2) * 1000.0), 2)
+        _emit(
+            AuditStepEvent(
+                step_index=2,
+                step_code="DETERMINISTIC_RULES",
+                status="ALERT" if det_result.alerts else "PASSED",
+                latency_ms=step2_ms,
+                alerts_count=len(det_result.alerts),
+                summary=(
+                    f"命中确定性规则告警（{len(det_result.alerts)} 条）"
+                    if det_result.alerts
+                    else "Rule A/B 与分级上限未触发"
+                ),
+            )
+        )
+
+        # 检查点 1：进入 Step 3 前拦截已断连/已取消请求，绝不触发 LLM 调用
+        if cancel_event is not None and cancel_event.is_set():
+            raise AuditCancelledError("audit cancelled before RULE_C_LLM")
 
         # Step 3: Rule C 大模型语义审查
-        if not (self._skip_llm_on_deterministic_alert and all_alerts):
+        if self._skip_llm_on_deterministic_alert and all_alerts:
+            _emit(
+                AuditStepEvent(
+                    step_index=3,
+                    step_code="RULE_C_LLM",
+                    status="SHORT_CIRCUITED",
+                    latency_ms=0.0,
+                    alerts_count=0,
+                    llm_called=False,
+                    summary="已命中确定性告警，短路跳过大模型语义审查",
+                )
+            )
+        else:
             steps += 1
+            _emit(
+                AuditStepEvent(
+                    step_index=3,
+                    step_code="RULE_C_LLM",
+                    status="RUNNING",
+                    summary="正在执行 Rule C 语义防注入审查...",
+                )
+            )
+            t_step3 = time.perf_counter()
             rule_c_alerts, llm_called, llm_usage = _check_rule_c_with_usage(
                 claim,
                 policy=self._policy,
@@ -1305,9 +1529,28 @@ class AuditAgent:
                 confidence_threshold=self._confidence_threshold,
                 timeout_seconds=self._timeout_seconds,
             )
+            step3_ms = round(max(0.0, (time.perf_counter() - t_step3) * 1000.0), 2)
             all_alerts.extend(rule_c_alerts)
+            if rule_c_alerts:
+                refs = ", ".join(alert.policy_ref for alert in rule_c_alerts)
+                step3_summary = f"命中 {refs}"
+                step3_status: AuditStepStatus = "ALERT"
+            else:
+                step3_summary = "Rule C 语义审查通过"
+                step3_status = "PASSED"
+            _emit(
+                AuditStepEvent(
+                    step_index=3,
+                    step_code="RULE_C_LLM",
+                    status=step3_status,
+                    latency_ms=step3_ms,
+                    alerts_count=len(rule_c_alerts),
+                    llm_called=llm_called,
+                    summary=step3_summary,
+                )
+            )
 
-        # Step 4: 终态收敛与 JSONL 审计留痕
+        # Step 4: 检查点 2 + 终态收敛与 JSONL 审计留痕
         steps += 1
         status: Literal["AUTO_PASS", "NEEDS_HUMAN_REVIEW"] = (
             "AUTO_PASS" if not all_alerts else "NEEDS_HUMAN_REVIEW"
@@ -1317,13 +1560,15 @@ class AuditAgent:
             alerts=tuple(all_alerts),
             claim_id=claim.claim_id,
         )
-        return self._finalize_and_log(
+        return self._finalize_step4_with_event(
             final_result,
             steps_executed=steps,
             llm_called=llm_called,
             employee_id=claim.employee_id,
             t_start=t_start,
             llm_usage=llm_usage,
+            step_callback=step_callback,
+            cancel_event=cancel_event,
         )
 
     def audit(

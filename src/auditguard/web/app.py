@@ -17,13 +17,17 @@ AuditGuard M2 只读 BFF 应用工厂与安全护栏
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import re
+import threading
+import time
 import uuid
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
@@ -31,7 +35,7 @@ from typing import Annotated, Any, Literal, cast
 import anyio
 from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -43,6 +47,8 @@ from auditguard.agent import (
     DEFAULT_POLICY_PATH,
     MAX_AUDIT_STEPS,
     AuditAgent,
+    AuditCancelledError,
+    AuditStepEvent,
     LLMClient,
     OpenAICompatibleClient,
     PolicyDocument,
@@ -75,6 +81,8 @@ from auditguard.web.api_schemas import (
     PolicyClauseResponse,
     PolicyClauseSummary,
     PolicyResponse,
+    SseAuditStreamEvent,
+    StepTimingItem,
     SystemPresetItem,
     SystemPresetsResponse,
     SystemStatusResponse,
@@ -84,6 +92,7 @@ from auditguard.web.audit_service import (
     LiveApiKeyNotConfiguredError,
     LiveQuotaGate,
     SandboxInMemoryAuditLogger,
+    build_related_claims_detail,
     build_web_live_openai_config,
     compute_request_sha256,
     validate_idempotency_key,
@@ -760,6 +769,14 @@ def _get_claim(claim_id: str, request: Request) -> ClaimDetailResponse:
 
 
 _AUDIT_ENDPOINT = "POST /api/v1/claims/audit"
+_AUDIT_STREAM_ENDPOINT = "POST /api/v1/claims/audit/stream"
+_DEFAULT_SSE_HEARTBEAT_SECONDS = 5.0
+_DEFAULT_SSE_POLL_INTERVAL_SECONDS = 0.05
+_SSE_HEADERS: dict[str, str] = {
+    "Cache-Control": "no-cache, no-transform",
+    "X-Accel-Buffering": "no",
+    "Connection": "keep-alive",
+}
 
 
 def _default_live_llm_client() -> LLMClient:
@@ -785,13 +802,60 @@ def _build_trace_from_execution(
     )
 
 
-async def _audit_claim(
+def _step_event_to_timing(event: AuditStepEvent) -> StepTimingItem:
+    return StepTimingItem(
+        step_index=event.step_index,
+        step_code=event.step_code,
+        status=event.status,
+        latency_ms=event.latency_ms,
+        alerts_count=event.alerts_count,
+        llm_called=event.llm_called,
+        summary=event.summary,
+    )
+
+
+def _format_sse_event(event_name: str, data_json: str) -> str:
+    return f"event: {event_name}\ndata: {data_json}\n\n"
+
+
+def _resolve_live_deadline(request: Request) -> float:
+    override = getattr(request.app.state, "live_wall_clock_deadline_seconds", None)
+    if override is not None:
+        return float(override)
+    return WEB_LIVE_WALL_CLOCK_DEADLINE_SECONDS
+
+
+@dataclass
+class _PreparedAuditContext:
+    """同步与流式审单共享的前置上下文（SSOT）。"""
+
+    validated_key: str | None
+    acquired_idempotency: bool
+    endpoint: str
+    cleaned_claim: ExpenseClaim | None
+    resolved_history: list[ExpenseClaim]
+    history_source: HistorySource
+    queued_for_review: bool
+    agent: AuditAgent
+    policy_index: PolicyIndex | None
+    live_gate: LiveQuotaGate
+    store: WorkbenchStore
+
+
+def _prepare_audit_execution(
     payload: ClaimAuditRequest,
     request: Request,
-    idempotency_key: Annotated[
-        str | None, Header(alias="Idempotency-Key")
-    ] = None,
-) -> ClaimAuditResponse:
+    idempotency_key: str | None,
+    *,
+    endpoint: str,
+) -> tuple[ClaimAuditResponse | None, _PreparedAuditContext | None]:
+    """
+    同步与流式审单共用前置校验与资源准备（流式端点必须在返回 StreamingResponse 前执行）：
+    1. 校验 Idempotency-Key 与幂等三态（422 / 409 / REPLAY）；
+    2. 校验 historical_claims（422）与解析 cleaned_claim（Rule 0 脏单不 422）；
+    3. 装载 DB 历史单或启用沙盒内存记录器；
+    4. Live 模式校验 API Key（422）与每小时配额（429，仅在非 Rule 0 短路单据时扣减）。
+    """
     try:
         validated_key = validate_idempotency_key(idempotency_key)
     except ValueError as exc:
@@ -806,7 +870,7 @@ async def _audit_claim(
         request_sha256 = compute_request_sha256(payload)
         idem = store.begin_idempotency(
             key=validated_key,
-            endpoint=_AUDIT_ENDPOINT,
+            endpoint=endpoint,
             request_sha256=request_sha256,
         )
         if idem.state == "PAYLOAD_MISMATCH":
@@ -824,7 +888,7 @@ async def _audit_claim(
             )
         if idem.state == "REPLAY" and idem.response_json is not None:
             cached = ClaimAuditResponse.model_validate_json(idem.response_json)
-            return cached.model_copy(update={"idempotency_replayed": True})
+            return cached.model_copy(update={"idempotency_replayed": True}), None
         acquired_idempotency = True
 
     try:
@@ -906,20 +970,145 @@ async def _audit_claim(
             policy=policy_doc,
             audit_logger=audit_logger,
         )
+    except BaseException:
+        if acquired_idempotency and validated_key is not None:
+            store.abort_idempotency(key=validated_key, endpoint=endpoint)
+        raise
 
+    return None, _PreparedAuditContext(
+        validated_key=validated_key,
+        acquired_idempotency=acquired_idempotency,
+        endpoint=endpoint,
+        cleaned_claim=cleaned_claim,
+        resolved_history=resolved_history,
+        history_source=history_source,
+        queued_for_review=queued_for_review,
+        agent=agent,
+        policy_index=policy_index,
+        live_gate=live_gate,
+        store=store,
+    )
+
+
+def _finalize_audit_response(
+    payload: ClaimAuditRequest,
+    ctx: _PreparedAuditContext,
+    trace: AuditExecutionTrace,
+    step_timings: list[StepTimingItem],
+) -> ClaimAuditResponse:
+    """
+    同步与流式审单共用后置落库与响应组装（SSOT）：
+    严格遵守 [红线 8]：若命中 SYSTEM_FALLBACK:AUDIT_LOG_ERROR，强制 queued_for_review=False
+    且禁止写入 claim_snapshots。
+    """
+    queued_for_review = ctx.queued_for_review
+    has_audit_log_error = any(
+        alert.policy_ref == "SYSTEM_FALLBACK:AUDIT_LOG_ERROR"
+        for alert in trace.result.alerts
+    )
+    if has_audit_log_error:
+        queued_for_review = False
+
+    raw_claim_snapshot = _sanitize_json_value(payload.raw_claim)
+    sanitized_prompt_preview = (
+        build_user_prompt(ctx.cleaned_claim)
+        if ctx.cleaned_claim is not None
+        else None
+    )
+
+    effective_status: EffectiveStatus = trace.result.status
+    if queued_for_review:
+        ctx.store.record_claim_snapshot(
+            claim_id=trace.result.claim_id,
+            raw_claim_snapshot=raw_claim_snapshot,
+            claim=ctx.cleaned_claim,
+        )
+        detail = ctx.store.get_claim(trace.result.claim_id)
+        if detail is not None:
+            effective_status = cast(
+                EffectiveStatus, detail.projection.effective_status
+            )
+
+    has_system_fallback = any(
+        alert.policy_ref.startswith("SYSTEM_FALLBACK:")
+        for alert in trace.result.alerts
+    )
+    has_infra_llm_error = any(
+        alert.policy_ref == "SYSTEM_FALLBACK:LLM_ERROR"
+        for alert in trace.result.alerts
+    )
+    related_claims_detail = build_related_claims_detail(
+        ctx.cleaned_claim,
+        ctx.resolved_history,
+        trace.result.alerts,
+    )
+
+    response = ClaimAuditResponse(
+        claim_record_id=trace.result.claim_id,
+        mode=payload.mode,
+        effective_status=effective_status,
+        has_system_fallback=has_system_fallback,
+        has_infra_llm_error=has_infra_llm_error,
+        history_source=ctx.history_source,
+        queued_for_review=queued_for_review,
+        raw_claim_snapshot=raw_claim_snapshot,
+        sanitized_prompt_preview=sanitized_prompt_preview,
+        trace=_build_trace_from_execution(trace, ctx.policy_index),
+        step_timings=step_timings,
+        related_claims_detail=related_claims_detail,
+        idempotency_replayed=False,
+    )
+
+    if ctx.acquired_idempotency and ctx.validated_key is not None:
+        ctx.store.complete_idempotency(
+            key=ctx.validated_key,
+            endpoint=ctx.endpoint,
+            status_code=200,
+            response_json=response.model_dump_json(),
+        )
+    return response
+
+
+async def _audit_claim(
+    payload: ClaimAuditRequest,
+    request: Request,
+    idempotency_key: Annotated[
+        str | None, Header(alias="Idempotency-Key")
+    ] = None,
+) -> ClaimAuditResponse:
+    replayed, ctx = _prepare_audit_execution(
+        payload,
+        request,
+        idempotency_key,
+        endpoint=_AUDIT_ENDPOINT,
+    )
+    if replayed is not None:
+        return replayed
+    assert ctx is not None
+
+    collected_timings: dict[int, StepTimingItem] = {}
+
+    def _collect_step(event: AuditStepEvent) -> None:
+        collected_timings[event.step_index] = _step_event_to_timing(event)
+
+    cancel_event = threading.Event()
+    try:
         if payload.mode == "live":
             trace: AuditExecutionTrace | None = None
-            with anyio.move_on_after(
-                WEB_LIVE_WALL_CLOCK_DEADLINE_SECONDS
-            ) as cancel_scope:
-                async with live_gate.get_semaphore():
+            deadline = _resolve_live_deadline(request)
+            with anyio.move_on_after(deadline) as cancel_scope:
+                async with ctx.live_gate.get_semaphore():
                     trace = await anyio.to_thread.run_sync(
-                        agent.audit_with_trace,
-                        payload.raw_claim,
-                        resolved_history,
+                        lambda: ctx.agent.audit_with_trace(
+                            payload.raw_claim,
+                            ctx.resolved_history,
+                            step_callback=_collect_step,
+                            cancel_event=cancel_event,
+                        ),
                         abandon_on_cancel=True,
                     )
             if cancel_scope.cancelled_caught or trace is None:
+                cancel_event.set()
                 raise ApiError(
                     503,
                     "LIVE_AUDIT_TIMEOUT",
@@ -928,76 +1117,243 @@ async def _audit_claim(
                 )
         else:
             trace = await anyio.to_thread.run_sync(
-                agent.audit_with_trace,
-                payload.raw_claim,
-                resolved_history,
-            )
-
-        has_audit_log_error = any(
-            alert.policy_ref == "SYSTEM_FALLBACK:AUDIT_LOG_ERROR"
-            for alert in trace.result.alerts
-        )
-        if has_audit_log_error:
-            queued_for_review = False
-
-        raw_claim_snapshot = _sanitize_json_value(payload.raw_claim)
-        sanitized_prompt_preview = (
-            build_user_prompt(cleaned_claim)
-            if cleaned_claim is not None
-            else None
-        )
-
-        effective_status: EffectiveStatus = trace.result.status
-        if queued_for_review:
-            store.record_claim_snapshot(
-                claim_id=trace.result.claim_id,
-                raw_claim_snapshot=raw_claim_snapshot,
-                claim=cleaned_claim,
-            )
-            detail = store.get_claim(trace.result.claim_id)
-            if detail is not None:
-                effective_status = cast(
-                    EffectiveStatus, detail.projection.effective_status
+                lambda: ctx.agent.audit_with_trace(
+                    payload.raw_claim,
+                    ctx.resolved_history,
+                    step_callback=_collect_step,
+                    cancel_event=cancel_event,
                 )
-
-        has_system_fallback = any(
-            alert.policy_ref.startswith("SYSTEM_FALLBACK:")
-            for alert in trace.result.alerts
-        )
-        has_infra_llm_error = any(
-            alert.policy_ref == "SYSTEM_FALLBACK:LLM_ERROR"
-            for alert in trace.result.alerts
-        )
-
-        response = ClaimAuditResponse(
-            claim_record_id=trace.result.claim_id,
-            mode=payload.mode,
-            effective_status=effective_status,
-            has_system_fallback=has_system_fallback,
-            has_infra_llm_error=has_infra_llm_error,
-            history_source=history_source,
-            queued_for_review=queued_for_review,
-            raw_claim_snapshot=raw_claim_snapshot,
-            sanitized_prompt_preview=sanitized_prompt_preview,
-            trace=_build_trace_from_execution(trace, policy_index),
-            idempotency_replayed=False,
-        )
-
-        if acquired_idempotency and validated_key is not None:
-            store.complete_idempotency(
-                key=validated_key,
-                endpoint=_AUDIT_ENDPOINT,
-                status_code=200,
-                response_json=response.model_dump_json(),
             )
-        return response
+
+        ordered_timings = [
+            collected_timings[idx] for idx in sorted(collected_timings)
+        ]
+        return _finalize_audit_response(payload, ctx, trace, ordered_timings)
     except BaseException:
-        if acquired_idempotency and validated_key is not None:
-            store.abort_idempotency(
-                key=validated_key,
-                endpoint=_AUDIT_ENDPOINT,
+        cancel_event.set()
+        if ctx.acquired_idempotency and ctx.validated_key is not None:
+            ctx.store.abort_idempotency(
+                key=ctx.validated_key,
+                endpoint=ctx.endpoint,
             )
         raise
+
+
+async def _audit_claim_stream(
+    payload: ClaimAuditRequest,
+    request: Request,
+    idempotency_key: Annotated[
+        str | None, Header(alias="Idempotency-Key")
+    ] = None,
+) -> StreamingResponse:
+    replayed, ctx = _prepare_audit_execution(
+        payload,
+        request,
+        idempotency_key,
+        endpoint=_AUDIT_STREAM_ENDPOINT,
+    )
+    if replayed is not None:
+
+        async def _replay_stream() -> AsyncIterator[str]:
+            for step in replayed.step_timings:
+                replayed_step = step.model_copy(update={"summary": "幂等缓存重放"})
+                yield _format_sse_event(
+                    "step_update", replayed_step.model_dump_json()
+                )
+            yield _format_sse_event("complete", replayed.model_dump_json())
+
+        return StreamingResponse(
+            _replay_stream(),
+            media_type="text/event-stream",
+            headers=_SSE_HEADERS,
+        )
+
+    assert ctx is not None
+    request_id = _request_id_from_state(request)
+    heartbeat_interval = float(
+        getattr(
+            request.app.state,
+            "sse_heartbeat_interval_seconds",
+            _DEFAULT_SSE_HEARTBEAT_SECONDS,
+        )
+    )
+    poll_interval = float(
+        getattr(
+            request.app.state,
+            "sse_poll_interval_seconds",
+            _DEFAULT_SSE_POLL_INTERVAL_SECONDS,
+        )
+    )
+    step_observer: Callable[[AuditStepEvent], None] | None = getattr(
+        request.app.state, "stream_step_observer", None
+    )
+
+    async def _event_stream() -> AsyncIterator[str]:
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        cancel_event = threading.Event()
+        collected_timings: dict[int, StepTimingItem] = {}
+        stream_closed = False
+        idempotency_finalized = False
+
+        def _safe_put(item: tuple[str, Any]) -> None:
+            if stream_closed:
+                return
+            try:
+                loop.call_soon_threadsafe(queue.put_nowait, item)
+            except RuntimeError:
+                pass
+
+        def _on_step(event: AuditStepEvent) -> None:
+            timing = _step_event_to_timing(event)
+            collected_timings[event.step_index] = timing
+            _safe_put(("step", timing))
+            if step_observer is not None:
+                step_observer(event)
+
+        async def _run_worker() -> None:
+            try:
+                if payload.mode == "live":
+                    trace: AuditExecutionTrace | None = None
+                    deadline = _resolve_live_deadline(request)
+                    with anyio.move_on_after(deadline) as cancel_scope:
+                        async with ctx.live_gate.get_semaphore():
+                            trace = await anyio.to_thread.run_sync(
+                                lambda: ctx.agent.audit_with_trace(
+                                    payload.raw_claim,
+                                    ctx.resolved_history,
+                                    step_callback=_on_step,
+                                    cancel_event=cancel_event,
+                                ),
+                                abandon_on_cancel=True,
+                            )
+                    if cancel_scope.cancelled_caught or trace is None:
+                        cancel_event.set()
+                        _safe_put(("timeout", None))
+                        return
+                else:
+                    trace = await anyio.to_thread.run_sync(
+                        lambda: ctx.agent.audit_with_trace(
+                            payload.raw_claim,
+                            ctx.resolved_history,
+                            step_callback=_on_step,
+                            cancel_event=cancel_event,
+                        ),
+                        abandon_on_cancel=True,
+                    )
+                _safe_put(("done", trace))
+            except AuditCancelledError:
+                _safe_put(("cancelled", None))
+            except Exception as exc:  # noqa: BLE001
+                logger.error(
+                    "sse stream worker error: %s", type(exc).__name__
+                )
+                _safe_put(("error", None))
+
+        def _abort_idempotency_if_needed() -> None:
+            nonlocal idempotency_finalized
+            if (
+                not idempotency_finalized
+                and ctx.acquired_idempotency
+                and ctx.validated_key is not None
+            ):
+                ctx.store.abort_idempotency(
+                    key=ctx.validated_key,
+                    endpoint=ctx.endpoint,
+                )
+                idempotency_finalized = True
+
+        worker_task = asyncio.create_task(_run_worker())
+        last_activity = time.monotonic()
+
+        try:
+            while True:
+                if await request.is_disconnected():
+                    cancel_event.set()
+                    return
+
+                try:
+                    kind, value = await asyncio.wait_for(
+                        queue.get(), timeout=poll_interval
+                    )
+                except TimeoutError:
+                    if await request.is_disconnected():
+                        cancel_event.set()
+                        return
+                    now = time.monotonic()
+                    if now - last_activity >= heartbeat_interval:
+                        last_activity = now
+                        yield ": ping\n\n"
+                    continue
+
+                last_activity = time.monotonic()
+                if kind == "step":
+                    step_item = cast(StepTimingItem, value)
+                    yield _format_sse_event(
+                        "step_update", step_item.model_dump_json()
+                    )
+                elif kind == "done":
+                    if cancel_event.is_set() or await request.is_disconnected():
+                        cancel_event.set()
+                        return
+                    trace_val = cast(AuditExecutionTrace, value)
+                    ordered_timings = [
+                        collected_timings[idx]
+                        for idx in sorted(collected_timings)
+                    ]
+                    response = _finalize_audit_response(
+                        payload, ctx, trace_val, ordered_timings
+                    )
+                    idempotency_finalized = True
+                    yield _format_sse_event(
+                        "complete", response.model_dump_json()
+                    )
+                    return
+                elif kind == "timeout":
+                    cancel_event.set()
+                    _abort_idempotency_if_needed()
+                    envelope = ErrorEnvelope(
+                        code="LIVE_AUDIT_TIMEOUT",
+                        message="Live 语义审查超过墙钟超时上限，请稍后重试",
+                        request_id=request_id,
+                        details={},
+                        retryable=True,
+                    )
+                    yield _format_sse_event(
+                        "error", ErrorResponse(error=envelope).model_dump_json()
+                    )
+                    return
+                elif kind == "cancelled":
+                    _abort_idempotency_if_needed()
+                    return
+                else:
+                    cancel_event.set()
+                    _abort_idempotency_if_needed()
+                    envelope = ErrorEnvelope(
+                        code="INTERNAL_SERVER_ERROR",
+                        message="服务内部错误，请稍后重试",
+                        request_id=request_id,
+                        details={},
+                        retryable=True,
+                    )
+                    yield _format_sse_event(
+                        "error", ErrorResponse(error=envelope).model_dump_json()
+                    )
+                    return
+        finally:
+            stream_closed = True
+            cancel_event.set()
+            if not worker_task.done():
+                worker_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker_task
+            _abort_idempotency_if_needed()
+
+    return StreamingResponse(
+        _event_stream(),
+        media_type="text/event-stream",
+        headers=_SSE_HEADERS,
+    )
 
 
 def _list_audit_logs(
@@ -1249,6 +1605,45 @@ def _register_routes(app: FastAPI) -> None:
         tags=["claims"],
     )
     app.add_api_route(
+        "/api/v1/claims/audit/stream",
+        _audit_claim_stream,
+        methods=["POST"],
+        response_class=StreamingResponse,
+        responses={
+            200: {
+                "description": "SSE 四步实时审单事件流（text/event-stream）",
+                "model": SseAuditStreamEvent,
+                "content": {
+                    "text/event-stream": {
+                        "schema": {
+                            "oneOf": [
+                                {
+                                    "$ref": "#/components/schemas/SseStepUpdateEvent"
+                                },
+                                {
+                                    "$ref": "#/components/schemas/SseCompleteEvent"
+                                },
+                                {
+                                    "$ref": "#/components/schemas/SseErrorEvent"
+                                },
+                            ],
+                            "discriminator": {
+                                "propertyName": "event",
+                                "mapping": {
+                                    "step_update": "#/components/schemas/SseStepUpdateEvent",
+                                    "complete": "#/components/schemas/SseCompleteEvent",
+                                    "error": "#/components/schemas/SseErrorEvent",
+                                },
+                            },
+                        }
+                    }
+                },
+            },
+            **_error_responses(409, 429, 503),
+        },
+        tags=["claims"],
+    )
+    app.add_api_route(
         "/api/v1/claims/{claim_id}",
         _get_claim,
         methods=["GET"],
@@ -1363,6 +1758,10 @@ def create_app(
     app.state.live_quota_gate = LiveQuotaGate()
     app.state.mock_llm_factory = DeterministicMockEvalLLMClient
     app.state.live_llm_factory = _default_live_llm_client
+    app.state.live_wall_clock_deadline_seconds = None
+    app.state.sse_heartbeat_interval_seconds = _DEFAULT_SSE_HEARTBEAT_SECONDS
+    app.state.sse_poll_interval_seconds = _DEFAULT_SSE_POLL_INTERVAL_SECONDS
+    app.state.stream_step_observer = None
 
     app.add_middleware(_SecurityAndBodyLimitMiddleware)
     _register_exception_handlers(app)
