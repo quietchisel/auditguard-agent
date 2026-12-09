@@ -389,10 +389,13 @@ export async function streamClaimAudit(
     }
   };
 
+  let streamDone = false;
+
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) {
+        streamDone = true;
         buffer += decoder.decode();
         drainBuffer(true);
         break;
@@ -423,6 +426,9 @@ export async function streamClaimAudit(
       cause: err,
     });
   } finally {
+    if (!streamDone) {
+      await reader.cancel().catch(() => {});
+    }
     try {
       reader.releaseLock();
     } catch {

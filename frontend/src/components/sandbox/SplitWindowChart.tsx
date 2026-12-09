@@ -54,20 +54,20 @@ export function SplitWindowChart({ relatedClaims }: SplitWindowChartProps) {
   });
 
   const triggeredClaims = sortedClaims.filter((c) => c.in_triggered_window);
-  const sumTargetClaims =
-    triggeredClaims.length > 0 ? triggeredClaims : sortedClaims;
+  const hasTriggeredWindow = triggeredClaims.length > 0;
 
-  const windowTotal = sumDecimalMoneyStrings(
-    sumTargetClaims.map((c) => c.amount),
-  );
-  const thresholdCmp = compareDecimalMoneyStrings(
-    windowTotal,
-    SPLIT_WINDOW_THRESHOLD,
-  );
-  const exceedsThreshold = thresholdCmp === 1;
-  const excessAmount = exceedsThreshold
-    ? subtractDecimalMoneyStrings(windowTotal, SPLIT_WINDOW_THRESHOLD)
+  const windowTotal = hasTriggeredWindow
+    ? sumDecimalMoneyStrings(triggeredClaims.map((c) => c.amount))
     : null;
+  const thresholdCmp =
+    windowTotal !== null
+      ? compareDecimalMoneyStrings(windowTotal, SPLIT_WINDOW_THRESHOLD)
+      : -1;
+  const exceedsThreshold = hasTriggeredWindow && thresholdCmp === 1;
+  const excessAmount =
+    exceedsThreshold && windowTotal !== null
+      ? subtractDecimalMoneyStrings(windowTotal, SPLIT_WINDOW_THRESHOLD)
+      : null;
 
   const scaleMax = findScaleMaxAmount(sortedClaims, SPLIT_WINDOW_THRESHOLD);
   const thresholdPct = computeBarWidthPercentInt(
@@ -86,39 +86,48 @@ export function SplitWindowChart({ relatedClaims }: SplitWindowChartProps) {
         <div className="flex items-center gap-1.5">
           <Split className="h-3.5 w-3.5 text-[#1E3A8A]" strokeWidth={1.75} />
           <h3 className="text-xs font-semibold text-slate-800">
-            3 日拆单滑动窗口明细（{sortedClaims.length} 笔关联单据）
+            {hasTriggeredWindow
+              ? `3 日拆单滑动窗口明细（${sortedClaims.length} 笔关联单据）`
+              : `同期参考单据（未触发 3 日拆单规则 · ${sortedClaims.length} 笔）`}
           </h3>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-[11px]">
-          <span className="text-slate-500">
-            {triggeredClaims.length > 0 ? "触发窗口合计" : "关联单合计"}
-          </span>
-          <strong
-            data-testid="split-window-total"
-            className={cn(
-              "font-mono-ag tabular-nums font-semibold",
-              exceedsThreshold ? "text-red-700" : "text-slate-900",
-            )}
-          >
-            {formatCurrency(windowTotal)}
-          </strong>
-          <span className="text-slate-400">/</span>
-          <span
-            data-testid="split-window-threshold"
-            className="font-mono-ag tabular-nums text-slate-600"
-          >
-            审批阈值 {formatCurrency(SPLIT_WINDOW_THRESHOLD)}
-          </span>
-          {exceedsThreshold && excessAmount ? (
-            <span
-              data-testid="split-window-excess-badge"
-              className="rounded border border-red-300 bg-red-50 px-1.5 py-0.5 font-mono-ag text-[10px] font-semibold text-red-800 tabular-nums"
+        {hasTriggeredWindow && windowTotal !== null ? (
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="text-slate-500">触发窗口合计</span>
+            <strong
+              data-testid="split-window-total"
+              className={cn(
+                "font-mono-ag tabular-nums font-semibold",
+                exceedsThreshold ? "text-red-700" : "text-slate-900",
+              )}
             >
-              超出 {formatCurrency(excessAmount)}
+              {formatCurrency(windowTotal)}
+            </strong>
+            <span className="text-slate-400">/</span>
+            <span
+              data-testid="split-window-threshold"
+              className="font-mono-ag tabular-nums text-slate-600"
+            >
+              审批阈值 {formatCurrency(SPLIT_WINDOW_THRESHOLD)}
             </span>
-          ) : null}
-        </div>
+            {exceedsThreshold && excessAmount ? (
+              <span
+                data-testid="split-window-excess-badge"
+                className="rounded border border-red-300 bg-red-50 px-1.5 py-0.5 font-mono-ag text-[10px] font-semibold text-red-800 tabular-nums"
+              >
+                超出 {formatCurrency(excessAmount)}
+              </span>
+            ) : null}
+          </div>
+        ) : (
+          <span
+            data-testid="split-window-neutral-badge"
+            className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600"
+          >
+            同期参考单据（未触发 3 日拆单规则）
+          </span>
+        )}
       </div>
 
       {/* Lightweight Native SVG Threshold Ruler */}
@@ -194,7 +203,7 @@ export function SplitWindowChart({ relatedClaims }: SplitWindowChartProps) {
                     </span>
                   ) : (
                     <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-500">
-                      窗口外
+                      {hasTriggeredWindow ? "窗口外" : "参考单据"}
                     </span>
                   )}
                 </div>

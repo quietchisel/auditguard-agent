@@ -12,6 +12,7 @@ AuditGuard 智能体编排与 Rule C 语义审查模块（纯编排与安全护�
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -22,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -80,6 +82,7 @@ __all__ = [
 # ──────────────────────────────────────────────
 
 MAX_AUDIT_STEPS = 4
+logger = logging.getLogger(__name__)
 DEFAULT_CONFIDENCE_THRESHOLD = 0.80
 MAX_CLAIM_FIELD_LENGTH = 2000
 MAX_LLM_RESPONSE_BYTES = 1_048_576  # 1 MiB 响应体硬上限
@@ -1218,10 +1221,15 @@ class AuditAgent:
         employee_id: str | None,
         t_start: float,
         llm_usage: LLMUsage | None = None,
+        cancel_event: threading.Event | None = None,
+        commit_lock: threading.Lock | None = None,
+        on_ledger_committed: Callable[[], None] | None = None,
     ) -> AuditExecutionTrace:
         """
         Step 4: 清洗孤立代理字符、记录端到端耗时与 Token 用量并追加写入 JSONL。
-        捕获 (OSError, ValueError, TypeError) 执行 Fail-Closed 降级，绝不无痕放行或崩溃。
+        当传入 ``commit_lock`` 时，将 CheckPoint 2 取消检查与 ``log_decision`` 放入同一临界区，
+        消除 TOCTOU 幽灵写盘；捕获 (OSError, ValueError, TypeError) 执行 Fail-Closed 降级，
+        写盘失败时绝不触发 ``on_ledger_committed``。
         """
         if not (1 <= steps_executed <= MAX_AUDIT_STEPS):
             raise RuntimeError(
@@ -1236,29 +1244,39 @@ class AuditAgent:
         )
         latency_ms = max(0.0, (time.perf_counter() - t_start) * 1000.0)
 
-        try:
-            self._audit_logger.log_decision(
-                sanitized_result,
-                steps_executed=steps_executed,
-                llm_called=llm_called,
-                policy_version=self.policy_version,
-                employee_id=safe_emp,
-                latency_ms=latency_ms,
-                llm_usage=llm_usage,
-            )
-            final_res = sanitized_result
-        except (OSError, ValueError, TypeError):
-            fallback_alert = _make_fallback_alert(
-                sanitized_result.claim_id,
-                "审计日志写入或序列化失败，按 Fail-Closed 治理原则拦截转人工复核",
-                "SYSTEM_FALLBACK:AUDIT_LOG_ERROR",
-            )
-            final_res = AuditResult(
-                status="NEEDS_HUMAN_REVIEW",
-                alerts=(*sanitized_result.alerts, fallback_alert),
-                claim_id=sanitized_result.claim_id,
-                processed_at=sanitized_result.processed_at,
-            )
+        lock_ctx = commit_lock if commit_lock is not None else nullcontext()
+        with lock_ctx:
+            if cancel_event is not None and cancel_event.is_set():
+                raise AuditCancelledError("audit cancelled before AUDIT_LOG_FSYNC")
+
+            committed = False
+            try:
+                self._audit_logger.log_decision(
+                    sanitized_result,
+                    steps_executed=steps_executed,
+                    llm_called=llm_called,
+                    policy_version=self.policy_version,
+                    employee_id=safe_emp,
+                    latency_ms=latency_ms,
+                    llm_usage=llm_usage,
+                )
+                final_res = sanitized_result
+                committed = True
+            except (OSError, ValueError, TypeError):
+                fallback_alert = _make_fallback_alert(
+                    sanitized_result.claim_id,
+                    "审计日志写入或序列化失败，按 Fail-Closed 治理原则拦截转人工复核",
+                    "SYSTEM_FALLBACK:AUDIT_LOG_ERROR",
+                )
+                final_res = AuditResult(
+                    status="NEEDS_HUMAN_REVIEW",
+                    alerts=(*sanitized_result.alerts, fallback_alert),
+                    claim_id=sanitized_result.claim_id,
+                    processed_at=sanitized_result.processed_at,
+                )
+
+            if committed and on_ledger_committed is not None:
+                on_ledger_committed()
 
         return AuditExecutionTrace(
             result=final_res,
@@ -1279,11 +1297,10 @@ class AuditAgent:
         llm_usage: LLMUsage | None,
         step_callback: Callable[[AuditStepEvent], None] | None,
         cancel_event: threading.Event | None,
+        commit_lock: threading.Lock | None = None,
+        on_ledger_committed: Callable[[], None] | None = None,
     ) -> AuditExecutionTrace:
-        """检查点 2（落盘前防迟到写幽灵账本）+ Step 4 落盘与事件发射。"""
-        if cancel_event is not None and cancel_event.is_set():
-            raise AuditCancelledError("audit cancelled before AUDIT_LOG_FSYNC")
-
+        """检查点 2（锁内落盘防迟到写幽灵账本）+ Step 4 落盘与事件发射。"""
         t_step4 = time.perf_counter()
         trace = self._finalize_and_log(
             result,
@@ -1292,6 +1309,9 @@ class AuditAgent:
             employee_id=employee_id,
             t_start=t_start,
             llm_usage=llm_usage,
+            cancel_event=cancel_event,
+            commit_lock=commit_lock,
+            on_ledger_committed=on_ledger_committed,
         )
         if step_callback is not None:
             step4_ms = round(max(0.0, (time.perf_counter() - t_step4) * 1000.0), 2)
@@ -1314,17 +1334,25 @@ class AuditAgent:
                     if is_sandbox
                     else "审计结论已落盘主账本"
                 )
-            step_callback(
-                AuditStepEvent(
-                    step_index=4,
-                    step_code="AUDIT_LOG_FSYNC",
-                    status=step4_status,
-                    latency_ms=step4_ms,
-                    alerts_count=len(trace.result.alerts),
-                    llm_called=trace.llm_called,
-                    summary=step4_summary,
+            try:
+                step_callback(
+                    AuditStepEvent(
+                        step_index=4,
+                        step_code="AUDIT_LOG_FSYNC",
+                        status=step4_status,
+                        latency_ms=step4_ms,
+                        alerts_count=len(trace.result.alerts),
+                        llm_called=trace.llm_called,
+                        summary=step4_summary,
+                    )
                 )
-            )
+            except AuditCancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 (隔离外部观测回调异常)
+                logger.warning(
+                    "step_callback failed at AUDIT_LOG_FSYNC: %s",
+                    type(exc).__name__,
+                )
         return trace
 
     def audit_with_trace(
@@ -1334,6 +1362,8 @@ class AuditAgent:
         *,
         step_callback: Callable[[AuditStepEvent], None] | None = None,
         cancel_event: threading.Event | None = None,
+        commit_lock: threading.Lock | None = None,
+        on_ledger_committed: Callable[[], None] | None = None,
     ) -> AuditExecutionTrace:
         """执行完整四步合规预审，返回含端到端耗时与 Token 用量的不可变 AuditExecutionTrace"""
         t_start = time.perf_counter()
@@ -1343,7 +1373,16 @@ class AuditAgent:
 
         def _emit(event: AuditStepEvent) -> None:
             if step_callback is not None:
-                step_callback(event)
+                try:
+                    step_callback(event)
+                except AuditCancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 (隔离外部观测回调异常)
+                    logger.warning(
+                        "step_callback failed at %s: %s",
+                        event.step_code,
+                        type(exc).__name__,
+                    )
 
         # Step 1: Rule 0 入口清洗与契约校验
         t_step1 = time.perf_counter()
@@ -1399,6 +1438,8 @@ class AuditAgent:
                 llm_usage=None,
                 step_callback=step_callback,
                 cancel_event=cancel_event,
+                commit_lock=commit_lock,
+                on_ledger_committed=on_ledger_committed,
             )
         else:
             try:
@@ -1454,6 +1495,8 @@ class AuditAgent:
                     llm_usage=None,
                     step_callback=step_callback,
                     cancel_event=cancel_event,
+                    commit_lock=commit_lock,
+                    on_ledger_committed=on_ledger_committed,
                 )
 
         step1_ms = round(max(0.0, (time.perf_counter() - t_step1) * 1000.0), 2)
@@ -1569,6 +1612,8 @@ class AuditAgent:
             llm_usage=llm_usage,
             step_callback=step_callback,
             cancel_event=cancel_event,
+            commit_lock=commit_lock,
+            on_ledger_committed=on_ledger_committed,
         )
 
     def audit(

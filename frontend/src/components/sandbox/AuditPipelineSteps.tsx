@@ -15,19 +15,19 @@ export interface AuditPipelineStepsProps {
   isStreaming: boolean;
 }
 
-function formatStepLatency(latencyMs: number | null): string | null {
+export function formatStepLatency(latencyMs: number | null): string | null {
   if (latencyMs === null || latencyMs === undefined) {
     return null;
   }
   if (latencyMs <= 0) {
     return "<1 ms";
   }
-  if (latencyMs >= 1000) {
-    const secs = Math.floor(latencyMs / 1000);
-    const centis = String(latencyMs % 1000)
-      .padStart(3, "0")
-      .slice(0, 2);
-    return `${latencyMs} ms (${secs}.${centis}s)`;
+  const totalMs = Math.round(latencyMs);
+  if (totalMs >= 1000) {
+    const totalCentiseconds = Math.round(totalMs / 10);
+    const seconds = Math.floor(totalCentiseconds / 100);
+    const centiseconds = totalCentiseconds % 100;
+    return `${latencyMs} ms (${seconds}.${String(centiseconds).padStart(2, "0")}s)`;
   }
   return `${latencyMs} ms`;
 }

@@ -272,20 +272,25 @@ def build_related_claims_detail(
 ) -> list[RelatedClaimDetail]:
     """
     组装 3 日拆单窗口结构化明细（同步与流式响应共用）：
-    - 仅当 ``cleaned_claim`` 有效且存在关联历史单或命中 ``RULE_B`` 时返回；
-    - 目标单 ``is_target=True``；``claim_id`` 落在 ``RULE_B`` 告警
+    - 仅当 ``cleaned_claim`` 有效且存在真实 3 日拆单告警（排除 ``POL-1.2`` 单笔大额告警）
+      或其他关联历史单据时返回；
+    - 目标单 ``is_target=True``；``claim_id`` 落在真实 3 日拆单 ``RULE_B`` 告警
       ``related_claim_ids`` 内时 ``in_triggered_window=True``；
     - 金额严格使用 ``Decimal`` 定点字符串，按 ``(claim_date, claim_id)`` 升序排列。
     """
     if cleaned_claim is None:
         return []
 
-    rule_b_alerts = [alert for alert in alerts if alert.rule_id == "RULE_B"]
-    if not historical_claims and not rule_b_alerts:
-        return []
+    split_rule_b_alerts = [
+        alert
+        for alert in alerts
+        if alert.rule_id == "RULE_B"
+        and alert.policy_ref != "POL-1.2"
+        and len(alert.related_claim_ids) >= 2
+    ]
 
     triggered_ids: set[str] = set()
-    for alert in rule_b_alerts:
+    for alert in split_rule_b_alerts:
         triggered_ids.update(alert.related_claim_ids)
 
     by_claim_id: dict[str, ExpenseClaim] = {}
@@ -293,6 +298,9 @@ def build_related_claims_detail(
         by_claim_id[hist.claim_id] = hist
     # 目标单优先，确保同 claim_id 时保留目标单快照并标为 is_target=True
     by_claim_id[cleaned_claim.claim_id] = cleaned_claim
+
+    if not split_rule_b_alerts and len(by_claim_id) <= 1:
+        return []
 
     details = [
         RelatedClaimDetail(

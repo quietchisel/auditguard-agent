@@ -1192,9 +1192,17 @@ async def _audit_claim_stream(
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         cancel_event = threading.Event()
+        commit_lock = threading.Lock()
+        ledger_committed = False
+        worker_done_event = threading.Event()
+        worker_result_box: list[AuditExecutionTrace] = []
         collected_timings: dict[int, StepTimingItem] = {}
         stream_closed = False
         idempotency_finalized = False
+
+        def _mark_ledger_committed() -> None:
+            nonlocal ledger_committed
+            ledger_committed = True
 
         def _safe_put(item: tuple[str, Any]) -> None:
             if stream_closed:
@@ -1211,6 +1219,39 @@ async def _audit_claim_stream(
             if step_observer is not None:
                 step_observer(event)
 
+        def _execute_audit_sync() -> AuditExecutionTrace:
+            try:
+                result_trace = ctx.agent.audit_with_trace(
+                    payload.raw_claim,
+                    ctx.resolved_history,
+                    step_callback=_on_step,
+                    cancel_event=cancel_event,
+                    commit_lock=commit_lock,
+                    on_ledger_committed=_mark_ledger_committed,
+                )
+                worker_result_box.append(result_trace)
+                return result_trace
+            finally:
+                worker_done_event.set()
+
+        def _request_cancel_and_check_committed() -> bool:
+            with commit_lock:
+                cancel_event.set()
+                return ledger_committed
+
+        def _finalize_committed_trace(
+            trace_val: AuditExecutionTrace,
+        ) -> ClaimAuditResponse:
+            nonlocal idempotency_finalized
+            ordered_timings = [
+                collected_timings[idx] for idx in sorted(collected_timings)
+            ]
+            response = _finalize_audit_response(
+                payload, ctx, trace_val, ordered_timings
+            )
+            idempotency_finalized = True
+            return response
+
         async def _run_worker() -> None:
             try:
                 if payload.mode == "live":
@@ -1219,26 +1260,25 @@ async def _audit_claim_stream(
                     with anyio.move_on_after(deadline) as cancel_scope:
                         async with ctx.live_gate.get_semaphore():
                             trace = await anyio.to_thread.run_sync(
-                                lambda: ctx.agent.audit_with_trace(
-                                    payload.raw_claim,
-                                    ctx.resolved_history,
-                                    step_callback=_on_step,
-                                    cancel_event=cancel_event,
-                                ),
+                                _execute_audit_sync,
                                 abandon_on_cancel=True,
                             )
                     if cancel_scope.cancelled_caught or trace is None:
-                        cancel_event.set()
+                        already_committed = (
+                            _request_cancel_and_check_committed()
+                        )
+                        if already_committed:
+                            await anyio.to_thread.run_sync(
+                                worker_done_event.wait
+                            )
+                            if worker_result_box:
+                                _safe_put(("done", worker_result_box[0]))
+                                return
                         _safe_put(("timeout", None))
                         return
                 else:
                     trace = await anyio.to_thread.run_sync(
-                        lambda: ctx.agent.audit_with_trace(
-                            payload.raw_claim,
-                            ctx.resolved_history,
-                            step_callback=_on_step,
-                            cancel_event=cancel_event,
-                        ),
+                        _execute_audit_sync,
                         abandon_on_cancel=True,
                     )
                 _safe_put(("done", trace))
@@ -1269,7 +1309,7 @@ async def _audit_claim_stream(
         try:
             while True:
                 if await request.is_disconnected():
-                    cancel_event.set()
+                    _request_cancel_and_check_committed()
                     return
 
                 try:
@@ -1278,7 +1318,7 @@ async def _audit_claim_stream(
                     )
                 except TimeoutError:
                     if await request.is_disconnected():
-                        cancel_event.set()
+                        _request_cancel_and_check_committed()
                         return
                     now = time.monotonic()
                     if now - last_activity >= heartbeat_interval:
@@ -1293,24 +1333,27 @@ async def _audit_claim_stream(
                         "step_update", step_item.model_dump_json()
                     )
                 elif kind == "done":
-                    if cancel_event.is_set() or await request.is_disconnected():
-                        cancel_event.set()
-                        return
                     trace_val = cast(AuditExecutionTrace, value)
-                    ordered_timings = [
-                        collected_timings[idx]
-                        for idx in sorted(collected_timings)
-                    ]
-                    response = _finalize_audit_response(
-                        payload, ctx, trace_val, ordered_timings
-                    )
-                    idempotency_finalized = True
+                    response = _finalize_committed_trace(trace_val)
+                    if await request.is_disconnected():
+                        return
                     yield _format_sse_event(
                         "complete", response.model_dump_json()
                     )
                     return
                 elif kind == "timeout":
-                    cancel_event.set()
+                    already_committed = _request_cancel_and_check_committed()
+                    if already_committed:
+                        worker_done_event.wait(timeout=5.0)
+                        if worker_result_box and not idempotency_finalized:
+                            response = _finalize_committed_trace(
+                                worker_result_box[0]
+                            )
+                            if not await request.is_disconnected():
+                                yield _format_sse_event(
+                                    "complete", response.model_dump_json()
+                                )
+                            return
                     _abort_idempotency_if_needed()
                     envelope = ErrorEnvelope(
                         code="LIVE_AUDIT_TIMEOUT",
@@ -1327,8 +1370,9 @@ async def _audit_claim_stream(
                     _abort_idempotency_if_needed()
                     return
                 else:
-                    cancel_event.set()
-                    _abort_idempotency_if_needed()
+                    already_committed = _request_cancel_and_check_committed()
+                    if not already_committed:
+                        _abort_idempotency_if_needed()
                     envelope = ErrorEnvelope(
                         code="INTERNAL_SERVER_ERROR",
                         message="服务内部错误，请稍后重试",
@@ -1342,12 +1386,17 @@ async def _audit_claim_stream(
                     return
         finally:
             stream_closed = True
-            cancel_event.set()
+            already_committed = _request_cancel_and_check_committed()
+            if already_committed and not idempotency_finalized:
+                worker_done_event.wait(timeout=5.0)
+                if worker_result_box:
+                    _finalize_committed_trace(worker_result_box[0])
             if not worker_task.done():
                 worker_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await worker_task
-            _abort_idempotency_if_needed()
+            if not already_committed:
+                _abort_idempotency_if_needed()
 
     return StreamingResponse(
         _event_stream(),

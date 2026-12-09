@@ -236,10 +236,15 @@ test.describe("AuditGuard Sandbox P0 E2E", () => {
 
     const chart = page.getByTestId("split-window-chart");
     await expect(chart).toBeVisible();
-    await expect(page.getByTestId("split-window-total")).toContainText("¥");
+    await expect(page.getByTestId("split-window-total")).toHaveText(
+      "¥2,250.00",
+    );
     await expect(page.getByTestId("split-window-threshold")).toContainText(
       "¥2,000.00",
     );
+    const excessBadge = page.getByTestId("split-window-excess-badge");
+    await expect(excessBadge).toBeVisible();
+    await expect(excessBadge).toHaveText("超出 ¥250.00");
     await expect(chart.locator('[data-is-target="true"]')).toHaveCount(1);
     expect(
       await chart.locator('[data-is-target="false"]').count(),

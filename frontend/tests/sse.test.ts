@@ -406,4 +406,73 @@ describe("streamClaimAudit (native Fetch-SSE parser)", () => {
       retryable: true,
     });
   });
+
+  it("P1-3: calls reader.cancel() when exiting early on in-stream event: error", async () => {
+    const encoder = new TextEncoder();
+    const onCancel = vi.fn();
+    const sseErrorPayload = {
+      error: {
+        code: "LIVE_AUDIT_TIMEOUT",
+        message: "Live 语义审查超过墙钟超时上限，请稍后重试",
+        request_id: "req-cancel-on-error",
+        details: {},
+        retryable: true,
+      },
+    };
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            `event: error\ndata: ${JSON.stringify(sseErrorPayload)}\n\n`,
+          ),
+        );
+        // Keep stream open without calling controller.close() to simulate early exit before EOF
+      },
+      cancel: onCancel,
+    });
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+        }),
+    );
+
+    await expect(
+      streamClaimAudit(SAMPLE_REQUEST, { fetch: fetchMock }),
+    ).rejects.toMatchObject({
+      name: "ApiError",
+      code: "LIVE_AUDIT_TIMEOUT",
+    });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("P1-3: calls reader.cancel() when throwing SSE_INVALID_JSON mid-stream", async () => {
+    const encoder = new TextEncoder();
+    const onCancel = vi.fn();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode("event: step_update\ndata: {broken-json\n\n"),
+        );
+        // Keep stream open to verify reader.cancel() cleans up the underlying connection
+      },
+      cancel: onCancel,
+    });
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+        }),
+    );
+
+    await expect(
+      streamClaimAudit(SAMPLE_REQUEST, { fetch: fetchMock }),
+    ).rejects.toMatchObject({
+      name: "ApiError",
+      code: "SSE_INVALID_JSON",
+    });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
 });

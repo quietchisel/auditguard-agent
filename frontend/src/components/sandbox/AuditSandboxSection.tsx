@@ -155,13 +155,19 @@ export function AuditSandboxSection() {
       } else {
         const parsed = parseRawJsonPayload(rawClaimJson, historicalJson);
         if (!parsed.ok) {
-          // P2-2: 非法 JSON 阻止切换，保留草稿
+          // [红线 8] 非法 JSON 阻止切换，保留草稿
           return;
         }
         setFormState(rawClaimToFormState(parsed.rawClaim));
         setHistoricalRows(rawHistoryToRows(parsed.historicalClaims));
         rotateIdempotencyKey();
       }
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+        setIsStreaming(false);
+      }
+      activeRunIdRef.current += 1;
       setEditorMode(nextMode);
     },
     [
@@ -176,10 +182,19 @@ export function AuditSandboxSection() {
 
   const handleAuditModeChange = useCallback(
     (nextMode: AuditRunMode) => {
+      if (nextMode === auditMode) {
+        return;
+      }
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+        setIsStreaming(false);
+      }
+      activeRunIdRef.current += 1;
       setAuditMode(nextMode);
       rotateIdempotencyKey();
     },
-    [rotateIdempotencyKey],
+    [auditMode, rotateIdempotencyKey],
   );
 
   const handleFormFieldChange = useCallback(
@@ -266,6 +281,7 @@ export function AuditSandboxSection() {
     if (!abortControllerRef.current) {
       return;
     }
+    activeRunIdRef.current += 1;
     abortControllerRef.current.abort();
     abortControllerRef.current = null;
     setIsStreaming(false);
@@ -404,6 +420,7 @@ export function AuditSandboxSection() {
         }}
         activePresetId={activePresetId}
         onSelectPreset={handleSelectPreset}
+        disabled={isStreaming}
       />
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">

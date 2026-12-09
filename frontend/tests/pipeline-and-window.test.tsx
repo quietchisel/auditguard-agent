@@ -6,7 +6,10 @@ import {
   createInitialPipelineSteps,
   type PipelineStepView,
 } from "../src/api/sse.ts";
-import { AuditPipelineSteps } from "../src/components/sandbox/AuditPipelineSteps.tsx";
+import {
+  AuditPipelineSteps,
+  formatStepLatency,
+} from "../src/components/sandbox/AuditPipelineSteps.tsx";
 import { SplitWindowChart } from "../src/components/sandbox/SplitWindowChart.tsx";
 
 describe("AuditPipelineSteps", () => {
@@ -162,6 +165,16 @@ describe("AuditPipelineSteps", () => {
     );
     expect(screen.queryByTestId("zero-token-bypass-track")).toBeNull();
   });
+
+  it("P2-1: formats millisecond latencies to accurate centiseconds without 10x shift or overflow", () => {
+    expect(formatStepLatency(null)).toBeNull();
+    expect(formatStepLatency(0)).toBe("<1 ms");
+    expect(formatStepLatency(994)).toBe("994 ms");
+    expect(formatStepLatency(999.9)).toBe("999.9 ms (1.00s)");
+    expect(formatStepLatency(1005.67)).toBe("1005.67 ms (1.01s)");
+    expect(formatStepLatency(1050.5)).toBe("1050.5 ms (1.05s)");
+    expect(formatStepLatency(1250)).toBe("1250 ms (1.25s)");
+  });
 });
 
 describe("SplitWindowChart", () => {
@@ -245,5 +258,44 @@ describe("SplitWindowChart", () => {
     const outsideRow = screen.getByTestId("split-claim-CLM-OUTSIDE");
     expect(outsideRow).toHaveAttribute("data-in-window", "false");
     expect(outsideRow).toHaveTextContent("窗口外");
+  });
+
+  it("P2-3: renders neutral reference panel without red excess badge when no claim is in_triggered_window even if sum > 2000", () => {
+    const relatedClaims: RelatedClaimDetail[] = [
+      {
+        claim_id: "CLM-REF-1",
+        employee_id: "EMP-301",
+        claim_date: "2026-03-10",
+        merchant: "商户A",
+        amount: "1500.00",
+        category: "业务招待",
+        purpose: "客户沟通A",
+        is_target: false,
+        in_triggered_window: false,
+      },
+      {
+        claim_id: "CLM-REF-TARGET",
+        employee_id: "EMP-301",
+        claim_date: "2026-03-11",
+        merchant: "商户B",
+        amount: "1500.00",
+        category: "业务招待",
+        purpose: "客户沟通B",
+        is_target: true,
+        in_triggered_window: false,
+      },
+    ];
+
+    render(<SplitWindowChart relatedClaims={relatedClaims} />);
+
+    expect(screen.getByTestId("split-window-chart")).toBeInTheDocument();
+    expect(screen.getByTestId("split-window-neutral-badge")).toHaveTextContent(
+      "同期参考单据（未触发 3 日拆单规则）",
+    );
+    expect(screen.queryByTestId("split-window-excess-badge")).toBeNull();
+    expect(screen.queryByTestId("split-window-total")).toBeNull();
+    expect(screen.getByTestId("split-window-chart")).not.toHaveTextContent(
+      "超出",
+    );
   });
 });

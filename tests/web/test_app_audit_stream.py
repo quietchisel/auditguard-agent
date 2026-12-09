@@ -350,6 +350,7 @@ def test_sse_stream_rule0_short_circuit_zero_token_and_no_live_quota_deduction(
 def test_sse_stream_disconnect_latch_prevents_llm_and_releases_idempotency(
     make_app,
     log_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app = make_app()
     counting_llm = _CountingMockLLMClient()
@@ -357,6 +358,19 @@ def test_sse_stream_disconnect_latch_prevents_llm_and_releases_idempotency(
 
     reached_step2 = threading.Event()
     release_step2 = threading.Event()
+    worker_exited = threading.Event()
+
+    orig_audit_with_trace = AuditAgent.audit_with_trace
+
+    def _wrapped_audit_with_trace(
+        self: AuditAgent, *args: Any, **kwargs: Any
+    ) -> Any:
+        try:
+            return orig_audit_with_trace(self, *args, **kwargs)
+        finally:
+            worker_exited.set()
+
+    monkeypatch.setattr(AuditAgent, "audit_with_trace", _wrapped_audit_with_trace)
 
     def _observer(event: AuditStepEvent) -> None:
         if event.step_code == "DETERMINISTIC_RULES":
@@ -389,8 +403,9 @@ def test_sse_stream_disconnect_latch_prevents_llm_and_releases_idempotency(
                     break
             assert reached_step2.wait(timeout=5.0)
 
-        # 连接已关闭，此时 finally 已置位 cancel_event 并释放幂等锁，放行后台线程
+        # 连接已关闭，此时 finally 已置位 cancel_event 并释放幂等锁，放行后台线程并确定性等待其退出
         release_step2.set()
+        assert worker_exited.wait(timeout=5.0)
 
         # 严格断言 Step 3 LLM 未被调用且 audit.jsonl 无新增记录
         assert counting_llm.call_count == 0
@@ -419,11 +434,26 @@ def test_sse_stream_disconnect_latch_prevents_llm_and_releases_idempotency(
 def test_sse_stream_live_timeout_emits_error_and_prevents_ghost_write(
     make_app,
     log_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app = make_app()
     entered_llm = threading.Event()
     release_llm = threading.Event()
     exited_llm = threading.Event()
+    worker_exited = threading.Event()
+
+    orig_audit_with_trace = AuditAgent.audit_with_trace
+
+    def _wrapped_audit_with_trace(
+        self: AuditAgent, *args: Any, **kwargs: Any
+    ) -> Any:
+        try:
+            return orig_audit_with_trace(self, *args, **kwargs)
+        finally:
+            worker_exited.set()
+
+    monkeypatch.setattr(AuditAgent, "audit_with_trace", _wrapped_audit_with_trace)
+
     slow_llm = _CountingMockLLMClient(
         entered_event=entered_llm,
         release_event=release_llm,
@@ -458,10 +488,11 @@ def test_sse_stream_live_timeout_emits_error_and_prevents_ghost_write(
         assert error_body["retryable"] is True
         assert "Traceback" not in response.text
 
-        # 放行被遗弃的慢速 LLM 线程，等待其返回并撞上检查点 2
+        # 放行被遗弃的慢速 LLM 线程，确定性等待其完全退出后再断言 0 幽灵记录
         assert entered_llm.wait(timeout=5.0)
         release_llm.set()
         assert exited_llm.wait(timeout=5.0)
+        assert worker_exited.wait(timeout=5.0)
 
         # 确认迟到线程被检查点 2 拦截：audit.jsonl 严格 0 条幽灵记录
         assert not log_path.exists()
@@ -814,3 +845,235 @@ def test_sse_stream_audit_log_error_obeys_redline_8(
             ("EXP-SSE-LOGERR",),
         ).fetchone()
     assert row is not None and row[0] == 0
+
+
+# ──────────────────────────────────────────────
+# 6. 红队审查回归：P1-1 / P1-2 / P2-2
+# ──────────────────────────────────────────────
+
+
+def test_p1_1_disconnect_after_ledger_commit_finalizes_snapshot_and_replays(
+    make_app,
+    log_path: Path,
+    db_path: Path,
+) -> None:
+    """P1-1: 工作线程已在 commit_lock 内写完 audit.jsonl 后客户端立即断连，必须收口快照且同 Key 重试命中 REPLAY。"""
+    app = make_app()
+    counting_llm = _CountingMockLLMClient()
+    app.state.mock_llm_factory = lambda: counting_llm
+
+    step4_committed = threading.Event()
+    release_step4 = threading.Event()
+
+    def _observer(event: AuditStepEvent) -> None:
+        if event.step_code == "AUDIT_LOG_FSYNC":
+            step4_committed.set()
+            release_step4.wait(timeout=5.0)
+
+    app.state.stream_step_observer = _observer
+    idem_key = "sse-disconnect-after-commit-001"
+    claim_id = "EXP-P1-1-COMMIT-DISCONNECT"
+    payload = {
+        "mode": "mock",
+        "raw_claim": _make_clean_claim(claim_id=claim_id),
+    }
+
+    with TestClient(
+        app, base_url="http://127.0.0.1", raise_server_exceptions=False
+    ) as client:
+        with client.stream(
+            "POST",
+            "/api/v1/claims/audit/stream",
+            json=payload,
+            headers={"Idempotency-Key": idem_key},
+        ) as resp:
+            assert resp.status_code == 200
+            for line in resp.iter_lines():
+                if "AUDIT_LOG_FSYNC" in line:
+                    break
+            assert step4_committed.wait(timeout=5.0)
+            # 在收完 AUDIT_LOG_FSYNC 后立刻关闭客户端连接（不消费 complete），同时放行 step4 回调收尾
+            release_step4.set()
+
+        # 账本已写盘，claim_snapshots 也必须已收口落库（无分裂态）
+        assert log_path.exists()
+        with sqlite3.connect(db_path) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM claim_snapshots WHERE claim_id = ?",
+                (claim_id,),
+            ).fetchone()
+        assert row is not None and row[0] == 1
+
+        # 同 Idempotency-Key 重试必须命中 REPLAY，严禁重复调用 LLM
+        app.state.stream_step_observer = None
+        retry_resp = client.post(
+            "/api/v1/claims/audit/stream",
+            json=payload,
+            headers={"Idempotency-Key": idem_key},
+        )
+        assert retry_resp.status_code == 200
+        frames, _ = _parse_sse_frames(retry_resp.text)
+        complete = next(data for name, data in frames if name == "complete")
+        assert complete["idempotency_replayed"] is True
+        assert complete["claim_record_id"] == claim_id
+        assert counting_llm.call_count == 1
+
+
+def test_p1_1_concurrent_cancel_and_checkpoint2_commit_lock_no_split_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1-1: 并发取消与 CheckPoint 2 临界区竞争 commit_lock，保证『要么 0 落盘且未提交，要么已落盘且已提交』无分裂态。"""
+    policy = PolicyDocument.from_file(POLICY_PATH)
+
+    # 场景 A：取消方抢先持有 commit_lock 并置位 cancel_event -> 0 写盘且 ledger_committed=False
+    log_a = tmp_path / "race_cancel_wins.jsonl"
+    agent_a = AuditAgent(
+        llm_client=DeterministicMockEvalLLMClient(),
+        policy=policy,
+        audit_logger=AuditLogger(log_a),
+    )
+    lock_a = threading.Lock()
+    cancel_a = threading.Event()
+    committed_a = False
+
+    def _mark_a() -> None:
+        nonlocal committed_a
+        committed_a = True
+
+    lock_a.acquire()
+    cancel_a.set()
+    lock_a.release()
+
+    with pytest.raises(AuditCancelledError):
+        agent_a.audit_with_trace(
+            _make_clean_claim(claim_id="EXP-RACE-CANCEL-WINS"),
+            cancel_event=cancel_a,
+            commit_lock=lock_a,
+            on_ledger_committed=_mark_a,
+        )
+    assert committed_a is False
+    assert not log_a.exists()
+
+    # 场景 B：工作线程抢先进入 commit_lock 开始落盘，取消线程在锁外等待 -> 落盘成功后取消方必定读到 committed=True
+    log_b = tmp_path / "race_commit_wins.jsonl"
+    entered_log = threading.Event()
+    release_log = threading.Event()
+    orig_log_decision = AuditLogger.log_decision
+
+    def _blocking_log_decision(
+        self: AuditLogger, *args: Any, **kwargs: Any
+    ) -> Any:
+        entered_log.set()
+        release_log.wait(timeout=5.0)
+        return orig_log_decision(self, *args, **kwargs)
+
+    monkeypatch.setattr(AuditLogger, "log_decision", _blocking_log_decision)
+
+    agent_b = AuditAgent(
+        llm_client=DeterministicMockEvalLLMClient(),
+        policy=policy,
+        audit_logger=AuditLogger(log_b),
+    )
+    lock_b = threading.Lock()
+    cancel_b = threading.Event()
+    committed_b = False
+    observed_committed_in_canceller: list[bool] = []
+
+    def _mark_b() -> None:
+        nonlocal committed_b
+        committed_b = True
+
+    def _worker() -> None:
+        agent_b.audit_with_trace(
+            _make_clean_claim(claim_id="EXP-RACE-COMMIT-WINS"),
+            cancel_event=cancel_b,
+            commit_lock=lock_b,
+            on_ledger_committed=_mark_b,
+        )
+
+    def _canceller() -> None:
+        assert entered_log.wait(timeout=5.0)
+        # 在工作线程仍在 commit_lock 内落盘时发起并发取消，随后放行落盘
+        release_log.set()
+        with lock_b:
+            cancel_b.set()
+            observed_committed_in_canceller.append(committed_b)
+
+    t_worker = threading.Thread(target=_worker)
+    t_cancel = threading.Thread(target=_canceller)
+    t_worker.start()
+    t_cancel.start()
+    t_worker.join(timeout=5.0)
+    t_cancel.join(timeout=5.0)
+
+    assert observed_committed_in_canceller == [True]
+    assert committed_b is True
+    assert log_b.exists()
+
+
+def test_p1_2_single_large_non_lodging_claim_pol_1_2_returns_empty_related_claims(
+    client: TestClient,
+) -> None:
+    """P1-2: 单笔 >2000 非住宿报销单（仅触发 POL-1.2，无历史单）严禁误判 3 日拆单，related_claims_detail 必须为 []。"""
+    large_single_claim = _make_clean_claim(
+        claim_id="EXP-P1-2-LARGE-SINGLE",
+        employee_id="EMP-LARGE-01",
+        category="meal",
+        amount="2500.00",
+    )
+    response = client.post(
+        "/api/v1/claims/audit/stream",
+        json={
+            "mode": "mock",
+            "raw_claim": large_single_claim,
+            "auto_attach_db_history": False,
+        },
+    )
+    assert response.status_code == 200
+    frames, _ = _parse_sse_frames(response.text)
+    complete = next(data for name, data in frames if name == "complete")
+
+    assert complete["effective_status"] == "NEEDS_HUMAN_REVIEW"
+    assert any(
+        alert["rule_id"] == "RULE_B" and alert["policy_ref"] == "POL-1.2"
+        for alert in complete["trace"]["result"]["alerts"]
+    )
+    assert complete["related_claims_detail"] == []
+
+
+def test_p2_2_step_callback_exception_is_isolated_while_cancel_propagates(
+    tmp_path: Path,
+) -> None:
+    """P2-2: step_callback 抛 RuntimeError 时被隔离且审单正常返回并落盘；AuditCancelledError 必须放行。"""
+    policy = PolicyDocument.from_file(POLICY_PATH)
+    log_path = tmp_path / "callback_isolated.jsonl"
+    agent = AuditAgent(
+        llm_client=DeterministicMockEvalLLMClient(),
+        policy=policy,
+        audit_logger=AuditLogger(log_path),
+    )
+
+    callback_calls: list[str] = []
+
+    def _boom_callback(event: AuditStepEvent) -> None:
+        callback_calls.append(event.step_code)
+        raise RuntimeError("sensitive internal observer failure")
+
+    trace = agent.audit_with_trace(
+        _make_clean_claim(claim_id="EXP-P2-2-CALLBACK-ERR"),
+        step_callback=_boom_callback,
+    )
+    assert trace.result.status == "AUTO_PASS"
+    assert trace.result.claim_id == "EXP-P2-2-CALLBACK-ERR"
+    assert "AUDIT_LOG_FSYNC" in callback_calls
+    assert log_path.exists()
+
+    def _cancel_callback(_event: AuditStepEvent) -> None:
+        raise AuditCancelledError("explicit cancel from callback")
+
+    with pytest.raises(AuditCancelledError):
+        agent.audit_with_trace(
+            _make_clean_claim(claim_id="EXP-P2-2-CALLBACK-CANCEL"),
+            step_callback=_cancel_callback,
+        )
