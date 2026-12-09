@@ -31,6 +31,7 @@ from auditguard.audit_log import AuditDecisionLogEntry, AuditLogger
 from auditguard.schemas import Alert, AuditResult, ExpenseClaim, LLMUsage
 from auditguard.web.api_schemas import (
     ClaimAuditRequest,
+    ClaimOverrideRequest,
     RelatedClaimDetail,
     _serialize_money,
 )
@@ -47,6 +48,7 @@ __all__ = [
     "SandboxInMemoryAuditLogger",
     "build_related_claims_detail",
     "build_web_live_openai_config",
+    "compute_override_request_sha256",
     "compute_request_sha256",
     "resolve_web_live_hourly_quota",
     "validate_idempotency_key",
@@ -91,6 +93,26 @@ def compute_request_sha256(payload: ClaimAuditRequest) -> str:
     """对审单请求体做确定性排序 JSON 序列化并计算 SHA-256 指纹。"""
     canonical = json.dumps(
         payload.model_dump(mode="json"),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8", errors="replace")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def compute_override_request_sha256(
+    claim_id: str, payload: ClaimOverrideRequest
+) -> str:
+    """
+    对人工特批请求做确定性 SHA-256 指纹计算：
+    - 绑定 ``claim_id`` + 规范化请求体，防止同一 ``Idempotency-Key`` 跨单号复用撞车；
+    - 严禁将 ``If-Match`` 混入指纹，确保断网后携带旧 ``If-Match`` 同 Key 重试稳定命中幂等重放。
+    """
+    canonical = json.dumps(
+        {
+            "claim_id": claim_id,
+            "payload": payload.model_dump(mode="json"),
+        },
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),

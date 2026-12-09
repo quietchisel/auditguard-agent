@@ -32,10 +32,15 @@ def test_openapi_contains_all_endpoints() -> None:
         "/api/v1/claims/audit",
         "/api/v1/claims/audit/stream",
         "/api/v1/claims/{claim_id}",
+        "/api/v1/claims/{claim_id}/override",
         "/api/v1/audit-logs",
     }
     for path, path_item in schema["paths"].items():
-        if path in {"/api/v1/claims/audit", "/api/v1/claims/audit/stream"}:
+        if path in {
+            "/api/v1/claims/audit",
+            "/api/v1/claims/audit/stream",
+            "/api/v1/claims/{claim_id}/override",
+        }:
             assert set(path_item) == {"post"}
         else:
             assert set(path_item) == {"get"}
@@ -58,11 +63,12 @@ def test_openapi_declares_unified_error_envelope() -> None:
     expected_ref = {"$ref": "#/components/schemas/ErrorResponse"}
     for path, path_item in schema["paths"].items():
         for method, operation in path_item.items():
-            expected_codes = (
-                (400, 409, 413, 422, 429, 500)
-                if path in {"/api/v1/claims/audit", "/api/v1/claims/audit/stream"}
-                else (400, 413, 422, 500)
-            )
+            if path in {"/api/v1/claims/audit", "/api/v1/claims/audit/stream"}:
+                expected_codes: tuple[int, ...] = (400, 409, 413, 422, 429, 500)
+            elif path == "/api/v1/claims/{claim_id}/override":
+                expected_codes = (400, 403, 404, 409, 412, 413, 422, 500)
+            else:
+                expected_codes = (400, 413, 422, 500)
             for status in expected_codes:
                 assert str(status) in operation["responses"], (
                     path,
@@ -124,3 +130,20 @@ def test_openapi_exposes_sse_stream_frames_and_related_claim_detail() -> None:
     sse_schema = stream_200["content"]["text/event-stream"]["schema"]
     assert sse_schema["discriminator"]["propertyName"] == "event"
     assert len(sse_schema["oneOf"]) == 3
+
+
+def test_openapi_exposes_override_contract_and_detail_related_claims() -> None:
+    schema = create_app(enable_file_lock=False).openapi()
+    components = schema["components"]["schemas"]
+    assert "ClaimOverrideRequest" in components
+    assert "ClaimOverrideResponse" in components
+    assert "related_claims_detail" in components["ClaimDetailResponse"]["properties"]
+
+    override_req_props = components["ClaimOverrideRequest"]["properties"]
+    assert set(override_req_props) == {"approver_id", "decision", "override_reason"}
+    assert "decided_at" not in override_req_props
+    assert "logged_at" not in override_req_props
+
+    override_op = schema["paths"]["/api/v1/claims/{claim_id}/override"]["post"]
+    for status_code in ("200", "403", "404", "409", "412", "422"):
+        assert status_code in override_op["responses"]

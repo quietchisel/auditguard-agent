@@ -22,6 +22,12 @@ from pydantic import ValidationError
 from auditguard.audit_log import (
     AuditDecisionLogEntry,
     AuditLogger,
+    BackdatedOverrideTimestampError,
+    ClaimNotFoundForOverrideError,
+    InvalidClaimStateForOverrideError,
+    InvalidOverrideReasonError,
+    OverrideAlreadyExistsError,
+    SelfApprovalForbiddenError,
 )
 from auditguard.schemas import Alert, AuditExecutionTrace, AuditResult, LLMUsage
 
@@ -487,3 +493,87 @@ class TestObservabilityFieldsAndLegacyLogCompatibility:
         assert new_loaded.claim_id == "EXP-NEW-OBS"
         assert new_loaded.latency_ms == pytest.approx(342.125)
         assert new_loaded.llm_usage == usage
+
+
+class TestOverrideExceptionSubclasses:
+    """验证裁决 D9 ②：六大特批细分异常均继承自 ValueError 且各守卫精准抛出。"""
+
+    def test_all_six_override_exceptions_inherit_from_value_error(self) -> None:
+        for exc_cls in (
+            ClaimNotFoundForOverrideError,
+            InvalidClaimStateForOverrideError,
+            OverrideAlreadyExistsError,
+            SelfApprovalForbiddenError,
+            InvalidOverrideReasonError,
+            BackdatedOverrideTimestampError,
+        ):
+            assert issubclass(exc_cls, ValueError)
+
+    def test_guards_raise_specific_subclasses_and_sod_strips_casefolds(
+        self, tmp_path: Path
+    ) -> None:
+        logger = AuditLogger(tmp_path / "audit.jsonl")
+
+        # AUTO_PASS -> InvalidClaimStateForOverrideError
+        with pytest.raises(InvalidClaimStateForOverrideError):
+            logger.log_human_override(
+                AuditResult(status="AUTO_PASS", claim_id="EXP-SUB-PASS"),
+                approver_id="FIN-001",
+                decision="APPROVE",
+                override_reason="尝试对自动放行单据特批",
+            )
+
+        # 守卫 ① 空告警 -> InvalidClaimStateForOverrideError
+        with pytest.raises(InvalidClaimStateForOverrideError):
+            logger.log_human_override(
+                AuditResult(status="NEEDS_HUMAN_REVIEW", alerts=(), claim_id="EXP-SUB-EMPTY"),
+                approver_id="FIN-001",
+                decision="APPROVE",
+                override_reason="尝试对空告警单据特批",
+            )
+
+        t0 = datetime(2026, 12, 7, 8, 0, 0, tzinfo=UTC)
+        review_res = _make_review_result("EXP-SUB-01", processed_at=t0)
+        logger.log_decision(
+            review_res,
+            steps_executed=4,
+            llm_called=True,
+            employee_id="  EMP-001  ",
+        )
+
+        # 守卫 ④ 自审拦截：首尾空格 + 大小写变体 -> SelfApprovalForbiddenError
+        for variant in ("EMP-001", "emp-001", " EMP-001 ", "  emp-001  "):
+            with pytest.raises(SelfApprovalForbiddenError):
+                logger.log_human_override(
+                    review_res,
+                    approver_id=variant,
+                    decision="APPROVE",
+                    override_reason="尝试大小写加空格绕过自审守卫",
+                )
+
+        # 守卫 ② 倒签 -> BackdatedOverrideTimestampError
+        with pytest.raises(BackdatedOverrideTimestampError):
+            logger.log_human_override(
+                review_res,
+                approver_id="FIN-002",
+                decision="APPROVE",
+                override_reason="尝试倒签审批时间",
+                decided_at=t0 - timedelta(seconds=1),
+            )
+
+        # 合法特批成功后，守卫 ③ 二次覆盖 -> OverrideAlreadyExistsError
+        logger.log_human_override(
+            review_res,
+            approver_id="FIN-002",
+            decision="APPROVE",
+            override_reason="经核实专项接待批件齐全同意放行",
+            decided_at=t0 + timedelta(seconds=10),
+        )
+        with pytest.raises(OverrideAlreadyExistsError):
+            logger.log_human_override(
+                review_res,
+                approver_id="FIN-003",
+                decision="REJECT",
+                override_reason="尝试重复特批覆盖已有终态",
+                decided_at=t0 + timedelta(seconds=20),
+            )

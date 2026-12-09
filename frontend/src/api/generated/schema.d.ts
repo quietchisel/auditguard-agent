@@ -89,6 +89,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/claims/{claim_id}/override": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Override Claim */
+        post: operations["_override_claim_api_v1_claims__claim_id__override_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/policies/{version}": {
         parameters: {
             query?: never;
@@ -395,7 +412,7 @@ export interface components {
         };
         /**
          * ClaimDetailResponse
-         * @description 单据全貌：聚合状态 + 初审轨迹 + 特批记录 + 事件时间线。
+         * @description 单据全貌：聚合状态 + 初审轨迹 + 特批记录 + 关联拆单明细 + 事件时间线。
          */
         ClaimDetailResponse: {
             /** Amount */
@@ -437,6 +454,8 @@ export interface components {
             } | null;
             /** Reason */
             reason?: string | null;
+            /** Related Claims Detail */
+            related_claims_detail?: components["schemas"]["RelatedClaimDetail"][];
             trace?: components["schemas"]["AuditTraceView"] | null;
         };
         /**
@@ -457,6 +476,49 @@ export interface components {
             pending_review_count: number;
             /** Total */
             total: number;
+        };
+        /**
+         * ClaimOverrideRequest
+         * @description 人工特批 / 确认退单请求体（严格 extra='forbid'，禁止前端传入 decided_at / logged_at）。
+         */
+        ClaimOverrideRequest: {
+            /**
+             * Approver Id
+             * @description 人工审批人唯一标识
+             */
+            approver_id: string;
+            /**
+             * Decision
+             * @description 人工终审决策：APPROVE(特批放行) / REJECT(确认退单)
+             * @enum {string}
+             */
+            decision: "APPROVE" | "REJECT";
+            /**
+             * Override Reason
+             * @description 特批放行或确认退单的实质理由（至少 4 个非空白有效字符，禁控制字符、纯数字或纯标点）
+             */
+            override_reason: string;
+        };
+        /**
+         * ClaimOverrideResponse
+         * @description 人工特批 / 确认退单响应体。
+         */
+        ClaimOverrideResponse: {
+            /** Claim Id */
+            claim_id: string;
+            /**
+             * Effective Status
+             * @enum {string}
+             */
+            effective_status: "OVERRIDDEN_APPROVED" | "OVERRIDDEN_REJECTED";
+            /** Etag */
+            etag: string;
+            /**
+             * Idempotency Replayed
+             * @default false
+             */
+            idempotency_replayed: boolean;
+            override_record: components["schemas"]["HumanOverrideRecord"];
         };
         /**
          * ClaimSummaryItem
@@ -1216,6 +1278,107 @@ export interface operations {
             };
             /** @description 请求的资源不存在 */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求体超过 256 KB 上限 */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误，请稍后重试 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    _override_claim_api_v1_claims__claim_id__override_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+                "If-Match"?: string | null;
+            };
+            path: {
+                claim_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClaimOverrideRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClaimOverrideResponse"];
+                };
+            };
+            /** @description 请求格式不合法 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 禁止访问 */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求的资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 前置条件未满足（ETag 缺失或不匹配） */
+            412: {
                 headers: {
                     [name: string]: unknown;
                 };

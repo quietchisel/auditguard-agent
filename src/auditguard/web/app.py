@@ -28,7 +28,7 @@ import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
@@ -57,11 +57,22 @@ from auditguard.agent import (
 from auditguard.audit_log import (
     AuditDecisionLogEntry,
     AuditLogger,
+    BackdatedOverrideTimestampError,
+    ClaimNotFoundForOverrideError,
     HumanOverrideRecord,
+    InvalidClaimStateForOverrideError,
+    InvalidOverrideReasonError,
+    OverrideAlreadyExistsError,
+    SelfApprovalForbiddenError,
 )
 from auditguard.mock_llm import DeterministicMockEvalLLMClient
 from auditguard.rules import DEFAULT_AUTO_PASS_LIMITS
-from auditguard.schemas import Alert, AuditExecutionTrace, ExpenseClaim
+from auditguard.schemas import (
+    Alert,
+    AuditExecutionTrace,
+    AuditResult,
+    ExpenseClaim,
+)
 from auditguard.web.api_schemas import (
     AlertView,
     AuditEventItem,
@@ -73,14 +84,18 @@ from auditguard.web.api_schemas import (
     ClaimAuditResponse,
     ClaimDetailResponse,
     ClaimListResponse,
+    ClaimOverrideRequest,
+    ClaimOverrideResponse,
     ClaimSummaryItem,
     EffectiveStatus,
     ErrorEnvelope,
     ErrorResponse,
     HistorySource,
+    OverrideEffectiveStatus,
     PolicyClauseResponse,
     PolicyClauseSummary,
     PolicyResponse,
+    RelatedClaimDetail,
     SseAuditStreamEvent,
     StepTimingItem,
     SystemPresetItem,
@@ -94,6 +109,7 @@ from auditguard.web.audit_service import (
     SandboxInMemoryAuditLogger,
     build_related_claims_detail,
     build_web_live_openai_config,
+    compute_override_request_sha256,
     compute_request_sha256,
     validate_idempotency_key,
 )
@@ -146,6 +162,7 @@ _HTTP_ERROR_CODES: dict[int, str] = {
     404: "NOT_FOUND",
     405: "METHOD_NOT_ALLOWED",
     409: "CONFLICT",
+    412: "PRECONDITION_FAILED",
     413: "REQUEST_BODY_TOO_LARGE",
     422: "VALIDATION_ERROR",
     429: "RATE_LIMITED",
@@ -160,6 +177,7 @@ _HTTP_ERROR_MESSAGES: dict[int, str] = {
     404: "请求的资源不存在",
     405: "请求方法不被允许",
     409: "资源状态冲突",
+    412: "前置条件未满足（ETag 缺失或不匹配）",
     413: "请求体超过 256 KB 上限",
     422: "请求参数校验失败",
     429: "请求过于频繁",
@@ -514,8 +532,9 @@ def _register_exception_handlers(app: FastAPI) -> None:
     async def _handle_validation_error(
         request: Request, exc: RequestValidationError
     ) -> JSONResponse:
+        raw_errors = exc.errors()
         errors: list[dict[str, str | list[str]]] = []
-        for error in exc.errors()[:_MAX_VALIDATION_ERRORS]:
+        for error in raw_errors[:_MAX_VALIDATION_ERRORS]:
             location = error.get("loc", ())
             errors.append(
                 {
@@ -523,6 +542,20 @@ def _register_exception_handlers(app: FastAPI) -> None:
                     "msg": str(error.get("msg", "参数校验失败"))[:200],
                     "type": str(error.get("type", "value_error")),
                 }
+            )
+        is_override_reason_error = bool(raw_errors) and all(
+            len(err.get("loc", ())) >= 2
+            and err["loc"][0] == "body"
+            and err["loc"][1] == "override_reason"
+            for err in raw_errors
+        )
+        if is_override_reason_error:
+            return _error_response(
+                request,
+                422,
+                "INVALID_OVERRIDE_REASON",
+                "特批理由不合法：至少需要 4 个非空白有效字符且不能为纯数字或纯标点",
+                details={"errors": errors},
             )
         return _error_response(
             request,
@@ -759,13 +792,360 @@ def _list_claims(
     )
 
 
-def _get_claim(claim_id: str, request: Request) -> ClaimDetailResponse:
+def _format_strong_etag(etag: str) -> str:
+    return f'"{etag}"'
+
+
+def _parse_strong_if_match(raw: str | None) -> str:
+    """
+    校验并标准化 ``If-Match`` 强 ETag：
+    - 拒绝缺失、空白、通配符 ``*``、弱标签 ``W/...``、多值列表及控制字符；
+    - 同时兼容带双引号（``"evt_xxx"``）与不带双引号（``evt_xxx``）的强标签。
+    """
+    if raw is None:
+        raise ApiError(
+            412,
+            "PRECONDITION_FAILED",
+            "特批操作必须提供强 ETag 的 If-Match 请求头",
+        )
+    candidate = raw.strip()
+    if (
+        not candidate
+        or candidate == "*"
+        or candidate.startswith(("W/", "w/"))
+        or "," in candidate
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate)
+    ):
+        raise ApiError(
+            412,
+            "PRECONDITION_FAILED",
+            "If-Match 必须为有效的强 ETag，拒绝缺失、通配符或弱标签",
+        )
+    if candidate.startswith('"') or candidate.endswith('"'):
+        if (
+            len(candidate) < 2
+            or not candidate.startswith('"')
+            or not candidate.endswith('"')
+        ):
+            raise ApiError(
+                412,
+                "PRECONDITION_FAILED",
+                "If-Match 强 ETag 引号格式不合法",
+            )
+        normalized = candidate[1:-1].strip()
+    else:
+        normalized = candidate
+    if not normalized or normalized == "*" or '"' in normalized:
+        raise ApiError(
+            412,
+            "PRECONDITION_FAILED",
+            "If-Match 必须为有效的强 ETag",
+        )
+    return normalized
+
+
+def _reconstruct_claim_from_projection(
+    projection: ClaimProjection,
+) -> ExpenseClaim | None:
+    """从投影结构化列或原始快照还原 ExpenseClaim（历史无快照时返回 None）。"""
+    if (
+        projection.employee_id is not None
+        and projection.employee_level is not None
+        and projection.amount is not None
+        and projection.claim_date is not None
+        and projection.reason is not None
+        and projection.merchant is not None
+        and projection.category is not None
+        and projection.city is not None
+    ):
+        try:
+            return ExpenseClaim.model_validate(
+                {
+                    "claim_id": projection.claim_id,
+                    "employee_id": projection.employee_id,
+                    "employee_level": projection.employee_level,
+                    "amount": projection.amount,
+                    "claim_date": projection.claim_date,
+                    "reason": projection.reason,
+                    "merchant": projection.merchant,
+                    "category": projection.category,
+                    "city": projection.city,
+                    "nights": projection.nights,
+                }
+            )
+        except (ValidationError, ValueError, TypeError, ArithmeticError):
+            pass
+
+    if isinstance(projection.raw_claim_snapshot, dict):
+        try:
+            return ExpenseClaim.model_validate(projection.raw_claim_snapshot)
+        except (ValidationError, ValueError, TypeError, ArithmeticError):
+            return None
+    return None
+
+
+def _build_detail_related_claims(
+    detail: ClaimDetailData,
+    store: WorkbenchStore,
+) -> list[RelatedClaimDetail]:
+    """
+    为 ``GET /api/v1/claims/{claim_id}`` 组装 3 日拆单关联明细：
+    严格遵守 [红线 9]：仅在存在真实 3 日拆单 ``RULE_B`` 告警
+    （``rule_id == "RULE_B" and policy_ref != "POL-1.2" and len(related_claim_ids) >= 2``）
+    时才返回明细，``POL-1.2`` 单笔大额单固定返回 ``[]``。
+    """
+    latest_decision: AuditDecisionLogEntry | None = None
+    for record in detail.events:
+        if isinstance(record.entry, AuditDecisionLogEntry):
+            latest_decision = record.entry
+    if latest_decision is None:
+        return []
+
+    split_rule_b_alerts = [
+        alert
+        for alert in latest_decision.alerts
+        if alert.rule_id == "RULE_B"
+        and alert.policy_ref != "POL-1.2"
+        and len(alert.related_claim_ids) >= 2
+    ]
+    if not split_rule_b_alerts:
+        return []
+
+    cleaned_claim = _reconstruct_claim_from_projection(detail.projection)
+    if cleaned_claim is None:
+        return []
+
+    historical_claims = store.find_historical_claims(
+        employee_id=cleaned_claim.employee_id,
+        claim_date=cleaned_claim.claim_date,
+        exclude_claim_id=cleaned_claim.claim_id,
+    )
+    return build_related_claims_detail(
+        cleaned_claim,
+        historical_claims,
+        latest_decision.alerts,
+    )
+
+
+def _get_claim(
+    claim_id: str, request: Request, response: Response
+) -> ClaimDetailResponse:
     store: WorkbenchStore = request.app.state.store
     policy: PolicyIndex | None = request.app.state.policy_index
     detail = store.get_claim(claim_id)
     if detail is None:
         raise ApiError(404, "CLAIM_NOT_FOUND", "指定报销单不存在")
-    return _build_claim_detail(detail, policy)
+    related_claims_detail = _build_detail_related_claims(detail, store)
+    response.headers["ETag"] = _format_strong_etag(detail.projection.etag)
+    return _build_claim_detail(
+        detail,
+        policy,
+        related_claims_detail=related_claims_detail,
+    )
+
+
+_OVERRIDE_ENDPOINT = "POST /api/v1/claims/{claim_id}/override"
+
+
+def _map_override_domain_error(exc: ValueError) -> ApiError:
+    """将领域层细分特批异常映射为标准脱敏 ApiError。"""
+    if isinstance(exc, ClaimNotFoundForOverrideError):
+        return ApiError(404, "CLAIM_NOT_FOUND", "指定报销单不存在")
+    if isinstance(exc, OverrideAlreadyExistsError):
+        return ApiError(
+            409,
+            "OVERRIDE_ALREADY_EXISTS",
+            "该单据已完成人工终审，禁止重复特批",
+        )
+    if isinstance(exc, InvalidClaimStateForOverrideError):
+        return ApiError(
+            409,
+            "INVALID_CLAIM_STATE_FOR_OVERRIDE",
+            "当前单据状态不允许执行人工特批",
+        )
+    if isinstance(exc, SelfApprovalForbiddenError):
+        return ApiError(
+            403,
+            "SELF_APPROVAL_FORBIDDEN",
+            "严禁提报员工自审自批",
+        )
+    if isinstance(exc, InvalidOverrideReasonError):
+        return ApiError(
+            422,
+            "INVALID_OVERRIDE_REASON",
+            "特批理由不合法：至少需要 4 个非空白有效字符且不能为纯数字或纯标点",
+        )
+    if isinstance(exc, BackdatedOverrideTimestampError):
+        return ApiError(
+            422,
+            "BACKDATED_OVERRIDE_TIMESTAMP",
+            "审批时间不得早于系统初审时间",
+        )
+    return ApiError(422, "VALIDATION_ERROR", "人工特批参数校验失败")
+
+
+async def _override_claim(
+    claim_id: str,
+    payload: ClaimOverrideRequest,
+    request: Request,
+    response: Response,
+    idempotency_key: Annotated[
+        str | None, Header(alias="Idempotency-Key")
+    ] = None,
+    if_match: Annotated[str | None, Header(alias="If-Match")] = None,
+) -> ClaimOverrideResponse:
+    # 1. 前置校验（进入幂等表之前）
+    if idempotency_key is None:
+        raise ApiError(
+            422,
+            "INVALID_IDEMPOTENCY_KEY",
+            "特批操作必须提供有效的 Idempotency-Key 请求头",
+        )
+    try:
+        validated_key = validate_idempotency_key(idempotency_key)
+    except ValueError as exc:
+        raise ApiError(422, "INVALID_IDEMPOTENCY_KEY", str(exc)) from None
+    assert validated_key is not None
+
+    normalized_if_match = _parse_strong_if_match(if_match)
+
+    store: WorkbenchStore = request.app.state.store
+    override_write_lock: threading.Lock = request.app.state.override_write_lock
+    override_clock: Callable[[], datetime] = request.app.state.override_clock
+
+    # 2. 持久化幂等优先裁决（必须在 If-Match 比对之前）
+    request_sha256 = compute_override_request_sha256(claim_id, payload)
+    idem = store.begin_idempotency(
+        key=validated_key,
+        endpoint=_OVERRIDE_ENDPOINT,
+        request_sha256=request_sha256,
+    )
+    if idem.state == "PAYLOAD_MISMATCH":
+        raise ApiError(
+            422,
+            "IDEMPOTENCY_PAYLOAD_MISMATCH",
+            "复用的 Idempotency-Key 与首次请求体或目标单号不一致",
+        )
+    if idem.state == "IN_PROGRESS":
+        raise ApiError(
+            409,
+            "IDEMPOTENCY_CONFLICT_IN_PROGRESS",
+            "相同 Idempotency-Key 正在处理中，请稍后重试",
+            retryable=True,
+        )
+    if idem.state == "REPLAY" and idem.response_json is not None:
+        cached = ClaimOverrideResponse.model_validate_json(idem.response_json)
+        replayed = cached.model_copy(update={"idempotency_replayed": True})
+        response.headers["ETag"] = _format_strong_etag(replayed.etag)
+        return replayed
+
+    # 3. 单进程独占写锁临界区
+    ledger_committed = False
+
+    def _execute_override_sync() -> ClaimOverrideResponse:
+        nonlocal ledger_committed
+        with override_write_lock:
+            store.sync()
+            detail = store.get_claim(claim_id)
+            if detail is None:
+                raise ClaimNotFoundForOverrideError(f"单据 {claim_id} 不存在")
+
+            # 终态冲突优先于陈旧 ETag
+            if detail.projection.effective_status in {
+                "OVERRIDDEN_APPROVED",
+                "OVERRIDDEN_REJECTED",
+            } or any(
+                isinstance(record.entry, HumanOverrideRecord)
+                for record in detail.events
+            ):
+                raise OverrideAlreadyExistsError(
+                    f"单据 {claim_id} 已存在人工终审记录，禁止重复特批"
+                )
+
+            latest_decision: AuditDecisionLogEntry | None = None
+            for record in detail.events:
+                if isinstance(record.entry, AuditDecisionLogEntry):
+                    latest_decision = record.entry
+
+            if (
+                detail.projection.effective_status != "NEEDS_HUMAN_REVIEW"
+                or latest_decision is None
+                or latest_decision.status != "NEEDS_HUMAN_REVIEW"
+                or not latest_decision.alerts
+            ):
+                raise InvalidClaimStateForOverrideError(
+                    f"单据 {claim_id} 当前状态 {detail.projection.effective_status} 不允许特批"
+                )
+
+            if normalized_if_match != detail.projection.etag:
+                raise ApiError(
+                    412,
+                    "PRECONDITION_FAILED",
+                    "单据 ETag 已过期，请刷新单据详情后重试",
+                )
+
+            audit_result = AuditResult(
+                status=latest_decision.status,
+                alerts=latest_decision.alerts,
+                claim_id=latest_decision.claim_id,
+                processed_at=latest_decision.processed_at,
+            )
+            audit_logger = AuditLogger(request.app.state.log_path)
+            decided_at = override_clock()
+            override_record = audit_logger.log_human_override(
+                audit_result,
+                approver_id=payload.approver_id,
+                decision=payload.decision,
+                override_reason=payload.override_reason,
+                decided_at=decided_at,
+            )
+            # 账本已 fsync 落盘，此后严禁回滚幂等锁
+            ledger_committed = True
+
+            store.sync()
+            effective_status: OverrideEffectiveStatus = (
+                "OVERRIDDEN_APPROVED"
+                if override_record.decision == "APPROVE"
+                else "OVERRIDDEN_REJECTED"
+            )
+            override_response = ClaimOverrideResponse(
+                claim_id=claim_id,
+                effective_status=effective_status,
+                etag=override_record.event_id,
+                idempotency_replayed=False,
+                override_record=override_record,
+            )
+            store.complete_idempotency(
+                key=validated_key,
+                endpoint=_OVERRIDE_ENDPOINT,
+                status_code=200,
+                response_json=override_response.model_dump_json(),
+            )
+            return override_response
+
+    try:
+        result = await anyio.to_thread.run_sync(_execute_override_sync)
+    except ApiError:
+        if not ledger_committed:
+            store.abort_idempotency(
+                key=validated_key, endpoint=_OVERRIDE_ENDPOINT
+            )
+        raise
+    except ValueError as exc:
+        if not ledger_committed:
+            store.abort_idempotency(
+                key=validated_key, endpoint=_OVERRIDE_ENDPOINT
+            )
+        raise _map_override_domain_error(exc) from None
+    except BaseException:
+        if not ledger_committed:
+            store.abort_idempotency(
+                key=validated_key, endpoint=_OVERRIDE_ENDPOINT
+            )
+        raise
+
+    response.headers["ETag"] = _format_strong_etag(result.etag)
+    return result
 
 
 _AUDIT_ENDPOINT = "POST /api/v1/claims/audit"
@@ -1549,7 +1929,10 @@ def _build_audit_event(
 
 
 def _build_claim_detail(
-    detail: ClaimDetailData, policy: PolicyIndex | None
+    detail: ClaimDetailData,
+    policy: PolicyIndex | None,
+    *,
+    related_claims_detail: list[RelatedClaimDetail] | None = None,
 ) -> ClaimDetailResponse:
     projection = detail.projection
     latest_decision: AuditDecisionLogEntry | None = None
@@ -1581,6 +1964,9 @@ def _build_claim_detail(
             else None
         ),
         override_record=override,
+        related_claims_detail=(
+            related_claims_detail if related_claims_detail is not None else []
+        ),
         audit_events=tuple(
             _build_audit_event(record, policy) for record in detail.events
         ),
@@ -1701,6 +2087,14 @@ def _register_routes(app: FastAPI) -> None:
         tags=["claims"],
     )
     app.add_api_route(
+        "/api/v1/claims/{claim_id}/override",
+        _override_claim,
+        methods=["POST"],
+        response_model=ClaimOverrideResponse,
+        responses=_error_responses(403, 404, 409, 412),
+        tags=["claims"],
+    )
+    app.add_api_route(
         "/api/v1/audit-logs",
         _list_audit_logs,
         methods=["GET"],
@@ -1811,6 +2205,8 @@ def create_app(
     app.state.sse_heartbeat_interval_seconds = _DEFAULT_SSE_HEARTBEAT_SECONDS
     app.state.sse_poll_interval_seconds = _DEFAULT_SSE_POLL_INTERVAL_SECONDS
     app.state.stream_step_observer = None
+    app.state.override_write_lock = threading.Lock()
+    app.state.override_clock = lambda: datetime.now(UTC)
 
     app.add_middleware(_SecurityAndBodyLimitMiddleware)
     _register_exception_handlers(app)
