@@ -8,7 +8,8 @@
 - **M2（进行中）**：
   - **PR #4（已完成）**：FastAPI 只读 BFF 接口层、SQLite WAL 投影索引、回环 Host 白名单与 OpenAPI 单一真值源契约（421 条单测全绿）。
   - **PR #5（已完成）**：React + TypeScript + Vite 前端工作台脚手架、OpenAPI 单向契约流水线、FinTech 设计系统与 6 道前端质量门禁（Vitest 46 passed，回环代理实机联通）。
-  - **PR #6（下一阶段）**：同步单笔审单（Mock/Live 引擎）+ 审单沙盒 v1（前置补齐 `pyright` 门禁与纯 ASGI 流式限流中间件）。
+  - **PR #6（已完成）**：同步单笔审单（`POST /api/v1/claims/audit`，Mock/Live 引擎）、纯 ASGI 256KB 流式限流中间件、SQLite 持久化幂等与审单沙盒 v1（表单/JSON 双模式 + 结果卡 + 条款弹窗）；后端 `ruff` 0 警告、`pyright src/` 0 errors、`pytest` 全量通过；前端 `pnpm --dir frontend check` 6 道门禁全绿（Vitest 57 passed，`security:scan` 0 违规）、`pnpm --dir frontend test:e2e`（Playwright `E2E-1` / `E2E-2`）全绿。
+  - **PR #7（下一阶段）**：SSE 流式四步审单 + 流水线可视化。
 
 ## 项目目录地图
 
@@ -41,8 +42,9 @@ auditguard-agent/
 # 1. 激活虚拟环境
 .\.venv\Scripts\Activate.ps1
 
-# 2. 代码规范体检（要求 0 警告）
+# 2. 代码规范与静态类型体检（要求 0 警告 / 0 errors）
 .\.venv\Scripts\ruff.exe check src/ tests/ evals/ scripts/
+.\.venv\Scripts\python.exe -m pyright src/
 
 # 3. 运行全量单元测试
 .\.venv\Scripts\pytest.exe -q
@@ -53,8 +55,9 @@ auditguard-agent/
 # 5. 运行 40 题合规评测（Mock 离线验证）
 .\.venv\Scripts\python.exe evals/run_eval.py --mode mock
 
-# 6. 前端 6 道质量门禁全检
+# 6. 前端 6 道质量门禁全检与 Playwright E2E
 pnpm --dir frontend check
+pnpm --dir frontend test:e2e
 
 # 7. 启动本地前端开发服务（监听 http://127.0.0.1:5173，代理 /api 至 8000）
 pnpm --dir frontend dev

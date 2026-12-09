@@ -67,3 +67,8 @@
    - **[红线 5｜静态类型门禁不得被终端忽略]** `ruff` 与 `pytest` 无法覆盖所有静态类型推演问题（VS Code Pylance 默认仅扫描已打开文件）；核心源码 `src/` 交付前必须确保静态类型检查 0 报错，严禁使用 `# type: ignore` 敷衍屏蔽，后续须在终端引入 `pyright src/` 纳入强制交卷门禁。
    - **[红线 6｜前端代理断连分账 + Disabled 查询防假加载]** Vite/反向代理在后端未启动时返回的 502/503/504 或非 `ErrorResponse` 结构的 500 纯文本/HTML，必须归类为网络/代理断连而非后端业务错误；2xx 非 JSON 响应（`SyntaxError`）必须归类为不可重试的协议错误。TanStack Query v5 中 `enabled: false` 的查询其 `isPending` 恒为 `true`，加载态与骨架屏必须以 `isPending && fetchStatus === "fetching"` 门控，防止上游未同步时永久假加载。
    - **[红线 7｜前端零浮点全目录扫描 + 跨平台契约脚本防漂移]** 前端金额展示严禁 `Number(` / `parseFloat(` 与静默四舍五入（须保留超 2 位历史小数、负零归一化、脏串消毒回退），静态扫描必须递归覆盖 `frontend/src/` 全量源码而非仅单个工具文件；`api:check` 等校验脚本在失败分支禁止直接 `process.exit()` 绕过 `finally` 临时目录清理，且比对前须归一化 `\r\n` → `\n` 防 Windows `autocrlf` 误报。
+   - **[红线 8｜异步线程墙钟超时、持久化幂等恢复与降级状态一致性]**
+     1. **阻塞线程墙钟超时必须允许脱离（`abandon_on_cancel=True`）**：凡使用 `anyio.move_on_after(...)` 包裹 `anyio.to_thread.run_sync(...)` 实现总墙钟 Deadline 时，必须显式传入 `abandon_on_cancel=True`；默认 `False` 会屏蔽取消信号直到同步线程返回，导致墙钟护栏失效、拖穿前端超时并持续占用并发槽位。
+     2. **持久化幂等 `IN_PROGRESS` 占位必须具备双保险恢复**：不能仅依赖 `except` 块回滚占位（进程 `SIGKILL` / OOM / 强杀不会执行清理）；单写者服务启动获取实例锁后必须清理遗留 `IN_PROGRESS` 行，且 `begin_idempotency` 必须支持对超陈旧 TTL（默认 60s）的 `IN_PROGRESS` 占位执行原子接管。
+     3. **主账本落盘失败严禁写孤儿快照或虚报入队**：当 `audit.jsonl` 写入失败触发 `SYSTEM_FALLBACK:AUDIT_LOG_ERROR` 时，后端必须强制置 `queued_for_review = False` 并跳过 SQLite `claim_snapshots` 写入；前端必须渲染独立高危基础设施降级横幅，严禁包装为“已入待审队列”或普通业务违规。
+     4. **前端多编辑模式切换须保护草稿并轮换幂等键**：表单与原始 JSON 切换可能改变字段序列化表示（如 `-450` 与 `"-450"`）从而改变后端载荷指纹，合法切换必须轮换 `Idempotency-Key` 防撞 `422 IDEMPOTENCY_PAYLOAD_MISMATCH`；JSON 语法非法时必须阻止切回表单，严禁静默丢弃用户草稿。
