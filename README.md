@@ -9,7 +9,8 @@
   - **PR #4（已完成）**：FastAPI 只读 BFF 接口层、SQLite WAL 投影索引、回环 Host 白名单与 OpenAPI 单一真值源契约（421 条单测全绿）。
   - **PR #5（已完成）**：React + TypeScript + Vite 前端工作台脚手架、OpenAPI 单向契约流水线、FinTech 设计系统与 6 道前端质量门禁（Vitest 46 passed，回环代理实机联通）。
   - **PR #6（已完成）**：同步单笔审单（`POST /api/v1/claims/audit`，Mock/Live 引擎）、纯 ASGI 256KB 流式限流中间件、SQLite 持久化幂等与审单沙盒 v1（表单/JSON 双模式 + 结果卡 + 条款弹窗）；后端 `ruff` 0 警告、`pyright src/` 0 errors、`pytest` 全量通过；前端 `pnpm --dir frontend check` 6 道门禁全绿（Vitest 57 passed，`security:scan` 0 违规）、`pnpm --dir frontend test:e2e`（Playwright `E2E-1` / `E2E-2`）全绿。
-  - **PR #7（下一阶段）**：SSE 流式四步审单 + 流水线可视化。
+  - **PR #7（已完成，已合入 `main`）**：SSE 流式四步审单（`POST /api/v1/claims/audit/stream`，前置 HTTP 校验、心跳与双点取消）、`audit_with_trace` 可选 `step_callback` / `cancel_event` / `commit_lock`、前端原生 Fetch-SSE 解析器、四步流水线与 Rule 0 零 Token 短路旁路线、3 日拆单窗口图；后端 `ruff` 0 警告、`pyright src/` 0 errors、`pytest` 471 passed；前端 `pnpm --dir frontend check` 6 道门禁全绿（Vitest 80 passed、`security:scan` 0 违规）、`pnpm --dir frontend test:e2e`（Playwright `E2E` 3/3）全绿。
+  - **PR #8（下一阶段）**：HITL 复核工作台 + 特批写接口。
 
 ## 项目目录地图
 

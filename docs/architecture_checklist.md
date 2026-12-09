@@ -72,3 +72,7 @@
      2. **持久化幂等 `IN_PROGRESS` 占位必须具备双保险恢复**：不能仅依赖 `except` 块回滚占位（进程 `SIGKILL` / OOM / 强杀不会执行清理）；单写者服务启动获取实例锁后必须清理遗留 `IN_PROGRESS` 行，且 `begin_idempotency` 必须支持对超陈旧 TTL（默认 60s）的 `IN_PROGRESS` 占位执行原子接管。
      3. **主账本落盘失败严禁写孤儿快照或虚报入队**：当 `audit.jsonl` 写入失败触发 `SYSTEM_FALLBACK:AUDIT_LOG_ERROR` 时，后端必须强制置 `queued_for_review = False` 并跳过 SQLite `claim_snapshots` 写入；前端必须渲染独立高危基础设施降级横幅，严禁包装为“已入待审队列”或普通业务违规。
      4. **前端多编辑模式切换须保护草稿并轮换幂等键**：表单与原始 JSON 切换可能改变字段序列化表示（如 `-450` 与 `"-450"`）从而改变后端载荷指纹，合法切换必须轮换 `Idempotency-Key` 防撞 `422 IDEMPOTENCY_PAYLOAD_MISMATCH`；JSON 语法非法时必须阻止切回表单，严禁静默丢弃用户草稿。
+   - **[红线 9｜流式推帧原子落盘防 TOCTOU/分裂态、规则细粒度匹配与客户端流连接/状态防污染]**
+     1. **流式取消检查与主账本落盘必须同处 `commit_lock` 临界区**：CheckPoint 2 的取消检查与 `audit.jsonl` 的 `fsync` 落盘必须在同一 `commit_lock` 临界区内完成，严禁在“检查未取消”与“真正写盘”之间留出 TOCTOU 窗口；一旦主账本已提交（`ledger_committed` 置位或 `done` 事件已出队），即使客户端随后断连也必须收口写入 `claim_snapshots` 快照与 `complete_idempotency`，禁止回滚幂等锁制造“已落盘但无幂等终态”的分裂态。
+     2. **规则明细聚合禁止仅凭 `rule_id` 宽泛匹配**：多条制度条款共用同一 `rule_id` 时（如 `POL-1.2` 单笔大额与 3 日拆单均归属 `RULE_B`），聚合关联单据明细必须同时校验 `policy_ref` 与多单基数（`>= 2`），严禁仅凭 `rule_id` 命中就拼接跨条款明细；实现须显式排除单笔大额变体（`policy_ref != "POL-1.2"` 且 `len(related_claim_ids) >= 2`），防止口径串味与误报。
+     3. **前端 Fetch-SSE 必须防连接泄漏与异步状态污染**：流式读取在 `event: error` 或解析异常提前退出时，`finally` 必须对未达 EOF 的 `reader` 调用 `cancel()`（再 `releaseLock()`）防连接泄漏；流式运行期间必须锁定模式/输入切换，且用户点击停止时必须立即递增单调 `runId` 并在所有异步续体处比对，防止晚到微任务或晚到 Promise 覆盖已中止状态。
