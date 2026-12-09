@@ -1,7 +1,15 @@
-import { type UseQueryResult, useQuery } from "@tanstack/react-query";
+import {
+  type UseMutationResult,
+  type UseQueryResult,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   type AuditGuardApiClient,
   apiClient,
+  type ClaimAuditRequest,
+  type ClaimAuditResponse,
   type ClaimListResponse,
   type ClaimsQueryParams,
   type PolicyClauseResponse,
@@ -147,5 +155,28 @@ export function useClaims(
     queryKey: queryKeys.claims(params),
     queryFn: ({ signal }) => client.getClaims(params, signal),
     retry: (failureCount, error) => defaultQueryRetry(failureCount, error),
+  });
+}
+
+export interface AuditClaimVariables {
+  body: ClaimAuditRequest;
+  idempotencyKey?: string;
+  signal?: AbortSignal;
+}
+
+export function useAuditClaim(
+  client: AuditGuardApiClient = apiClient,
+): UseMutationResult<ClaimAuditResponse, Error, AuditClaimVariables> {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: ({ body, idempotencyKey, signal }: AuditClaimVariables) =>
+      client.auditClaim(body, { idempotencyKey, signal }),
+    retry: false,
+    onSuccess: (data) => {
+      if (data.queued_for_review) {
+        void queryClient.invalidateQueries({ queryKey: ["claims"] });
+      }
+    },
   });
 }

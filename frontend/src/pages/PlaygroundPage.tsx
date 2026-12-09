@@ -11,6 +11,7 @@ import {
   type AuditStatusKind,
   StatusBadge,
 } from "../components/StatusBadge.tsx";
+import { AuditSandboxSection } from "../components/sandbox/AuditSandboxSection.tsx";
 import { useWorkbench } from "../context/WorkbenchContext.tsx";
 import { formatCurrency } from "../lib/money.ts";
 import { sanitizeDisplay } from "../lib/sanitizeDisplay.ts";
@@ -332,14 +333,18 @@ export function PlaygroundPage() {
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <div>
           <h1 className="text-lg font-semibold tracking-tight text-slate-900">
-            实时审单沙盒 · 只读联通工作台
+            实时审单沙盒 · AuditGuard Workbench
           </h1>
           <p className="text-xs text-slate-500">
-            PR #5 脚手架已接通只读 BFF 契约与 FinTech 设计系统；单笔预审与 SSE
-            四步流水线将于下一 PR 接入。
+            支持评测同源预设一键装填、表单/原始 JSON 双模式录入、零 Token
+            确定性短路验证、提示词注入攻防透视与条款原文对照。
           </p>
         </div>
       </div>
+
+      <ErrorBoundary panelTitle="实时审单沙盒">
+        <AuditSandboxSection />
+      </ErrorBoundary>
 
       <ErrorBoundary panelTitle="BFF 运行状态与风险分级阈值">
         <SystemStatusThresholdsPanel />

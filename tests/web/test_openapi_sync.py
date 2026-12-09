@@ -21,7 +21,7 @@ def test_disk_openapi_matches_runtime_schema() -> None:
     assert disk == runtime
 
 
-def test_openapi_contains_all_readonly_endpoints() -> None:
+def test_openapi_contains_all_endpoints() -> None:
     schema = create_app(enable_file_lock=False).openapi()
     assert set(schema["paths"]) == {
         "/api/v1/system/status",
@@ -29,11 +29,15 @@ def test_openapi_contains_all_readonly_endpoints() -> None:
         "/api/v1/policies/{version}",
         "/api/v1/policies/{version}/clauses/{clause_ref}",
         "/api/v1/claims",
+        "/api/v1/claims/audit",
         "/api/v1/claims/{claim_id}",
         "/api/v1/audit-logs",
     }
-    for path_item in schema["paths"].values():
-        assert set(path_item) == {"get"}
+    for path, path_item in schema["paths"].items():
+        if path == "/api/v1/claims/audit":
+            assert set(path_item) == {"post"}
+        else:
+            assert set(path_item) == {"get"}
 
 
 def test_openapi_declares_money_as_string() -> None:
@@ -48,17 +52,26 @@ def test_openapi_declares_money_as_string() -> None:
 
 
 def test_openapi_declares_unified_error_envelope() -> None:
-    """所有只读端点的错误响应都必须是 ErrorResponse，禁止 HTTPValidationError。"""
+    """所有端点的错误响应都必须是 ErrorResponse，禁止 HTTPValidationError。"""
     schema = create_app(enable_file_lock=False).openapi()
     expected_ref = {"$ref": "#/components/schemas/ErrorResponse"}
     for path, path_item in schema["paths"].items():
-        operation = path_item["get"]
-        for status in (400, 413, 422, 500):
-            assert str(status) in operation["responses"], (path, status)
-            schema_ref = operation["responses"][str(status)]["content"][
-                "application/json"
-            ]["schema"]
-            assert schema_ref == expected_ref, (path, status)
+        for method, operation in path_item.items():
+            expected_codes = (
+                (400, 409, 413, 422, 429, 500)
+                if path == "/api/v1/claims/audit"
+                else (400, 413, 422, 500)
+            )
+            for status in expected_codes:
+                assert str(status) in operation["responses"], (
+                    path,
+                    method,
+                    status,
+                )
+                schema_ref = operation["responses"][str(status)]["content"][
+                    "application/json"
+                ]["schema"]
+                assert schema_ref == expected_ref, (path, method, status)
 
     components = schema["components"]["schemas"]
     assert "ErrorEnvelope" in components

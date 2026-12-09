@@ -25,28 +25,38 @@ import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
-from pydantic import Field, TypeAdapter
+from pydantic import Field, TypeAdapter, ValidationError
 
 from auditguard.audit_log import (
     AuditDecisionLogEntry,
     AuditLogger,
     HumanOverrideRecord,
 )
+from auditguard.schemas import ExpenseClaim
 
 __all__ = [
     "AuditEventRecord",
     "ClaimDetailData",
     "ClaimProjection",
+    "IdempotencyBeginResult",
     "WorkbenchStore",
 ]
 
-SCHEMA_VERSION = "1"
-_REQUIRED_TABLES = frozenset({"meta", "claims_projection", "audit_events"})
+SCHEMA_VERSION = "2"
+_REQUIRED_TABLES = frozenset(
+    {
+        "meta",
+        "claims_projection",
+        "audit_events",
+        "claim_snapshots",
+        "idempotency_keys",
+    }
+)
 _WAL_RETRY_BUDGET_SECONDS = 5.0
 
 RULE_ORDER: tuple[str, ...] = ("RULE_0", "RULE_A", "RULE_B", "RULE_C")
@@ -112,9 +122,39 @@ CREATE TABLE audit_events (
 )
 """
 
+_CREATE_CLAIM_SNAPSHOTS = """
+CREATE TABLE claim_snapshots (
+    claim_id TEXT PRIMARY KEY,
+    raw_claim_json TEXT NOT NULL,
+    amount TEXT,
+    merchant TEXT,
+    reason TEXT,
+    category TEXT,
+    city TEXT,
+    claim_date TEXT,
+    nights INTEGER,
+    employee_level TEXT,
+    updated_at TEXT NOT NULL
+)
+"""
+
+_CREATE_IDEMPOTENCY = """
+CREATE TABLE idempotency_keys (
+    idempotency_key TEXT NOT NULL,
+    endpoint TEXT NOT NULL,
+    request_sha256 TEXT NOT NULL,
+    status TEXT NOT NULL,
+    status_code INTEGER,
+    response_json TEXT,
+    created_at_utc TEXT NOT NULL,
+    PRIMARY KEY (idempotency_key, endpoint)
+)
+"""
+
 _CREATE_INDEXES: tuple[str, ...] = (
     "CREATE INDEX idx_claims_status ON claims_projection(effective_status)",
     "CREATE INDEX idx_claims_employee ON claims_projection(employee_id)",
+    "CREATE INDEX idx_claims_emp_date ON claims_projection(employee_id, claim_date)",
     "CREATE INDEX idx_claims_last_event ON claims_projection(last_event_at)",
     "CREATE INDEX idx_events_claim ON audit_events(claim_id, seq)",
     "CREATE INDEX idx_events_type ON audit_events(event_type)",
@@ -163,6 +203,15 @@ class ClaimDetailData:
 
     projection: ClaimProjection
     events: tuple[AuditEventRecord, ...]
+
+
+@dataclass(frozen=True)
+class IdempotencyBeginResult:
+    """幂等键原子占位结果。"""
+
+    state: Literal["ACQUIRED", "REPLAY", "IN_PROGRESS", "PAYLOAD_MISMATCH"]
+    status_code: int | None = None
+    response_json: str | None = None
 
 
 @dataclass
@@ -295,10 +344,14 @@ class WorkbenchStore:
             if not self._schema_is_current(conn):
                 conn.execute("DROP TABLE IF EXISTS claims_projection")
                 conn.execute("DROP TABLE IF EXISTS audit_events")
+                conn.execute("DROP TABLE IF EXISTS claim_snapshots")
+                conn.execute("DROP TABLE IF EXISTS idempotency_keys")
                 conn.execute("DROP TABLE IF EXISTS meta")
                 conn.execute(_CREATE_META)
                 conn.execute(_CREATE_CLAIMS)
                 conn.execute(_CREATE_EVENTS)
+                conn.execute(_CREATE_CLAIM_SNAPSHOTS)
+                conn.execute(_CREATE_IDEMPOTENCY)
                 for statement in _CREATE_INDEXES:
                     conn.execute(statement)
                 conn.execute(
@@ -314,6 +367,11 @@ class WorkbenchStore:
         entries = AuditLogger(self._log_path).read_entries(ignore_corrupted=True)
         conn.execute("BEGIN IMMEDIATE")
         try:
+            snapshot_rows = conn.execute("SELECT * FROM claim_snapshots").fetchall()
+            snapshots: dict[str, sqlite3.Row] = {
+                row["claim_id"]: row for row in snapshot_rows
+            }
+
             conn.execute("DELETE FROM claims_projection")
             conn.execute("DELETE FROM audit_events")
 
@@ -332,7 +390,11 @@ class WorkbenchStore:
             now_iso = _utc_iso(datetime.now(UTC))
             for claim_id in sorted(aggregates):
                 self._insert_projection(
-                    conn, claim_id, aggregates[claim_id], now_iso
+                    conn,
+                    claim_id,
+                    aggregates[claim_id],
+                    now_iso,
+                    snapshot=snapshots.get(claim_id),
                 )
 
             conn.execute(
@@ -430,6 +492,8 @@ class WorkbenchStore:
         claim_id: str,
         aggregate: _ClaimAggregate,
         now_iso: str,
+        *,
+        snapshot: sqlite3.Row | None = None,
     ) -> None:
         ordered_rules = tuple(
             rule for rule in RULE_ORDER if rule in aggregate.rule_ids
@@ -471,16 +535,15 @@ class WorkbenchStore:
                     else None
                 ),
                 aggregate.etag,
-                # D3：JSONL 不含 raw_claim，以下快照列在重建时一律为 NULL。
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                snapshot["raw_claim_json"] if snapshot is not None else None,
+                snapshot["amount"] if snapshot is not None else None,
+                snapshot["merchant"] if snapshot is not None else None,
+                snapshot["reason"] if snapshot is not None else None,
+                snapshot["category"] if snapshot is not None else None,
+                snapshot["city"] if snapshot is not None else None,
+                snapshot["claim_date"] if snapshot is not None else None,
+                snapshot["nights"] if snapshot is not None else None,
+                snapshot["employee_level"] if snapshot is not None else None,
                 now_iso,
             ),
         )
@@ -638,6 +701,298 @@ class WorkbenchStore:
             for row in rows
         )
         return records, int(total)
+
+    # ──────────────────────────────────────────
+    # Web 审单快照投影、Rule B 历史查询与幂等表
+    # ──────────────────────────────────────────
+
+    def record_claim_snapshot(
+        self,
+        *,
+        claim_id: str,
+        raw_claim_snapshot: dict[str, Any],
+        claim: ExpenseClaim | None,
+    ) -> None:
+        """
+        将 Web 提交的原始报销单快照与清洗后结构化字段写入 ``claim_snapshots``，
+        并立即同步最新 ``audit.jsonl`` 投影，使 ``GET /api/v1/claims`` 立即可查。
+        """
+        raw_json = json.dumps(
+            raw_claim_snapshot, ensure_ascii=False, separators=(",", ":")
+        )
+        raw_json = raw_json.encode("utf-8", errors="replace").decode("utf-8")
+        now_iso = _utc_iso(datetime.now(UTC))
+
+        amount_str = str(claim.amount) if claim is not None else None
+        merchant = claim.merchant if claim is not None else None
+        reason = claim.reason if claim is not None else None
+        category = claim.category if claim is not None else None
+        city = claim.city if claim is not None else None
+        claim_date_str = claim.claim_date.isoformat() if claim is not None else None
+        nights = claim.nights if claim is not None else None
+        employee_level = claim.employee_level if claim is not None else None
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO claim_snapshots("
+                        "claim_id, raw_claim_json, amount, merchant, reason, "
+                        "category, city, claim_date, nights, employee_level, updated_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            claim_id,
+                            raw_json,
+                            amount_str,
+                            merchant,
+                            reason,
+                            category,
+                            city,
+                            claim_date_str,
+                            nights,
+                            employee_level,
+                            now_iso,
+                        ),
+                    )
+                    conn.execute(
+                        "UPDATE claims_projection SET "
+                        "raw_claim_json = ?, amount = ?, merchant = ?, reason = ?, "
+                        "category = ?, city = ?, claim_date = ?, nights = ?, "
+                        "employee_level = ?, updated_at = ? "
+                        "WHERE claim_id = ?",
+                        (
+                            raw_json,
+                            amount_str,
+                            merchant,
+                            reason,
+                            category,
+                            city,
+                            claim_date_str,
+                            nights,
+                            employee_level,
+                            now_iso,
+                            claim_id,
+                        ),
+                    )
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+            self._sync_unlocked()
+
+    def find_historical_claims(
+        self,
+        *,
+        employee_id: str,
+        claim_date: date,
+        exclude_claim_id: str | None = None,
+        window_days: int = 2,
+    ) -> list[ExpenseClaim]:
+        """
+        查询同一员工在 ``claim_date ± window_days`` 内的已落盘合法报销单，
+        用于 Rule B 跨单拆单自动关联。
+        """
+        start_iso = (claim_date - timedelta(days=window_days)).isoformat()
+        end_iso = (claim_date + timedelta(days=window_days)).isoformat()
+
+        with self._lock:
+            self._sync_unlocked()
+            conn = self._connect()
+            try:
+                params: list[Any] = [employee_id, start_iso, end_iso]
+                exclude_sql = ""
+                if exclude_claim_id is not None:
+                    exclude_sql = " AND claim_id != ?"
+                    params.append(exclude_claim_id)
+                rows = conn.execute(
+                    "SELECT claim_id, employee_id, employee_level, amount, "
+                    "claim_date, reason, merchant, category, city, nights "
+                    "FROM claims_projection "
+                    "WHERE employee_id = ? "
+                    "AND claim_date IS NOT NULL "
+                    "AND amount IS NOT NULL "
+                    "AND merchant IS NOT NULL "
+                    "AND reason IS NOT NULL "
+                    "AND category IS NOT NULL "
+                    "AND city IS NOT NULL "
+                    "AND employee_level IS NOT NULL "
+                    "AND claim_date BETWEEN ? AND ?"
+                    f"{exclude_sql} "
+                    "ORDER BY claim_date ASC, claim_id ASC",
+                    params,
+                ).fetchall()
+            finally:
+                conn.close()
+
+        historical: list[ExpenseClaim] = []
+        for row in rows:
+            try:
+                historical.append(
+                    ExpenseClaim.model_validate(
+                        {
+                            "claim_id": row["claim_id"],
+                            "employee_id": row["employee_id"],
+                            "employee_level": row["employee_level"],
+                            "amount": row["amount"],
+                            "claim_date": row["claim_date"],
+                            "reason": row["reason"],
+                            "merchant": row["merchant"],
+                            "category": row["category"],
+                            "city": row["city"],
+                            "nights": row["nights"],
+                        }
+                    )
+                )
+            except (ValidationError, ValueError, TypeError, ArithmeticError):
+                continue
+        return historical
+
+    def cleanup_orphaned_in_progress_keys(self) -> None:
+        """清理进程崩溃遗留的 IN_PROGRESS 幂等键行。"""
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "DELETE FROM idempotency_keys WHERE status = 'IN_PROGRESS'"
+                    )
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+
+    def begin_idempotency(
+        self,
+        *,
+        key: str,
+        endpoint: str,
+        request_sha256: str,
+        stale_ttl_seconds: float = 60.0,
+    ) -> IdempotencyBeginResult:
+        """
+        原子占位幂等键：
+        - 首次请求插入 ``IN_PROGRESS`` 并返回 ``ACQUIRED``；
+        - 同键 + 同载荷 + ``COMPLETED`` 返回 ``REPLAY`` 与缓存响应；
+        - 同键 + 异载荷返回 ``PAYLOAD_MISMATCH``；
+        - 同键 + ``IN_PROGRESS`` 返回 ``IN_PROGRESS``。
+        """
+        now_iso = _utc_iso(datetime.now(UTC))
+        now = datetime.now(UTC)
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    row = conn.execute(
+                        "SELECT request_sha256, status, status_code, response_json, created_at_utc "
+                        "FROM idempotency_keys "
+                        "WHERE idempotency_key = ? AND endpoint = ?",
+                        (key, endpoint),
+                    ).fetchone()
+                    if row is None:
+                        conn.execute(
+                            "INSERT INTO idempotency_keys("
+                            "idempotency_key, endpoint, request_sha256, status, "
+                            "status_code, response_json, created_at_utc"
+                            ") VALUES (?, ?, ?, 'IN_PROGRESS', NULL, NULL, ?)",
+                            (key, endpoint, request_sha256, now_iso),
+                        )
+                        conn.execute("COMMIT")
+                        return IdempotencyBeginResult(state="ACQUIRED")
+
+                    if row["status"] == "IN_PROGRESS":
+                        created = datetime.fromisoformat(row["created_at_utc"])
+                        if (now - created).total_seconds() > stale_ttl_seconds:
+                            conn.execute(
+                                "UPDATE idempotency_keys SET request_sha256 = ?, "
+                                "status = 'IN_PROGRESS', status_code = NULL, "
+                                "response_json = NULL, created_at_utc = ? "
+                                "WHERE idempotency_key = ? AND endpoint = ?",
+                                (request_sha256, now_iso, key, endpoint),
+                            )
+                            conn.execute("COMMIT")
+                            return IdempotencyBeginResult(state="ACQUIRED")
+
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+
+        if row["request_sha256"] != request_sha256:
+            return IdempotencyBeginResult(state="PAYLOAD_MISMATCH")
+        if row["status"] == "COMPLETED":
+            return IdempotencyBeginResult(
+                state="REPLAY",
+                status_code=(
+                    int(row["status_code"])
+                    if row["status_code"] is not None
+                    else 200
+                ),
+                response_json=row["response_json"],
+            )
+        return IdempotencyBeginResult(state="IN_PROGRESS")
+
+    def complete_idempotency(
+        self,
+        *,
+        key: str,
+        endpoint: str,
+        status_code: int,
+        response_json: str,
+    ) -> None:
+        """将进行中的幂等键标记为 ``COMPLETED`` 并保存响应快照。"""
+        safe_json = response_json.encode("utf-8", errors="replace").decode("utf-8")
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "UPDATE idempotency_keys "
+                        "SET status = 'COMPLETED', status_code = ?, response_json = ? "
+                        "WHERE idempotency_key = ? AND endpoint = ?",
+                        (status_code, safe_json, key, endpoint),
+                    )
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+
+    def abort_idempotency(self, *, key: str, endpoint: str) -> None:
+        """执行未完成即异常退出时清理 ``IN_PROGRESS`` 占位，避免锁死后续重试。"""
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute(
+                        "DELETE FROM idempotency_keys "
+                        "WHERE idempotency_key = ? AND endpoint = ? "
+                        "AND status = 'IN_PROGRESS'",
+                        (key, endpoint),
+                    )
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
 
     def close(self) -> None:
         """兼容显式关闭语义；当前实现每次操作独立连接，无需常驻句柄。"""

@@ -6,7 +6,7 @@ import json
 import sqlite3
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -442,3 +442,89 @@ def test_event_time_filters(db_path, log_path) -> None:
             page_size=100,
             from_time=datetime(2026, 3, 10, 12, 0),
         )
+
+
+def test_cleanup_orphaned_in_progress_keys_removes_only_in_progress(
+    db_path, log_path
+) -> None:
+    store = _store(db_path, log_path)
+    endpoint = "POST /api/v1/claims/audit"
+
+    assert (
+        store.begin_idempotency(
+            key="orphan-key", endpoint=endpoint, request_sha256="hash-orphan"
+        ).state
+        == "ACQUIRED"
+    )
+    assert (
+        store.begin_idempotency(
+            key="done-key", endpoint=endpoint, request_sha256="hash-done"
+        ).state
+        == "ACQUIRED"
+    )
+    store.complete_idempotency(
+        key="done-key",
+        endpoint=endpoint,
+        status_code=200,
+        response_json='{"ok": true}',
+    )
+
+    store.cleanup_orphaned_in_progress_keys()
+
+    # IN_PROGRESS 孤儿键已被清理，可重新占位
+    assert (
+        store.begin_idempotency(
+            key="orphan-key", endpoint=endpoint, request_sha256="hash-orphan"
+        ).state
+        == "ACQUIRED"
+    )
+    # COMPLETED 键不受影响，继续返回 REPLAY
+    replayed = store.begin_idempotency(
+        key="done-key", endpoint=endpoint, request_sha256="hash-done"
+    )
+    assert replayed.state == "REPLAY"
+    assert replayed.response_json == '{"ok": true}'
+
+
+def test_begin_idempotency_takes_over_stale_in_progress_key_past_ttl(
+    db_path, log_path
+) -> None:
+    store = _store(db_path, log_path)
+    endpoint = "POST /api/v1/claims/audit"
+
+    assert (
+        store.begin_idempotency(
+            key="stale-key", endpoint=endpoint, request_sha256="hash-old"
+        ).state
+        == "ACQUIRED"
+    )
+    # 未超 TTL 时仍返回 IN_PROGRESS
+    assert (
+        store.begin_idempotency(
+            key="stale-key",
+            endpoint=endpoint,
+            request_sha256="hash-old",
+            stale_ttl_seconds=60.0,
+        ).state
+        == "IN_PROGRESS"
+    )
+
+    # 回拨 created_at_utc 至 120 秒前，模拟陈旧挂起键
+    stale_ts = (datetime.now(UTC) - timedelta(seconds=120)).isoformat(
+        timespec="microseconds"
+    )
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE idempotency_keys SET created_at_utc = ? "
+            "WHERE idempotency_key = ? AND endpoint = ?",
+            (stale_ts, "stale-key", endpoint),
+        )
+        conn.commit()
+
+    taken_over = store.begin_idempotency(
+        key="stale-key",
+        endpoint=endpoint,
+        request_sha256="hash-new",
+        stale_ttl_seconds=60.0,
+    )
+    assert taken_over.state == "ACQUIRED"
