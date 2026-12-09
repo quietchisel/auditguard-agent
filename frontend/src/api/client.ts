@@ -14,6 +14,15 @@ export type SystemPresetsResponse =
 export type SystemPresetItem = components["schemas"]["SystemPresetItem"];
 export type ClaimListResponse = components["schemas"]["ClaimListResponse"];
 export type ClaimSummaryItem = components["schemas"]["ClaimSummaryItem"];
+export type ClaimDetailResponse = components["schemas"]["ClaimDetailResponse"];
+export type ClaimOverrideRequest =
+  components["schemas"]["ClaimOverrideRequest"];
+export type ClaimOverrideResponse =
+  components["schemas"]["ClaimOverrideResponse"];
+export type HumanOverrideRecord = components["schemas"]["HumanOverrideRecord"];
+export type AuditEventItem = components["schemas"]["AuditEventItem"];
+export type AuditLogListResponse =
+  components["schemas"]["AuditLogListResponse"];
 export type ClaimAuditRequest = components["schemas"]["ClaimAuditRequest"];
 export type ClaimAuditResponse = components["schemas"]["ClaimAuditResponse"];
 export type AuditTraceView = components["schemas"]["AuditTraceView"];
@@ -52,6 +61,25 @@ export interface AuditClaimStreamOptions {
   idempotencyKey?: string;
   signal?: AbortSignal;
   callbacks?: AuditClaimStreamCallbacks;
+}
+
+export interface OverrideClaimOptions {
+  idempotencyKey: string;
+  ifMatch: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+/**
+ * Formats a strong ETag header value compatible with both quoted (`"evt_1"`)
+ * and unquoted (`evt_1`) inputs.
+ */
+export function formatStrongIfMatch(etag: string): string {
+  const trimmed = etag.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed;
+  }
+  return `"${trimmed}"`;
 }
 
 export interface ApiErrorInit {
@@ -329,6 +357,15 @@ export interface AuditGuardApiClient {
     query?: ClaimsQueryParams,
     signal?: AbortSignal,
   ) => Promise<ClaimListResponse>;
+  getClaim: (
+    claimId: string,
+    signal?: AbortSignal,
+  ) => Promise<ClaimDetailResponse>;
+  overrideClaim: (
+    claimId: string,
+    payload: ClaimOverrideRequest,
+    options: OverrideClaimOptions,
+  ) => Promise<ClaimOverrideResponse>;
   auditClaim: (
     body: ClaimAuditRequest,
     options?: AuditClaimOptions,
@@ -429,6 +466,36 @@ export function createApiClient(
             signal: readSignal,
           }),
         signal,
+      ),
+    getClaim: (claimId: string, signal?: AbortSignal) =>
+      executeRequest(
+        (readSignal) =>
+          raw.GET("/api/v1/claims/{claim_id}", {
+            params: { path: { claim_id: claimId } },
+            signal: readSignal,
+          }),
+        signal,
+      ),
+    overrideClaim: (
+      claimId: string,
+      payload: ClaimOverrideRequest,
+      overrideOptions: OverrideClaimOptions,
+    ) =>
+      executeRequest(
+        (reqSignal) =>
+          raw.POST("/api/v1/claims/{claim_id}/override", {
+            params: {
+              path: { claim_id: claimId },
+              header: {
+                "Idempotency-Key": overrideOptions.idempotencyKey,
+                "If-Match": formatStrongIfMatch(overrideOptions.ifMatch),
+              },
+            },
+            body: payload,
+            signal: reqSignal,
+          }),
+        overrideOptions.signal,
+        overrideOptions.timeoutMs ?? defaultTimeoutMs,
       ),
     auditClaim: (body: ClaimAuditRequest, auditOptions?: AuditClaimOptions) =>
       executeRequest(

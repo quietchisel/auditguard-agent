@@ -10,7 +10,10 @@ import {
   apiClient,
   type ClaimAuditRequest,
   type ClaimAuditResponse,
+  type ClaimDetailResponse,
   type ClaimListResponse,
+  type ClaimOverrideRequest,
+  type ClaimOverrideResponse,
   type ClaimsQueryParams,
   type PolicyClauseResponse,
   type PolicyResponse,
@@ -31,6 +34,9 @@ export const queryKeys = {
   policyClause: (version: string, clauseRef: string) =>
     ["policies", version, "clauses", clauseRef] as const,
   claims: (params?: ClaimsQueryParams) => ["claims", params ?? {}] as const,
+  claimDetail: (claimId: string) => ["claimDetail", claimId] as const,
+  auditLogs: (params?: Record<string, unknown>) =>
+    ["auditLogs", params ?? {}] as const,
 };
 
 /**
@@ -155,6 +161,55 @@ export function useClaims(
     queryKey: queryKeys.claims(params),
     queryFn: ({ signal }) => client.getClaims(params, signal),
     retry: (failureCount, error) => defaultQueryRetry(failureCount, error),
+  });
+}
+
+export function useClaimDetail(
+  claimId: string | undefined,
+  client: AuditGuardApiClient = apiClient,
+): UseQueryResult<ClaimDetailResponse> {
+  return useQuery({
+    queryKey: queryKeys.claimDetail(claimId ?? ""),
+    queryFn: ({ signal }) => client.getClaim(claimId ?? "", signal),
+    enabled: Boolean(claimId),
+    retry: (failureCount, error) => defaultQueryRetry(failureCount, error),
+  });
+}
+
+export interface OverrideClaimVariables {
+  claimId: string;
+  payload: ClaimOverrideRequest;
+  idempotencyKey: string;
+  ifMatch: string;
+  signal?: AbortSignal;
+}
+
+export function useOverrideClaimMutation(
+  client: AuditGuardApiClient = apiClient,
+): UseMutationResult<ClaimOverrideResponse, Error, OverrideClaimVariables> {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: ({
+      claimId,
+      payload,
+      idempotencyKey,
+      ifMatch,
+      signal,
+    }: OverrideClaimVariables) =>
+      client.overrideClaim(claimId, payload, {
+        idempotencyKey,
+        ifMatch,
+        signal,
+      }),
+    retry: false,
+    onSuccess: (_data, variables) => {
+      void queryClient.invalidateQueries({ queryKey: ["claims"] });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.claimDetail(variables.claimId),
+      });
+      void queryClient.invalidateQueries({ queryKey: ["auditLogs"] });
+    },
   });
 }
 

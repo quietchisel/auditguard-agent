@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 import { NavLink, Outlet } from "react-router";
-import type { BffConnectionState } from "../api/queries.ts";
+import { type BffConnectionState, useClaims } from "../api/queries.ts";
 import {
   DEMO_PERSONAS,
   type DemoPersonaId,
@@ -82,6 +82,11 @@ export function AppShell() {
   } = useWorkbench();
 
   const connMeta = CONNECTION_META[connectionState];
+  const pendingClaimsQuery = useClaims(
+    { effective_status: "NEEDS_HUMAN_REVIEW", page: 1, page_size: 1 },
+    client,
+  );
+  const pendingReviewCount = pendingClaimsQuery.data?.pending_review_count;
   const liveAvailable = systemStatus?.live_mode_available === true;
   const liveKeyStatusLabel = !systemStatus
     ? "待同步"
@@ -160,7 +165,23 @@ export function AppShell() {
               >
                 <Icon className="h-4 w-4 shrink-0" strokeWidth={1.75} />
                 {!sidebarCollapsed ? (
-                  <span className="truncate">{item.label}</span>
+                  <span className="flex min-w-0 flex-1 items-center justify-between gap-1.5">
+                    <span className="truncate">{item.label}</span>
+                    {item.to === "/reviews" &&
+                    pendingReviewCount !== undefined ? (
+                      <span
+                        data-testid="sidebar-pending-review-count"
+                        className={cn(
+                          "font-mono-ag shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-semibold tabular-nums",
+                          pendingReviewCount > 0
+                            ? "border border-amber-300 bg-amber-100 text-amber-900"
+                            : "border border-slate-200 bg-slate-100 text-slate-600",
+                        )}
+                      >
+                        {pendingReviewCount}
+                      </span>
+                    ) : null}
+                  </span>
                 ) : null}
               </NavLink>
             );
