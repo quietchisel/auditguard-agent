@@ -8,21 +8,28 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  StopCircle,
   Terminal,
   Zap,
 } from "lucide-react";
 import { useState } from "react";
 import { type ClaimAuditResponse, isApiError } from "../../api/client.ts";
+import type { PipelineStepView } from "../../api/sse.ts";
 import { formatCurrency } from "../../lib/money.ts";
 import { sanitizeDisplay } from "../../lib/sanitizeDisplay.ts";
 import { ErrorBanner } from "../ErrorBanner.tsx";
 import { PolicyChip } from "../PolicyChip.tsx";
 import { StatusBadge } from "../StatusBadge.tsx";
+import { AuditPipelineSteps } from "./AuditPipelineSteps.tsx";
+import { SplitWindowChart } from "./SplitWindowChart.tsx";
 
 export interface AuditResultPanelProps {
   result: ClaimAuditResponse | null;
   error: unknown;
   isSubmitting: boolean;
+  isAborted: boolean;
+  pipelineSteps: readonly PipelineStepView[];
+  hasPipelineActivity: boolean;
   idempotencyKey: string;
   validClauseIds: ReadonlySet<string>;
   onSelectClause: (clauseRef: string) => void;
@@ -66,6 +73,9 @@ export function AuditResultPanel({
   result,
   error,
   isSubmitting,
+  isAborted,
+  pipelineSteps,
+  hasPipelineActivity,
   idempotencyKey,
   validClauseIds,
   onSelectClause,
@@ -76,7 +86,10 @@ export function AuditResultPanel({
   const apiError = isApiError(error) ? error : null;
   const isUnknownOutcomeError =
     apiError !== null &&
-    (apiError.kind === "timeout" || apiError.kind === "network");
+    (apiError.kind === "timeout" ||
+      apiError.kind === "network" ||
+      apiError.code === "LIVE_AUDIT_TIMEOUT" ||
+      apiError.code === "SSE_STREAM_EOF");
 
   return (
     <section
@@ -98,18 +111,28 @@ export function AuditResultPanel({
         ) : null}
       </div>
 
-      {isSubmitting ? (
+      {/* Real-time 4-Step Pipeline Progress (visible during S2 streaming & after completion) */}
+      {isSubmitting || hasPipelineActivity ? (
+        <AuditPipelineSteps steps={pipelineSteps} isStreaming={isSubmitting} />
+      ) : null}
+
+      {/* User-Aborted Notice */}
+      {!isSubmitting && isAborted ? (
         <div
-          data-testid="audit-result-loading"
-          aria-busy="true"
-          className="rounded-md border border-slate-200 bg-[#F8FAFC] p-6 text-center space-y-2"
+          role="status"
+          data-testid="audit-aborted-banner"
+          className="flex items-start gap-2 rounded-md border border-slate-300 bg-slate-50 p-3 text-xs text-slate-800"
         >
-          <div className="text-xs font-medium text-slate-700">
-            正在执行四步有界审核流水线…
+          <StopCircle
+            className="mt-0.5 h-4 w-4 shrink-0 text-slate-600"
+            strokeWidth={1.75}
+          />
+          <div className="space-y-0.5">
+            <div className="font-semibold">已中止审单，可重新提交</div>
+            <p className="text-[11px] text-slate-600">
+              服务端已中止本次推演并释放幂等占位锁，可直接修改单据或再次点击「执行预审」。
+            </p>
           </div>
-          <p className="text-[11px] text-slate-500">
-            Rule 0 清洗 → Rule A/B 确定性硬规则 → Rule C 语义合规审查 → 终审聚合
-          </p>
         </div>
       ) : null}
 
@@ -157,7 +180,7 @@ export function AuditResultPanel({
       ) : null}
 
       {/* Empty Idle State */}
-      {!isSubmitting && !result && !error ? (
+      {!isSubmitting && !result && !error && !isAborted ? (
         <div
           data-testid="audit-result-empty"
           className="rounded-md border border-dashed border-slate-200 bg-[#F8FAFC] p-6 text-center space-y-1.5"
@@ -413,6 +436,11 @@ export function AuditResultPanel({
               </ul>
             )}
           </div>
+
+          {/* 3-Day Split-Invoice Sliding Window Chart (hidden when empty) */}
+          <SplitWindowChart
+            relatedClaims={result.related_claims_detail ?? []}
+          />
 
           {/* Prompt Injection X-Ray Collapsible Drawer */}
           {result.sanitized_prompt_preview ? (

@@ -1,5 +1,6 @@
 import createClient, { type Client } from "openapi-fetch";
 import type { components, paths } from "./generated/schema.d.ts";
+import { streamClaimAudit } from "./sse.ts";
 
 export type SystemStatusResponse =
   components["schemas"]["SystemStatusResponse"];
@@ -19,6 +20,11 @@ export type AuditTraceView = components["schemas"]["AuditTraceView"];
 export type AuditResultView = components["schemas"]["AuditResultView"];
 export type AlertView = components["schemas"]["AlertView"];
 export type LLMUsage = components["schemas"]["LLMUsage"];
+export type StepTimingItem = components["schemas"]["StepTimingItem"];
+export type RelatedClaimDetail = components["schemas"]["RelatedClaimDetail"];
+export type SseStepUpdateEvent = components["schemas"]["SseStepUpdateEvent"];
+export type SseCompleteEvent = components["schemas"]["SseCompleteEvent"];
+export type SseErrorEvent = components["schemas"]["SseErrorEvent"];
 export type ErrorEnvelope = components["schemas"]["ErrorEnvelope"];
 export type ErrorResponse = components["schemas"]["ErrorResponse"];
 
@@ -34,6 +40,18 @@ export interface AuditClaimOptions {
   idempotencyKey?: string;
   signal?: AbortSignal;
   timeoutMs?: number;
+}
+
+export interface AuditClaimStreamCallbacks {
+  onStepUpdate?: (step: StepTimingItem) => void;
+  onComplete?: (result: ClaimAuditResponse) => void;
+  onError?: (error: ApiError) => void;
+}
+
+export interface AuditClaimStreamOptions {
+  idempotencyKey?: string;
+  signal?: AbortSignal;
+  callbacks?: AuditClaimStreamCallbacks;
 }
 
 export interface ApiErrorInit {
@@ -315,6 +333,10 @@ export interface AuditGuardApiClient {
     body: ClaimAuditRequest,
     options?: AuditClaimOptions,
   ) => Promise<ClaimAuditResponse>;
+  auditClaimStream: (
+    body: ClaimAuditRequest,
+    options?: AuditClaimStreamOptions,
+  ) => Promise<ClaimAuditResponse>;
 }
 
 export function createApiClient(
@@ -421,6 +443,17 @@ export function createApiClient(
         auditOptions?.signal,
         auditOptions?.timeoutMs ?? auditTimeoutMs,
       ),
+    auditClaimStream: (
+      body: ClaimAuditRequest,
+      streamOptions?: AuditClaimStreamOptions,
+    ) =>
+      streamClaimAudit(body, {
+        baseUrl: options.baseUrl ?? "",
+        fetch: options.fetch,
+        idempotencyKey: streamOptions?.idempotencyKey,
+        signal: streamOptions?.signal,
+        callbacks: streamOptions?.callbacks,
+      }),
   };
 }
 

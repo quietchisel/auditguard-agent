@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { formatCurrency } from "../src/lib/money.ts";
+import {
+  compareDecimalMoneyStrings,
+  computeBarWidthPercentInt,
+  formatCurrency,
+  subtractDecimalMoneyStrings,
+  sumDecimalMoneyStrings,
+} from "../src/lib/money.ts";
 
 describe("formatCurrency (pure fixed-point string formatter)", () => {
   it("formats regular 2-decimal strings with thousand separators", () => {
@@ -75,5 +81,34 @@ describe("formatCurrency (pure fixed-point string formatter)", () => {
     const bidiDirty = formatCurrency("\u202E100元");
     expect(bidiDirty).toBe("‹U+202E›100元");
     expect(bidiDirty).not.toContain("\u202E");
+  });
+});
+
+describe("fixed-point BigInt money arithmetic", () => {
+  it("sums decimal strings losslessly without float drift", () => {
+    expect(sumDecimalMoneyStrings(["0.1", "0.2"])).toBe("0.30");
+    expect(sumDecimalMoneyStrings(["850.50", "760.25", "690.25"])).toBe(
+      "2301.00",
+    );
+    expect(sumDecimalMoneyStrings(["99990000.00", "10000.00"])).toBe(
+      "100000000.00",
+    );
+    expect(sumDecimalMoneyStrings([])).toBe("0.00");
+  });
+
+  it("compares and subtracts decimal money strings accurately", () => {
+    expect(compareDecimalMoneyStrings("2301.00", "2000.00")).toBe(1);
+    expect(compareDecimalMoneyStrings("2000.00", "2000")).toBe(0);
+    expect(compareDecimalMoneyStrings("1999.99", "2000.00")).toBe(-1);
+    expect(subtractDecimalMoneyStrings("2301.00", "2000.00")).toBe("301.00");
+    expect(subtractDecimalMoneyStrings("0.3", "0.1")).toBe("0.20");
+  });
+
+  it("computes integer bar width percentages without floating-point coercion", () => {
+    expect(computeBarWidthPercentInt("1000.00", "2000.00")).toBe(50);
+    expect(computeBarWidthPercentInt("2000.00", "2000.00")).toBe(100);
+    expect(computeBarWidthPercentInt("3000.00", "2000.00")).toBe(100);
+    expect(computeBarWidthPercentInt("0.00", "2000.00")).toBe(0);
+    expect(computeBarWidthPercentInt("680.00", "2000.00")).toBe(34);
   });
 });

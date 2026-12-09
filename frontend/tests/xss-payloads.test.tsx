@@ -104,6 +104,9 @@ function createMockClauseClient(payload: string): AuditGuardApiClient {
     auditClaim: async () => {
       throw new Error("not used");
     },
+    auditClaimStream: async () => {
+      throw new Error("not used");
+    },
   };
 }
 
