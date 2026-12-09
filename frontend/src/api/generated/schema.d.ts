@@ -55,6 +55,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/claims/audit/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Audit Claim Stream */
+        post: operations["_audit_claim_stream_api_v1_claims_audit_stream_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/claims/{claim_id}": {
         parameters: {
             query?: never;
@@ -300,7 +317,7 @@ export interface components {
         };
         /**
          * ClaimAuditRequest
-         * @description 同步单笔审单请求体（严格 extra='forbid'，拒绝伪造状态或告警字段）。
+         * @description 同步/流式单笔审单请求体（严格 extra='forbid'，拒绝伪造状态或告警字段）。
          */
         ClaimAuditRequest: {
             /**
@@ -333,7 +350,7 @@ export interface components {
         };
         /**
          * ClaimAuditResponse
-         * @description 同步单笔审单响应体（含攻防转义预览、审计轨迹与幂等重放标记）。
+         * @description 同步/流式单笔审单响应体（含攻防转义预览、四步耗时、3 日窗口明细与幂等重放标记）。
          */
         ClaimAuditResponse: {
             /** Claim Record Id */
@@ -368,8 +385,12 @@ export interface components {
             raw_claim_snapshot: {
                 [key: string]: unknown;
             };
+            /** Related Claims Detail */
+            related_claims_detail?: components["schemas"]["RelatedClaimDetail"][];
             /** Sanitized Prompt Preview */
             sanitized_prompt_preview?: string | null;
+            /** Step Timings */
+            step_timings?: components["schemas"]["StepTimingItem"][];
             trace: components["schemas"]["AuditTraceView"];
         };
         /**
@@ -689,6 +710,95 @@ export interface components {
             valid_clause_ids: string[];
         };
         /**
+         * RelatedClaimDetail
+         * @description 3 日拆单滑动窗口关联单据明细（金额严格为 Decimal 定点字符串，严禁 float）。
+         */
+        RelatedClaimDetail: {
+            /** Amount */
+            amount: string;
+            /** Category */
+            category: string;
+            /** Claim Date */
+            claim_date: string;
+            /** Claim Id */
+            claim_id: string;
+            /** Employee Id */
+            employee_id: string;
+            /** In Triggered Window */
+            in_triggered_window: boolean;
+            /** Is Target */
+            is_target: boolean;
+            /** Merchant */
+            merchant: string;
+            /** Purpose */
+            purpose: string;
+        };
+        /**
+         * SseCompleteEvent
+         * @description SSE 帧：complete（审单完成，携带完整 ClaimAuditResponse）。
+         */
+        SseCompleteEvent: {
+            data: components["schemas"]["ClaimAuditResponse"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            event: "complete";
+        };
+        /**
+         * SseErrorEvent
+         * @description SSE 帧：error（流内超时或系统故障，携带脱敏 ErrorResponse）。
+         */
+        SseErrorEvent: {
+            data: components["schemas"]["ErrorResponse"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            event: "error";
+        };
+        /**
+         * SseStepUpdateEvent
+         * @description SSE 帧：step_update（实时推送单步状态与耗时）。
+         */
+        SseStepUpdateEvent: {
+            data: components["schemas"]["StepTimingItem"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            event: "step_update";
+        };
+        /**
+         * StepTimingItem
+         * @description 四步流水线单步状态与耗时（与 AuditStepEvent 字段语义完全一致）。
+         */
+        StepTimingItem: {
+            /** Alerts Count */
+            alerts_count?: number | null;
+            /** Latency Ms */
+            latency_ms?: number | null;
+            /** Llm Called */
+            llm_called?: boolean | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "RUNNING" | "PASSED" | "ALERT" | "SHORT_CIRCUITED";
+            /**
+             * Step Code
+             * @enum {string}
+             */
+            step_code: "RULE_0" | "DETERMINISTIC_RULES" | "RULE_C_LLM" | "AUDIT_LOG_FSYNC";
+            /** Step Index */
+            step_index: number;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+        };
+        /**
          * SystemPresetItem
          * @description 评测集同源的一键装填预设用例。
          */
@@ -918,6 +1028,96 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClaimAuditResponse"];
+                };
+            };
+            /** @description 请求格式不合法 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求体超过 256 KB 上限 */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁 */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误，请稍后重试 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务暂不可用 */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    _audit_claim_stream_api_v1_claims_audit_stream_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "Idempotency-Key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClaimAuditRequest"];
+            };
+        };
+        responses: {
+            /** @description SSE 四步实时审单事件流（text/event-stream） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SseStepUpdateEvent"] | components["schemas"]["SseCompleteEvent"] | components["schemas"]["SseErrorEvent"];
+                    "text/event-stream": components["schemas"]["SseStepUpdateEvent"] | components["schemas"]["SseCompleteEvent"] | components["schemas"]["SseErrorEvent"];
                 };
             };
             /** @description 请求格式不合法 */

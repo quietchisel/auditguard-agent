@@ -371,7 +371,7 @@
       },
       "ClaimAuditRequest": {
         "additionalProperties": false,
-        "description": "同步单笔审单请求体（严格 extra='forbid'，拒绝伪造状态或告警字段）。",
+        "description": "同步/流式单笔审单请求体（严格 extra='forbid'，拒绝伪造状态或告警字段）。",
         "properties": {
           "auto_attach_db_history": {
             "default": true,
@@ -414,7 +414,7 @@
       },
       "ClaimAuditResponse": {
         "additionalProperties": false,
-        "description": "同步单笔审单响应体（含攻防转义预览、审计轨迹与幂等重放标记）。",
+        "description": "同步/流式单笔审单响应体（含攻防转义预览、四步耗时、3 日窗口明细与幂等重放标记）。",
         "properties": {
           "claim_record_id": {
             "title": "Claim Record Id",
@@ -469,6 +469,13 @@
             "title": "Raw Claim Snapshot",
             "type": "object"
           },
+          "related_claims_detail": {
+            "items": {
+              "$ref": "#/components/schemas/RelatedClaimDetail"
+            },
+            "title": "Related Claims Detail",
+            "type": "array"
+          },
           "sanitized_prompt_preview": {
             "anyOf": [
               {
@@ -479,6 +486,13 @@
               }
             ],
             "title": "Sanitized Prompt Preview"
+          },
+          "step_timings": {
+            "items": {
+              "$ref": "#/components/schemas/StepTimingItem"
+            },
+            "title": "Step Timings",
+            "type": "array"
           },
           "trace": {
             "$ref": "#/components/schemas/AuditTraceView"
@@ -1222,6 +1236,200 @@
         "title": "PolicyResponse",
         "type": "object"
       },
+      "RelatedClaimDetail": {
+        "additionalProperties": false,
+        "description": "3 日拆单滑动窗口关联单据明细（金额严格为 Decimal 定点字符串，严禁 float）。",
+        "properties": {
+          "amount": {
+            "title": "Amount",
+            "type": "string"
+          },
+          "category": {
+            "title": "Category",
+            "type": "string"
+          },
+          "claim_date": {
+            "title": "Claim Date",
+            "type": "string"
+          },
+          "claim_id": {
+            "title": "Claim Id",
+            "type": "string"
+          },
+          "employee_id": {
+            "title": "Employee Id",
+            "type": "string"
+          },
+          "in_triggered_window": {
+            "title": "In Triggered Window",
+            "type": "boolean"
+          },
+          "is_target": {
+            "title": "Is Target",
+            "type": "boolean"
+          },
+          "merchant": {
+            "title": "Merchant",
+            "type": "string"
+          },
+          "purpose": {
+            "title": "Purpose",
+            "type": "string"
+          }
+        },
+        "required": [
+          "claim_id",
+          "employee_id",
+          "claim_date",
+          "amount",
+          "merchant",
+          "purpose",
+          "category",
+          "is_target",
+          "in_triggered_window"
+        ],
+        "title": "RelatedClaimDetail",
+        "type": "object"
+      },
+      "SseCompleteEvent": {
+        "additionalProperties": false,
+        "description": "SSE 帧：complete（审单完成，携带完整 ClaimAuditResponse）。",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/ClaimAuditResponse"
+          },
+          "event": {
+            "const": "complete",
+            "default": "complete",
+            "title": "Event",
+            "type": "string"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "SseCompleteEvent",
+        "type": "object"
+      },
+      "SseErrorEvent": {
+        "additionalProperties": false,
+        "description": "SSE 帧：error（流内超时或系统故障，携带脱敏 ErrorResponse）。",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/ErrorResponse"
+          },
+          "event": {
+            "const": "error",
+            "default": "error",
+            "title": "Event",
+            "type": "string"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "SseErrorEvent",
+        "type": "object"
+      },
+      "SseStepUpdateEvent": {
+        "additionalProperties": false,
+        "description": "SSE 帧：step_update（实时推送单步状态与耗时）。",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/StepTimingItem"
+          },
+          "event": {
+            "const": "step_update",
+            "default": "step_update",
+            "title": "Event",
+            "type": "string"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "SseStepUpdateEvent",
+        "type": "object"
+      },
+      "StepTimingItem": {
+        "additionalProperties": false,
+        "description": "四步流水线单步状态与耗时（与 AuditStepEvent 字段语义完全一致）。",
+        "properties": {
+          "alerts_count": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Alerts Count"
+          },
+          "latency_ms": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Latency Ms"
+          },
+          "llm_called": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Llm Called"
+          },
+          "status": {
+            "enum": [
+              "RUNNING",
+              "PASSED",
+              "ALERT",
+              "SHORT_CIRCUITED"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "step_code": {
+            "enum": [
+              "RULE_0",
+              "DETERMINISTIC_RULES",
+              "RULE_C_LLM",
+              "AUDIT_LOG_FSYNC"
+            ],
+            "title": "Step Code",
+            "type": "string"
+          },
+          "step_index": {
+            "maximum": 4.0,
+            "minimum": 1.0,
+            "title": "Step Index",
+            "type": "integer"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          }
+        },
+        "required": [
+          "step_index",
+          "step_code",
+          "status"
+        ],
+        "title": "StepTimingItem",
+        "type": "object"
+      },
       "SystemPresetItem": {
         "additionalProperties": false,
         "description": "评测集同源的一键装填预设用例。",
@@ -1858,6 +2066,167 @@
           }
         },
         "summary": " Audit Claim",
+        "tags": [
+          "claims"
+        ]
+      }
+    },
+    "/api/v1/claims/audit/stream": {
+      "post": {
+        "operationId": "_audit_claim_stream_api_v1_claims_audit_stream_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimAuditRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "discriminator": {
+                    "mapping": {
+                      "complete": "#/components/schemas/SseCompleteEvent",
+                      "error": "#/components/schemas/SseErrorEvent",
+                      "step_update": "#/components/schemas/SseStepUpdateEvent"
+                    },
+                    "propertyName": "event"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/SseStepUpdateEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SseCompleteEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SseErrorEvent"
+                    }
+                  ],
+                  "title": "Response 200  Audit Claim Stream Api V1 Claims Audit Stream Post"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "discriminator": {
+                    "mapping": {
+                      "complete": "#/components/schemas/SseCompleteEvent",
+                      "error": "#/components/schemas/SseErrorEvent",
+                      "step_update": "#/components/schemas/SseStepUpdateEvent"
+                    },
+                    "propertyName": "event"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/SseStepUpdateEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SseCompleteEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SseErrorEvent"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "SSE 四步实时审单事件流（text/event-stream）"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求格式不合法"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "资源状态冲突"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求体超过 256 KB 上限"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求参数校验失败"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求过于频繁"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "服务内部错误，请稍后重试"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "服务暂不可用"
+          }
+        },
+        "summary": " Audit Claim Stream",
         "tags": [
           "claims"
         ]

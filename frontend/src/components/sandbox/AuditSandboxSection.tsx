@@ -1,10 +1,18 @@
-import { useCallback, useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   type ClaimAuditRequest,
+  type ClaimAuditResponse,
   isApiError,
   type SystemPresetItem,
 } from "../../api/client.ts";
-import { useAuditClaim, useSystemPresets } from "../../api/queries.ts";
+import { useSystemPresets } from "../../api/queries.ts";
+import {
+  applyStepUpdate,
+  createInitialPipelineSteps,
+  isStreamAbortError,
+  type PipelineStepView,
+} from "../../api/sse.ts";
 import { useWorkbench } from "../../context/WorkbenchContext.tsx";
 import {
   AuditInputPanel,
@@ -29,8 +37,8 @@ import {
 
 export function AuditSandboxSection() {
   const { client, systemStatus, validClauseIds, openClause } = useWorkbench();
+  const queryClient = useQueryClient();
   const presetsQuery = useSystemPresets(client);
-  const auditMutation = useAuditClaim(client);
 
   const liveModeAvailable = systemStatus?.live_mode_available === true;
 
@@ -57,6 +65,30 @@ export function AuditSandboxSection() {
   const [reusingKeyForUnknownResult, setReusingKeyForUnknownResult] =
     useState<boolean>(false);
 
+  // S2 Streaming state machine
+  const [isStreaming, setIsStreaming] = useState<boolean>(false);
+  const [isAborted, setIsAborted] = useState<boolean>(false);
+  const [hasPipelineActivity, setHasPipelineActivity] =
+    useState<boolean>(false);
+  const [pipelineSteps, setPipelineSteps] = useState<PipelineStepView[]>(() =>
+    createInitialPipelineSteps(),
+  );
+  const [auditResult, setAuditResult] = useState<ClaimAuditResponse | null>(
+    null,
+  );
+  const [auditError, setAuditError] = useState<unknown>(null);
+
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const activeRunIdRef = useRef<number>(0);
+
+  // Abort active SSE stream on component unmount to prevent leaks
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
+
   const effectiveAuditMode: AuditRunMode = liveModeAvailable
     ? auditMode
     : "mock";
@@ -64,6 +96,18 @@ export function AuditSandboxSection() {
   const rotateIdempotencyKey = useCallback(() => {
     setIdempotencyKey(generateIdempotencyKey());
     setReusingKeyForUnknownResult(false);
+  }, []);
+
+  const resetStreamState = useCallback(() => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    activeRunIdRef.current += 1;
+    setIsStreaming(false);
+    setIsAborted(false);
+    setHasPipelineActivity(false);
+    setPipelineSteps(createInitialPipelineSteps());
+    setAuditResult(null);
+    setAuditError(null);
   }, []);
 
   const parsedJsonResult = useMemo(() => {
@@ -91,9 +135,9 @@ export function AuditSandboxSection() {
           : "",
       );
       rotateIdempotencyKey();
-      auditMutation.reset();
+      resetStreamState();
     },
-    [rotateIdempotencyKey, auditMutation],
+    [rotateIdempotencyKey, resetStreamState],
   );
 
   const handleEditorModeChange = useCallback(
@@ -111,13 +155,19 @@ export function AuditSandboxSection() {
       } else {
         const parsed = parseRawJsonPayload(rawClaimJson, historicalJson);
         if (!parsed.ok) {
-          // P2-2: 非法 JSON 阻止切换，保留草稿
+          // [红线 8] 非法 JSON 阻止切换，保留草稿
           return;
         }
         setFormState(rawClaimToFormState(parsed.rawClaim));
         setHistoricalRows(rawHistoryToRows(parsed.historicalClaims));
         rotateIdempotencyKey();
       }
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+        setIsStreaming(false);
+      }
+      activeRunIdRef.current += 1;
       setEditorMode(nextMode);
     },
     [
@@ -132,10 +182,19 @@ export function AuditSandboxSection() {
 
   const handleAuditModeChange = useCallback(
     (nextMode: AuditRunMode) => {
+      if (nextMode === auditMode) {
+        return;
+      }
+      if (abortControllerRef.current) {
+        abortControllerRef.current.abort();
+        abortControllerRef.current = null;
+        setIsStreaming(false);
+      }
+      activeRunIdRef.current += 1;
       setAuditMode(nextMode);
       rotateIdempotencyKey();
     },
-    [rotateIdempotencyKey],
+    [auditMode, rotateIdempotencyKey],
   );
 
   const handleFormFieldChange = useCallback(
@@ -218,8 +277,20 @@ export function AuditSandboxSection() {
     [rotateIdempotencyKey],
   );
 
+  const handleStop = useCallback(() => {
+    if (!abortControllerRef.current) {
+      return;
+    }
+    activeRunIdRef.current += 1;
+    abortControllerRef.current.abort();
+    abortControllerRef.current = null;
+    setIsStreaming(false);
+    setIsAborted(true);
+    setAuditError(null);
+  }, []);
+
   const handleSubmit = useCallback(() => {
-    if (auditMutation.isPending) {
+    if (isStreaming) {
       return;
     }
 
@@ -247,29 +318,85 @@ export function AuditSandboxSection() {
         : {}),
     };
 
-    auditMutation.mutate(
-      {
-        body: requestBody,
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    activeRunIdRef.current += 1;
+    const runId = activeRunIdRef.current;
+
+    setIsStreaming(true);
+    setIsAborted(false);
+    setHasPipelineActivity(true);
+    setPipelineSteps(createInitialPipelineSteps());
+    setAuditResult(null);
+    setAuditError(null);
+
+    void client
+      .auditClaimStream(requestBody, {
         idempotencyKey,
-      },
-      {
-        onSuccess: () => {
+        signal: controller.signal,
+        callbacks: {
+          onStepUpdate: (step) => {
+            if (activeRunIdRef.current !== runId) {
+              return;
+            }
+            setPipelineSteps((prev) => applyStepUpdate(prev, step));
+          },
+        },
+      })
+      .then((data) => {
+        if (activeRunIdRef.current !== runId) {
+          return;
+        }
+        abortControllerRef.current = null;
+        if (data.step_timings && data.step_timings.length > 0) {
+          setPipelineSteps((prev) => {
+            let next = prev;
+            for (const item of data.step_timings ?? []) {
+              next = applyStepUpdate(next, item);
+            }
+            return next;
+          });
+        }
+        setAuditResult(data);
+        setAuditError(null);
+        setIsStreaming(false);
+        setIsAborted(false);
+        setReusingKeyForUnknownResult(false);
+
+        if (data.queued_for_review) {
+          void queryClient.invalidateQueries({ queryKey: ["claims"] });
+        }
+      })
+      .catch((err: unknown) => {
+        if (activeRunIdRef.current !== runId) {
+          return;
+        }
+        abortControllerRef.current = null;
+        setIsStreaming(false);
+
+        if (isStreamAbortError(err)) {
+          setIsAborted(true);
+          setAuditError(null);
+          return;
+        }
+
+        setAuditError(err);
+        if (
+          isApiError(err) &&
+          (err.kind === "timeout" ||
+            err.kind === "network" ||
+            err.code === "LIVE_AUDIT_TIMEOUT" ||
+            err.code === "SSE_STREAM_EOF")
+        ) {
+          setReusingKeyForUnknownResult(true);
+        } else {
           setReusingKeyForUnknownResult(false);
-        },
-        onError: (err) => {
-          if (
-            isApiError(err) &&
-            (err.kind === "timeout" || err.kind === "network")
-          ) {
-            setReusingKeyForUnknownResult(true);
-          } else {
-            setReusingKeyForUnknownResult(false);
-          }
-        },
-      },
-    );
+        }
+      });
   }, [
-    auditMutation,
+    isStreaming,
     editorMode,
     rawClaimJson,
     historicalJson,
@@ -277,7 +404,9 @@ export function AuditSandboxSection() {
     historicalRows,
     effectiveAuditMode,
     autoAttachDbHistory,
+    client,
     idempotencyKey,
+    queryClient,
   ]);
 
   return (
@@ -291,6 +420,7 @@ export function AuditSandboxSection() {
         }}
         activePresetId={activePresetId}
         onSelectPreset={handleSelectPreset}
+        disabled={isStreaming}
       />
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-start">
@@ -316,16 +446,20 @@ export function AuditSandboxSection() {
             jsonSyntaxError={jsonSyntaxError}
             idempotencyKey={idempotencyKey}
             reusingKeyForUnknownResult={reusingKeyForUnknownResult}
-            isSubmitting={auditMutation.isPending}
+            isSubmitting={isStreaming}
             onSubmit={handleSubmit}
+            onStop={handleStop}
           />
         </div>
 
         <div className="lg:col-span-5">
           <AuditResultPanel
-            result={auditMutation.data ?? null}
-            error={auditMutation.error}
-            isSubmitting={auditMutation.isPending}
+            result={auditResult}
+            error={auditError}
+            isSubmitting={isStreaming}
+            isAborted={isAborted}
+            pipelineSteps={pipelineSteps}
+            hasPipelineActivity={hasPipelineActivity}
             idempotencyKey={idempotencyKey}
             validClauseIds={validClauseIds}
             onSelectClause={openClause}

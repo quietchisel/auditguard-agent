@@ -171,6 +171,22 @@ function makeAuditResponse(
 function createSandboxClient(
   overrides: Partial<AuditGuardApiClient> = {},
 ): AuditGuardApiClient {
+  const defaultAuditClaim =
+    overrides.auditClaim ?? vi.fn(async () => makeAuditResponse());
+  const defaultAuditClaimStream =
+    overrides.auditClaimStream ??
+    vi.fn(async (body, streamOptions) => {
+      const response = await defaultAuditClaim(body, {
+        idempotencyKey: streamOptions?.idempotencyKey,
+        signal: streamOptions?.signal,
+      });
+      for (const step of response.step_timings ?? []) {
+        streamOptions?.callbacks?.onStepUpdate?.(step);
+      }
+      streamOptions?.callbacks?.onComplete?.(response);
+      return response;
+    });
+
   return {
     raw: {} as AuditGuardApiClient["raw"],
     getSystemStatus: vi.fn(async () => BASE_STATUS),
@@ -192,8 +208,12 @@ function createSandboxClient(
       total: 0,
       pending_review_count: 0,
     })),
-    auditClaim: vi.fn(async () => makeAuditResponse()),
+    auditClaim: defaultAuditClaim,
+    auditClaimStream: defaultAuditClaimStream,
     ...overrides,
+    ...(overrides.auditClaim && !overrides.auditClaimStream
+      ? { auditClaimStream: defaultAuditClaimStream }
+      : {}),
   };
 }
 
@@ -630,5 +650,191 @@ describe("Audit Sandbox v1 (PlaygroundPage)", () => {
     await waitFor(() => {
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["claims"] });
     });
+  });
+
+  it("supports stopping an in-flight SSE stream via AbortController and immediately resubmitting", async () => {
+    let callCount = 0;
+    const auditClaimStream = vi.fn(async (_body, options) => {
+      callCount += 1;
+      if (callCount === 1) {
+        options?.callbacks?.onStepUpdate?.({
+          step_index: 1,
+          step_code: "RULE_0",
+          status: "PASSED",
+          latency_ms: 0,
+          alerts_count: 0,
+          llm_called: false,
+          summary: "入口契约通过",
+        });
+        return new Promise<ClaimAuditResponse>((_resolve, reject) => {
+          options?.signal?.addEventListener("abort", () => {
+            const abortErr = new Error("Aborted");
+            abortErr.name = "AbortError";
+            reject(abortErr);
+          });
+        });
+      }
+      return makeAuditResponse();
+    });
+
+    const client = createSandboxClient({ auditClaimStream });
+    renderPlayground(client);
+
+    fireEvent.click(screen.getByTestId("submit-audit-btn"));
+
+    const stopBtn = await screen.findByTestId("stop-audit-btn");
+    expect(stopBtn).toBeInTheDocument();
+    expect(screen.getByTestId("pipeline-step-RULE_0")).toHaveAttribute(
+      "data-step-status",
+      "PASSED",
+    );
+
+    fireEvent.click(stopBtn);
+
+    const abortedBanner = await screen.findByTestId("audit-aborted-banner");
+    expect(abortedBanner).toHaveTextContent("已中止审单，可重新提交");
+    expect(screen.queryByTestId("stop-audit-btn")).toBeNull();
+
+    // Immediately resubmit succeeds
+    fireEvent.click(screen.getByTestId("submit-audit-btn"));
+    await waitFor(() => {
+      expect(
+        screen
+          .getByTestId("audit-result-panel")
+          .querySelector('[data-status="AUTO_PASS"]'),
+      ).not.toBeNull();
+    });
+    expect(auditClaimStream).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves Idempotency-Key and supports one-click retry on in-stream LIVE_AUDIT_TIMEOUT", async () => {
+    const seenKeys: string[] = [];
+    const auditClaimStream = vi
+      .fn()
+      .mockImplementationOnce(async (_body, opts) => {
+        seenKeys.push(opts?.idempotencyKey ?? "");
+        throw new ApiError({
+          kind: "http",
+          status: 503,
+          code: "LIVE_AUDIT_TIMEOUT",
+          message: "Live 语义审查超过墙钟超时上限，请稍后重试",
+          requestId: "req-sse-timeout",
+          details: {},
+          retryable: true,
+        });
+      })
+      .mockImplementationOnce(async (_body, opts) => {
+        seenKeys.push(opts?.idempotencyKey ?? "");
+        return makeAuditResponse({ idempotency_replayed: true });
+      });
+
+    const client = createSandboxClient({ auditClaimStream });
+    renderPlayground(client);
+
+    const initialKey = screen.getByTestId(
+      "current-idempotency-key",
+    ).textContent;
+
+    fireEvent.click(screen.getByTestId("submit-audit-btn"));
+    const banner = await screen.findByTestId("unknown-outcome-banner");
+    expect(banner).toHaveTextContent("Live 语义审查超过墙钟超时上限");
+
+    fireEvent.click(screen.getByTestId("retry-same-key-btn"));
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("idempotency-replayed-badge"),
+      ).toBeInTheDocument();
+    });
+    expect(seenKeys[0]).toBe(initialKey);
+    expect(seenKeys[1]).toBe(initialKey);
+  });
+
+  it("P1-4: discards late onStepUpdate and late Promise resolution after handleStop, and disables mode/input controls while streaming", async () => {
+    let capturedOnStepUpdate:
+      | ((step: {
+          step_index: number;
+          step_code:
+            | "RULE_0"
+            | "DETERMINISTIC_RULES"
+            | "RULE_C_LLM"
+            | "AUDIT_LOG_FSYNC";
+          status: "RUNNING" | "PASSED" | "ALERT" | "SHORT_CIRCUITED";
+          latency_ms: number | null;
+          alerts_count: number | null;
+          llm_called: boolean | null;
+          summary: string;
+        }) => void)
+      | undefined;
+    let resolveInFlight: ((res: ClaimAuditResponse) => void) | undefined;
+
+    const auditClaimStream = vi.fn(async (_body, options) => {
+      capturedOnStepUpdate = options?.callbacks?.onStepUpdate;
+      return new Promise<ClaimAuditResponse>((resolve) => {
+        resolveInFlight = resolve;
+      });
+    });
+
+    const client = createSandboxClient({
+      getSystemStatus: vi.fn(async () => ({
+        ...BASE_STATUS,
+        live_mode_available: true,
+      })),
+      auditClaimStream,
+    });
+
+    renderPlayground(client);
+
+    // Wait for presets to load before submitting
+    const bcBtn = await screen.findByRole("button", { name: /BC-10/ });
+    expect(bcBtn).not.toBeDisabled();
+
+    fireEvent.click(screen.getByTestId("submit-audit-btn"));
+
+    const stopBtn = await screen.findByTestId("stop-audit-btn");
+    expect(stopBtn).not.toBeDisabled();
+
+    // While streaming: presets, editor tabs, mode buttons, and form inputs must all be disabled
+    expect(bcBtn).toBeDisabled();
+    expect(screen.getByTestId("all-presets-select")).toBeDisabled();
+    expect(screen.getByTestId("tab-form-mode")).toBeDisabled();
+    expect(screen.getByTestId("tab-json-mode")).toBeDisabled();
+    expect(screen.getByTestId("mode-mock-btn")).toBeDisabled();
+    expect(screen.getByTestId("mode-live-btn")).toBeDisabled();
+    expect(screen.getByLabelText("商户名称 (merchant)")).toBeDisabled();
+    expect(screen.getByTestId("add-history-row-btn")).toBeDisabled();
+
+    // Click stop
+    fireEvent.click(stopBtn);
+
+    const abortedBanner = await screen.findByTestId("audit-aborted-banner");
+    expect(abortedBanner).toHaveTextContent("已中止审单，可重新提交");
+    expect(screen.getByTestId("tab-json-mode")).not.toBeDisabled();
+    expect(screen.getByLabelText("商户名称 (merchant)")).not.toBeDisabled();
+
+    // Fire late microtask step update and late Promise resolution from the stopped run
+    capturedOnStepUpdate?.({
+      step_index: 2,
+      step_code: "DETERMINISTIC_RULES",
+      status: "PASSED",
+      latency_ms: 5,
+      alerts_count: 0,
+      llm_called: false,
+      summary: "晚到的微任务步骤更新",
+    });
+    resolveInFlight?.(makeAuditResponse());
+
+    // Flush microtasks and confirm stopped state is untouched
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(screen.getByTestId("audit-aborted-banner")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("pipeline-step-DETERMINISTIC_RULES"),
+    ).toHaveAttribute("data-step-status", "PENDING");
+    expect(
+      screen
+        .getByTestId("audit-result-panel")
+        .querySelector('[data-status="AUTO_PASS"]'),
+    ).toBeNull();
   });
 });

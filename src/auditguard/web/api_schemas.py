@@ -14,7 +14,7 @@ AuditGuard M2 只读 BFF 强类型契约（Pydantic v2）
 from __future__ import annotations
 
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Annotated, Any, Literal
 
 from pydantic import (
@@ -23,6 +23,7 @@ from pydantic import (
     Field,
     PlainSerializer,
     WithJsonSchema,
+    field_validator,
 )
 
 from auditguard.audit_log import HumanOverrideRecord
@@ -47,6 +48,14 @@ __all__ = [
     "PolicyClauseResponse",
     "PolicyClauseSummary",
     "PolicyResponse",
+    "RelatedClaimDetail",
+    "SseAuditStreamEvent",
+    "SseCompleteEvent",
+    "SseErrorEvent",
+    "SseStepUpdateEvent",
+    "StepCode",
+    "StepStatus",
+    "StepTimingItem",
     "SystemPresetItem",
     "SystemPresetsResponse",
     "SystemStatusResponse",
@@ -372,10 +381,67 @@ class ClaimDetailResponse(ClaimSnapshotView):
 
 AuditMode = Literal["mock", "live"]
 HistorySource = Literal["db_auto", "client_supplied", "none"]
+StepCode = Literal[
+    "RULE_0",
+    "DETERMINISTIC_RULES",
+    "RULE_C_LLM",
+    "AUDIT_LOG_FSYNC",
+]
+StepStatus = Literal["RUNNING", "PASSED", "ALERT", "SHORT_CIRCUITED"]
+
+
+class StepTimingItem(BaseModel):
+    """四步流水线单步状态与耗时（与 AuditStepEvent 字段语义完全一致）。"""
+
+    model_config = _FROZEN_CONFIG
+
+    step_index: int = Field(..., ge=1, le=4)
+    step_code: StepCode
+    status: StepStatus
+    latency_ms: float | None = Field(default=None, ge=0.0)
+    alerts_count: int | None = Field(default=None, ge=0)
+    llm_called: bool | None = None
+    summary: str = ""
+
+
+class RelatedClaimDetail(BaseModel):
+    """3 日拆单滑动窗口关联单据明细（金额严格为 Decimal 定点字符串，严禁 float）。"""
+
+    model_config = _FROZEN_CONFIG
+
+    claim_id: str
+    employee_id: str
+    claim_date: str
+    amount: str
+    merchant: str
+    purpose: str
+    category: str
+    is_target: bool
+    in_triggered_window: bool
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def _validate_decimal_money_str(cls, value: Any) -> str:
+        if isinstance(value, (bool, float)):
+            raise ValueError(  # noqa: TRY004 (Pydantic v2 仅将 ValueError 转为 ValidationError)
+                "amount 必须为 Decimal 或定点金额字符串，严禁 float"
+            )
+        if isinstance(value, Decimal):
+            return _serialize_money(value)
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                raise ValueError("amount 不能为空白字符串")
+            try:
+                parsed = Decimal(stripped)
+            except InvalidOperation:
+                raise ValueError("amount 必须为合法定点金额字符串") from None
+            return _serialize_money(parsed)
+        raise ValueError("amount 必须为 Decimal 或定点金额字符串")
 
 
 class ClaimAuditRequest(BaseModel):
-    """同步单笔审单请求体（严格 extra='forbid'，拒绝伪造状态或告警字段）。"""
+    """同步/流式单笔审单请求体（严格 extra='forbid'，拒绝伪造状态或告警字段）。"""
 
     model_config = _FROZEN_CONFIG
 
@@ -393,7 +459,7 @@ class ClaimAuditRequest(BaseModel):
 
 
 class ClaimAuditResponse(BaseModel):
-    """同步单笔审单响应体（含攻防转义预览、审计轨迹与幂等重放标记）。"""
+    """同步/流式单笔审单响应体（含攻防转义预览、四步耗时、3 日窗口明细与幂等重放标记）。"""
 
     model_config = _FROZEN_CONFIG
 
@@ -407,4 +473,39 @@ class ClaimAuditResponse(BaseModel):
     raw_claim_snapshot: dict[str, Any]
     sanitized_prompt_preview: str | None = None
     trace: AuditTraceView
+    step_timings: list[StepTimingItem] = Field(default_factory=list)
+    related_claims_detail: list[RelatedClaimDetail] = Field(default_factory=list)
     idempotency_replayed: bool = False
+
+
+class SseStepUpdateEvent(BaseModel):
+    """SSE 帧：step_update（实时推送单步状态与耗时）。"""
+
+    model_config = _FROZEN_CONFIG
+
+    event: Literal["step_update"] = "step_update"
+    data: StepTimingItem
+
+
+class SseCompleteEvent(BaseModel):
+    """SSE 帧：complete（审单完成，携带完整 ClaimAuditResponse）。"""
+
+    model_config = _FROZEN_CONFIG
+
+    event: Literal["complete"] = "complete"
+    data: ClaimAuditResponse
+
+
+class SseErrorEvent(BaseModel):
+    """SSE 帧：error（流内超时或系统故障，携带脱敏 ErrorResponse）。"""
+
+    model_config = _FROZEN_CONFIG
+
+    event: Literal["error"] = "error"
+    data: ErrorResponse
+
+
+SseAuditStreamEvent = Annotated[
+    SseStepUpdateEvent | SseCompleteEvent | SseErrorEvent,
+    Field(discriminator="event"),
+]

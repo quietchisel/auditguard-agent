@@ -30,11 +30,12 @@ def test_openapi_contains_all_endpoints() -> None:
         "/api/v1/policies/{version}/clauses/{clause_ref}",
         "/api/v1/claims",
         "/api/v1/claims/audit",
+        "/api/v1/claims/audit/stream",
         "/api/v1/claims/{claim_id}",
         "/api/v1/audit-logs",
     }
     for path, path_item in schema["paths"].items():
-        if path == "/api/v1/claims/audit":
+        if path in {"/api/v1/claims/audit", "/api/v1/claims/audit/stream"}:
             assert set(path_item) == {"post"}
         else:
             assert set(path_item) == {"get"}
@@ -59,7 +60,7 @@ def test_openapi_declares_unified_error_envelope() -> None:
         for method, operation in path_item.items():
             expected_codes = (
                 (400, 409, 413, 422, 429, 500)
-                if path == "/api/v1/claims/audit"
+                if path in {"/api/v1/claims/audit", "/api/v1/claims/audit/stream"}
                 else (400, 413, 422, 500)
             )
             for status in expected_codes:
@@ -98,3 +99,28 @@ def test_openapi_is_deterministic() -> None:
     first = create_app(enable_file_lock=False).openapi()
     second = create_app(enable_file_lock=False).openapi()
     assert first == second
+
+
+def test_openapi_exposes_sse_stream_frames_and_related_claim_detail() -> None:
+    schema = create_app(enable_file_lock=False).openapi()
+    components = schema["components"]["schemas"]
+    for name in (
+        "RelatedClaimDetail",
+        "StepTimingItem",
+        "SseStepUpdateEvent",
+        "SseCompleteEvent",
+        "SseErrorEvent",
+    ):
+        assert name in components
+
+    assert (
+        components["RelatedClaimDetail"]["properties"]["amount"]["type"]
+        == "string"
+    )
+    stream_200 = schema["paths"]["/api/v1/claims/audit/stream"]["post"][
+        "responses"
+    ]["200"]
+    assert "text/event-stream" in stream_200["content"]
+    sse_schema = stream_200["content"]["text/event-stream"]["schema"]
+    assert sse_schema["discriminator"]["propertyName"] == "event"
+    assert len(sse_schema["oneOf"]) == 3

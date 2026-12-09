@@ -15,6 +15,7 @@ export interface PresetsBarProps {
   onRetry: () => void;
   activePresetId: string | null;
   onSelectPreset: (preset: SystemPresetItem) => void;
+  disabled?: boolean;
 }
 
 export function PresetsBar({
@@ -24,6 +25,7 @@ export function PresetsBar({
   onRetry,
   activePresetId,
   onSelectPreset,
+  disabled = false,
 }: PresetsBarProps) {
   const spotlight = selectSpotlightPresets(presets);
   const activePreset =
@@ -61,6 +63,7 @@ export function PresetsBar({
             <select
               id="sandbox-all-presets-select"
               data-testid="all-presets-select"
+              disabled={disabled}
               value={activePresetId ?? ""}
               onChange={(e) => {
                 const chosen = presets.find(
@@ -70,7 +73,7 @@ export function PresetsBar({
                   onSelectPreset(chosen);
                 }
               }}
-              className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700 focus:border-[#1E3A8A] focus:outline-none"
+              className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-700 focus:border-[#1E3A8A] focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
             >
               <option value="" disabled>
                 从全部 {presets.length} 条样本中选择…
@@ -128,12 +131,16 @@ export function PresetsBar({
                 <button
                   key={preset.case_id}
                   type="button"
+                  disabled={disabled}
                   data-preset-id={preset.case_id}
                   aria-pressed={isActive}
                   onClick={() => onSelectPreset(preset)}
                   title={sanitizeDisplay(preset.description ?? preset.case_id)}
                   className={cn(
-                    "inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors",
+                    "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors",
+                    disabled
+                      ? "cursor-not-allowed opacity-50"
+                      : "cursor-pointer",
                     isActive
                       ? "border-[#1E3A8A] bg-[#1E3A8A] text-white"
                       : "border-slate-200 bg-[#F8FAFC] text-slate-700 hover:border-slate-300 hover:bg-slate-100",
