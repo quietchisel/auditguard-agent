@@ -1,163 +1,238 @@
-import type { ColumnDef } from "@tanstack/react-table";
-import { ClipboardCheck } from "lucide-react";
-import { useMemo } from "react";
-import type { ClaimSummaryItem } from "../api/client.ts";
-import { useClaims } from "../api/queries.ts";
-import { DataTable } from "../components/DataTable.tsx";
-import { ErrorBanner } from "../components/ErrorBanner.tsx";
-import { ErrorBoundary } from "../components/ErrorBoundary.tsx";
-import { PolicyChip } from "../components/PolicyChip.tsx";
+import { useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo } from "react";
+import { useSearchParams } from "react-router";
+import type { ClaimOverrideRequest } from "../api/client.ts";
 import {
-  type AuditStatusKind,
-  StatusBadge,
-} from "../components/StatusBadge.tsx";
+  useClaimDetail,
+  useClaims,
+  useOverrideClaimMutation,
+} from "../api/queries.ts";
+import { ErrorBoundary } from "../components/ErrorBoundary.tsx";
+import { ReviewDecisionPanel } from "../components/reviews/ReviewDecisionPanel.tsx";
+import { ReviewEvidencePanel } from "../components/reviews/ReviewEvidencePanel.tsx";
+import { ReviewQueuePanel } from "../components/reviews/ReviewQueuePanel.tsx";
+import {
+  buildClaimsQueryParams,
+  isInteractiveKeyboardTarget,
+  parseReviewsSearchParams,
+  type ReviewsUrlState,
+  resolveClaimEmployeeId,
+  serializeReviewsSearchParams,
+} from "../components/reviews/reviewsUtils.ts";
 import { useWorkbench } from "../context/WorkbenchContext.tsx";
-import { formatCurrency } from "../lib/money.ts";
-import { sanitizeDisplay } from "../lib/sanitizeDisplay.ts";
 
-function resolveClaimBadgeStatus(item: ClaimSummaryItem): AuditStatusKind {
-  if (
-    item.effective_status === "NEEDS_HUMAN_REVIEW" &&
-    item.has_system_fallback
-  ) {
-    return "SYSTEM_FALLBACK";
-  }
-  return item.effective_status;
-}
+function ReviewsWorkbenchContent() {
+  const { client, personaId, validClauseIds, openClause } = useWorkbench();
+  const queryClient = useQueryClient();
+  const [searchParams, setSearchParams] = useSearchParams();
 
-function ReviewsQueuePreviewPanel() {
-  const { client, validClauseIds, openClause } = useWorkbench();
-  const claimsQuery = useClaims({ page: 1, page_size: 20 }, client);
-
-  const columns = useMemo<ColumnDef<ClaimSummaryItem, unknown>[]>(
-    () => [
-      {
-        accessorKey: "claim_id",
-        header: "报销单号",
-        cell: ({ row }) => (
-          <span className="font-mono-ag font-medium text-slate-900">
-            {sanitizeDisplay(row.original.claim_id)}
-          </span>
-        ),
-      },
-      {
-        accessorKey: "employee_id",
-        header: "提报员工",
-        cell: ({ row }) => (
-          <span className="font-mono-ag text-slate-600">
-            {sanitizeDisplay(row.original.employee_id ?? "—")}
-          </span>
-        ),
-      },
-      {
-        accessorKey: "merchant",
-        header: "商户",
-        cell: ({ row }) => (
-          <span className="text-slate-700">
-            {sanitizeDisplay(row.original.merchant ?? "—")}
-          </span>
-        ),
-      },
-      {
-        accessorKey: "amount",
-        header: "报销金额",
-        meta: { align: "right", isNumeric: true },
-        cell: ({ row }) => (
-          <span className="font-mono-ag font-medium text-slate-900 tabular-nums">
-            {formatCurrency(row.original.amount)}
-          </span>
-        ),
-      },
-      {
-        accessorKey: "effective_status",
-        header: "当前状态",
-        cell: ({ row }) => (
-          <StatusBadge status={resolveClaimBadgeStatus(row.original)} compact />
-        ),
-      },
-      {
-        accessorKey: "policy_refs",
-        header: "引用条款",
-        cell: ({ row }) => (
-          <div className="flex flex-wrap gap-1">
-            {(row.original.policy_refs ?? []).length === 0 ? (
-              <span className="text-xs text-slate-400">—</span>
-            ) : (
-              (row.original.policy_refs ?? []).map((ref) => (
-                <PolicyChip
-                  key={ref}
-                  clauseRef={ref}
-                  validClauseIds={validClauseIds}
-                  onSelect={openClause}
-                />
-              ))
-            )}
-          </div>
-        ),
-      },
-    ],
-    [validClauseIds, openClause],
+  const urlState = useMemo(
+    () => parseReviewsSearchParams(searchParams),
+    [searchParams],
   );
 
+  const updateUrlState = useCallback(
+    (patch: Partial<ReviewsUrlState>, replace: boolean = false) => {
+      setSearchParams(
+        (prev) => {
+          const current = parseReviewsSearchParams(prev);
+          const merged: ReviewsUrlState = { ...current, ...patch };
+          return serializeReviewsSearchParams(merged);
+        },
+        { replace },
+      );
+    },
+    [setSearchParams],
+  );
+
+  const claimsQueryParams = useMemo(
+    () => buildClaimsQueryParams(urlState),
+    [urlState],
+  );
+  const claimsQuery = useClaims(claimsQueryParams, client);
+  const items = claimsQuery.data?.items ?? [];
+
+  // Auto-select first item on current page ONLY when URL has no claimId
+  useEffect(() => {
+    if (!urlState.claimId && items.length > 0 && items[0]) {
+      updateUrlState({ claimId: items[0].claim_id }, true);
+    }
+  }, [urlState.claimId, items, updateUrlState]);
+
+  // Focus-safe J/K keyboard navigation across current page items
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.isComposing || event.keyCode === 229) {
+        return;
+      }
+      if (event.ctrlKey || event.metaKey || event.altKey) {
+        return;
+      }
+      if (
+        event.key !== "j" &&
+        event.key !== "J" &&
+        event.key !== "k" &&
+        event.key !== "K"
+      ) {
+        return;
+      }
+      if (isInteractiveKeyboardTarget(event.target, document.activeElement)) {
+        return;
+      }
+      if (items.length === 0) {
+        return;
+      }
+
+      const currentIndex = items.findIndex(
+        (item) => item.claim_id === urlState.claimId,
+      );
+      let nextIndex = 0;
+      if (event.key === "j" || event.key === "J") {
+        nextIndex =
+          currentIndex < 0 ? 0 : Math.min(items.length - 1, currentIndex + 1);
+      } else {
+        nextIndex = currentIndex < 0 ? 0 : Math.max(0, currentIndex - 1);
+      }
+      const nextItem = items[nextIndex];
+      if (nextItem && nextItem.claim_id !== urlState.claimId) {
+        event.preventDefault();
+        updateUrlState({ claimId: nextItem.claim_id });
+      }
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [items, urlState.claimId, updateUrlState]);
+
+  const selectedSummaryItem = useMemo(
+    () => items.find((item) => item.claim_id === urlState.claimId),
+    [items, urlState.claimId],
+  );
+
+  const detailQuery = useClaimDetail(urlState.claimId || undefined, client);
+  const overrideMutation = useOverrideClaimMutation(client);
+
+  const claimEmployeeId = useMemo(
+    () => resolveClaimEmployeeId(detailQuery.data, selectedSummaryItem),
+    [detailQuery.data, selectedSummaryItem],
+  );
+
+  const handleSelectClaim = useCallback(
+    (claimId: string) => {
+      updateUrlState({ claimId });
+    },
+    [updateUrlState],
+  );
+
+  const handleUpdateFilters = useCallback(
+    (patch: Partial<Omit<ReviewsUrlState, "claimId">>) => {
+      updateUrlState(patch);
+    },
+    [updateUrlState],
+  );
+
+  const handleSubmitOverride = useCallback(
+    async (params: {
+      claimId: string;
+      payload: ClaimOverrideRequest;
+      idempotencyKey: string;
+      ifMatch: string;
+    }) => {
+      await overrideMutation.mutateAsync(params);
+    },
+    [overrideMutation],
+  );
+
+  const handleSyncLatestDetail = useCallback(async () => {
+    await detailQuery.refetch({ throwOnError: true });
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["claims"] }),
+      queryClient.invalidateQueries({ queryKey: ["auditLogs"] }),
+    ]);
+  }, [detailQuery, queryClient]);
+
   return (
-    <section className="rounded-lg border border-slate-200 bg-white p-4 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <ClipboardCheck
-            className="h-4 w-4 text-[#1E3A8A]"
-            strokeWidth={1.75}
+    <div
+      data-testid="hitl-workbench-grid"
+      className="grid grid-cols-1 gap-4 lg:grid-cols-12"
+    >
+      {/* Left Column: Queue & Filters */}
+      <div className="min-w-0 lg:col-span-4 xl:col-span-3">
+        <ErrorBoundary panelTitle="复核队列">
+          <ReviewQueuePanel
+            urlState={urlState}
+            data={claimsQuery.data}
+            isPending={claimsQuery.isPending}
+            isFetching={claimsQuery.isFetching}
+            error={claimsQuery.error}
+            validClauseIds={validClauseIds}
+            onSelectClause={openClause}
+            onSelectClaim={handleSelectClaim}
+            onUpdateFilters={handleUpdateFilters}
+            onRefresh={() => {
+              void claimsQuery.refetch();
+            }}
           />
-          <h2 className="text-sm font-semibold text-slate-900">
-            待审单据只读快照 (/api/v1/claims)
-          </h2>
-        </div>
-        {claimsQuery.isSuccess ? (
-          <span className="font-mono-ag text-xs text-slate-600 tabular-nums">
-            待复核 {claimsQuery.data.pending_review_count} / 总计{" "}
-            {claimsQuery.data.total}
-          </span>
-        ) : null}
+        </ErrorBoundary>
       </div>
 
-      {claimsQuery.isError ? (
-        <ErrorBanner
-          error={claimsQuery.error}
-          onRetry={() => {
-            void claimsQuery.refetch();
-          }}
-        />
-      ) : claimsQuery.isPending ? (
-        <div className="h-32 rounded-md border border-slate-200 bg-slate-50 p-4 text-xs text-slate-500">
-          正在拉取待审队列…
-        </div>
-      ) : (
-        <DataTable
-          data={claimsQuery.data.items}
-          columns={columns}
-          getRowId={(row) => row.claim_id}
-          emptyMessage="当前无待复核单据。下一阶段 PR 将接入三栏分屏复核与 SoD 防抵赖特批面板。"
-        />
-      )}
-    </section>
+      {/* Middle Column: AI Audit Evidence Chain & SplitWindowChart */}
+      <div className="min-w-0 lg:col-span-8 xl:col-span-5">
+        <ErrorBoundary panelTitle="AI 审单证据链">
+          <ReviewEvidencePanel
+            selectedClaimId={urlState.claimId}
+            summaryItem={selectedSummaryItem}
+            detail={detailQuery.data}
+            isPending={detailQuery.isPending}
+            error={detailQuery.error}
+            validClauseIds={validClauseIds}
+            onSelectClause={openClause}
+            onRetry={() => {
+              void detailQuery.refetch();
+            }}
+          />
+        </ErrorBoundary>
+      </div>
+
+      {/* Right Column: SoD Guard, Override Form / Stamp, 409/412 Recovery */}
+      <div className="min-w-0 lg:col-span-12 xl:col-span-4">
+        <ErrorBoundary panelTitle="人工终审决策区">
+          <ReviewDecisionPanel
+            selectedClaimId={urlState.claimId}
+            detail={detailQuery.data}
+            claimEmployeeId={claimEmployeeId}
+            personaId={personaId}
+            validClauseIds={validClauseIds}
+            isSubmitting={
+              overrideMutation.isPending &&
+              overrideMutation.variables?.claimId === urlState.claimId
+            }
+            onSelectClause={openClause}
+            onSubmitOverride={handleSubmitOverride}
+            onSyncLatestDetail={handleSyncLatestDetail}
+          />
+        </ErrorBoundary>
+      </div>
+    </div>
   );
 }
 
 export function ReviewsPage() {
   return (
-    <div className="mx-auto max-w-6xl space-y-4">
+    <div className="mx-auto max-w-[1600px] space-y-4">
       <div>
         <h1 className="text-lg font-semibold tracking-tight text-slate-900">
           分屏复核工作台 (HITL Review Workbench)
         </h1>
         <p className="text-xs text-slate-500">
-          当前为 PR #5 路由骨架与只读队列联通视图；三栏证据链对照与 SoD
-          特批写接口将于后续 PR 交付。
+          三栏对照审查 AI 证据链、制度条款与 3 日拆单窗口，严格执行 SoD
+          职责分离、强 ETag 乐观锁与幂等终审留痕。
         </p>
       </div>
 
-      <ErrorBoundary panelTitle="待审单据只读快照">
-        <ReviewsQueuePreviewPanel />
-      </ErrorBoundary>
+      <ReviewsWorkbenchContent />
     </div>
   );
 }

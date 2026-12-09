@@ -31,8 +31,38 @@ __all__ = [
     "AuditDecisionLogEntry",
     "AuditLogRecord",
     "AuditLogger",
+    "BackdatedOverrideTimestampError",
+    "ClaimNotFoundForOverrideError",
     "HumanOverrideRecord",
+    "InvalidClaimStateForOverrideError",
+    "InvalidOverrideReasonError",
+    "OverrideAlreadyExistsError",
+    "SelfApprovalForbiddenError",
 ]
+
+
+class ClaimNotFoundForOverrideError(ValueError):
+    """目标报销单不存在，无法执行人工特批（映射 404 CLAIM_NOT_FOUND）。"""
+
+
+class InvalidClaimStateForOverrideError(ValueError):
+    """单据状态不允许人工特批（如 AUTO_PASS 或无告警，映射 409 INVALID_CLAIM_STATE_FOR_OVERRIDE）。"""
+
+
+class OverrideAlreadyExistsError(ValueError):
+    """守卫 ③：单据已存在人工终审记录，禁止重复覆盖（映射 409 OVERRIDE_ALREADY_EXISTS）。"""
+
+
+class SelfApprovalForbiddenError(ValueError):
+    """守卫 ④：提报员工与审批人一致，禁止自审自批（映射 403 SELF_APPROVAL_FORBIDDEN）。"""
+
+
+class InvalidOverrideReasonError(ValueError):
+    """特批理由不合法（< 4 非空白有效字符、含控制字符或纯数字/纯标点，映射 422 INVALID_OVERRIDE_REASON）。"""
+
+
+class BackdatedOverrideTimestampError(ValueError):
+    """守卫 ②：审批时间早于系统初审时间，禁止倒签（映射 422 BACKDATED_OVERRIDE_TIMESTAMP）。"""
 
 AuditLogRecord = Annotated[
     AuditDecisionLogEntry | HumanOverrideRecord,
@@ -40,13 +70,27 @@ AuditLogRecord = Annotated[
 ]
 _AUDIT_LOG_ADAPTER: TypeAdapter[AuditLogRecord] = TypeAdapter(AuditLogRecord)
 
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+
+
+def _get_path_lock(path: Path) -> threading.RLock:
+    """按规范化绝对路径获取进程内共享的 RLock，防止跨实例并发写同一 JSONL 文件。"""
+    key = os.path.normcase(str(path.resolve()))
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
 
 class AuditLogger:
     """线程安全、追加写入（Append-only）JSONL 审计日志记录器"""
 
     def __init__(self, log_path: Path | str) -> None:
         self._log_path = Path(log_path)
-        self._lock = threading.RLock()
+        self._lock = _get_path_lock(self._log_path)
 
     @property
     def log_path(self) -> Path:
@@ -153,14 +197,14 @@ class AuditLogger:
            并将历史已记录违规条款合并固化至 original_policy_refs
         """
         if audit_result.status != "NEEDS_HUMAN_REVIEW":
-            raise ValueError(
+            raise InvalidClaimStateForOverrideError(
                 "仅允许对 NEEDS_HUMAN_REVIEW 状态的单据执行人工特批留痕，"
                 f"当前单据 {audit_result.claim_id} 状态为: {audit_result.status}"
             )
 
         # 守卫 ①：严禁伪造空告警列表洗白条款快照
         if not audit_result.alerts:
-            raise ValueError(
+            raise InvalidClaimStateForOverrideError(
                 f"拒绝空告警伪造特批：单据 {audit_result.claim_id} 处于 NEEDS_HUMAN_REVIEW 状态但 alerts 为空"
             )
 
@@ -175,7 +219,7 @@ class AuditLogger:
             # 守卫 ③：严禁对已有人工终审结论的单据重复覆盖
             for prior in prior_entries:
                 if prior.event_type == "HUMAN_OVERRIDE":
-                    raise ValueError(
+                    raise OverrideAlreadyExistsError(
                         f"单据 {audit_result.claim_id} 已存在人工终审记录"
                         f"（decision={prior.decision}），严禁重复特批覆盖终态"
                     )
@@ -184,17 +228,18 @@ class AuditLogger:
                 e for e in prior_entries if isinstance(e, AuditDecisionLogEntry)
             ]
 
-            # 守卫 ④：严禁提报员工自审自批，并合并历史已落盘真实告警条款防篡改洗白
+            # 守卫 ④：严禁提报员工自审自批（去首尾空白 + 大小写不敏感），并合并历史已落盘真实告警条款防篡改洗白
             clean_approver = (
                 approver_id.strip() if isinstance(approver_id, str) else ""
             )
+            approver_folded = clean_approver.casefold()
             for dec_entry in prior_decisions:
                 if (
                     dec_entry.employee_id is not None
-                    and clean_approver
-                    and dec_entry.employee_id.strip().lower() == clean_approver.lower()
+                    and approver_folded
+                    and dec_entry.employee_id.strip().casefold() == approver_folded
                 ):
-                    raise ValueError(
+                    raise SelfApprovalForbiddenError(
                         f"严禁自审自批：审批人 {clean_approver} 与单据 {audit_result.claim_id} 提报员工一致"
                     )
 
@@ -223,7 +268,7 @@ class AuditLogger:
 
             # 守卫 ②：严禁审批时间早于系统初审时间（禁倒签）
             if record.decided_at < processed_utc:
-                raise ValueError(
+                raise BackdatedOverrideTimestampError(
                     f"严禁审批时间倒签：decided_at ({record.decided_at.isoformat()}) "
                     f"早于系统初审时间 processed_at ({processed_utc.isoformat()})"
                 )

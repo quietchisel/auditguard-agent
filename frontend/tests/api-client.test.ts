@@ -3,7 +3,9 @@ import {
   ApiError,
   AUDIT_SUBMIT_TIMEOUT_MS,
   type ClaimAuditResponse,
+  type ClaimOverrideResponse,
   createApiClient,
+  formatStrongIfMatch,
   parseBackendErrorResponse,
   shouldRetryApiError,
 } from "../src/api/client.ts";
@@ -495,5 +497,130 @@ describe("auditClaim client contract", () => {
       code: "REQUEST_TIMEOUT",
       isConnectionFailure: true,
     });
+  });
+});
+
+describe("overrideClaim client contract", () => {
+  it("normalizes strong If-Match ETag for both quoted and unquoted values", () => {
+    expect(formatStrongIfMatch("evt_123")).toBe('"evt_123"');
+    expect(formatStrongIfMatch('"evt_123"')).toBe('"evt_123"');
+    expect(formatStrongIfMatch("  evt_abc  ")).toBe('"evt_abc"');
+  });
+
+  it("sends POST /api/v1/claims/{claim_id}/override with Idempotency-Key and strong If-Match", async () => {
+    let capturedUrl = "";
+    let capturedMethod = "";
+    let capturedIdem: string | null = null;
+    let capturedIfMatch: string | null = null;
+
+    const mockOverrideResponse: ClaimOverrideResponse = {
+      claim_id: "CLM/2026#01",
+      effective_status: "OVERRIDDEN_APPROVED",
+      etag: "evt_override_01",
+      idempotency_replayed: false,
+      override_record: {
+        event_id: "evt_override_01",
+        event_type: "HUMAN_OVERRIDE",
+        claim_id: "CLM/2026#01",
+        original_status: "NEEDS_HUMAN_REVIEW",
+        original_policy_refs: ["POL-3.1"],
+        decision: "APPROVE",
+        approver_id: "FIN-AUDITOR-01",
+        override_reason: "已核验发票与总监审批单，特批放行",
+        decided_at: "2026-03-16T08:00:00Z",
+        logged_at: "2026-03-16T08:00:01Z",
+      },
+    };
+
+    const customFetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (input instanceof Request) {
+        capturedUrl = input.url;
+        capturedMethod = input.method;
+        capturedIdem = input.headers.get("Idempotency-Key");
+        capturedIfMatch = input.headers.get("If-Match");
+      }
+      return new Response(JSON.stringify(mockOverrideResponse), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof globalThis.fetch;
+
+    const client = createApiClient({
+      baseUrl: "http://127.0.0.1:8000",
+      fetch: customFetch,
+    });
+
+    const res = await client.overrideClaim(
+      "CLM/2026#01",
+      {
+        approver_id: "FIN-AUDITOR-01",
+        decision: "APPROVE",
+        override_reason: "已核验发票与总监审批单，特批放行",
+      },
+      {
+        idempotencyKey: "idem-ovr-001",
+        ifMatch: "evt_audit_001",
+      },
+    );
+
+    expect(res.effective_status).toBe("OVERRIDDEN_APPROVED");
+    expect(capturedMethod).toBe("POST");
+    expect(capturedUrl).toBe(
+      "http://127.0.0.1:8000/api/v1/claims/CLM%2F2026%2301/override",
+    );
+    expect(capturedIdem).toBe("idem-ovr-001");
+    expect(capturedIfMatch).toBe('"evt_audit_001"');
+  });
+
+  it("preserves status, code, and retryable on 403/404/409/412/422 override errors", async () => {
+    const errorCases = [
+      { status: 403, code: "SELF_APPROVAL_FORBIDDEN", retryable: false },
+      { status: 404, code: "CLAIM_NOT_FOUND", retryable: false },
+      { status: 409, code: "OVERRIDE_ALREADY_EXISTS", retryable: false },
+      { status: 412, code: "PRECONDITION_FAILED", retryable: false },
+      { status: 422, code: "INVALID_OVERRIDE_REASON", retryable: false },
+    ];
+
+    for (const c of errorCases) {
+      const customFetch = vi.fn(async () => {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: c.code,
+              message: `Error ${c.code}`,
+              request_id: `req-${c.status}`,
+              details: {},
+              retryable: c.retryable,
+            },
+          }),
+          {
+            status: c.status,
+            headers: { "Content-Type": "application/json" },
+          },
+        );
+      }) as unknown as typeof globalThis.fetch;
+
+      const client = createApiClient({
+        baseUrl: "http://127.0.0.1:8000",
+        fetch: customFetch,
+      });
+
+      await expect(
+        client.overrideClaim(
+          "CLM-1",
+          {
+            approver_id: "FIN-AUDITOR-01",
+            decision: "APPROVE",
+            override_reason: "有效审批理由说明",
+          },
+          { idempotencyKey: "idem-1", ifMatch: '"evt-1"' },
+        ),
+      ).rejects.toMatchObject({
+        name: "ApiError",
+        status: c.status,
+        code: c.code,
+        retryable: c.retryable,
+      });
+    }
   });
 });

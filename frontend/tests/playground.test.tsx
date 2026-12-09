@@ -208,6 +208,33 @@ function createSandboxClient(
       total: 0,
       pending_review_count: 0,
     })),
+    getClaim: vi.fn(async (claimId) => ({
+      claim_id: claimId,
+      effective_status: "NEEDS_HUMAN_REVIEW" as const,
+      etag: "evt-stub-1",
+      has_infra_llm_error: false,
+      has_system_fallback: false,
+      audit_events: [],
+      related_claims_detail: [],
+    })),
+    overrideClaim: vi.fn(async (claimId, payload) => ({
+      claim_id: claimId,
+      effective_status:
+        payload.decision === "APPROVE"
+          ? ("OVERRIDDEN_APPROVED" as const)
+          : ("OVERRIDDEN_REJECTED" as const),
+      etag: "evt-stub-override",
+      idempotency_replayed: false,
+      override_record: {
+        event_type: "HUMAN_OVERRIDE" as const,
+        claim_id: claimId,
+        original_status: "NEEDS_HUMAN_REVIEW" as const,
+        original_policy_refs: [],
+        decision: payload.decision,
+        approver_id: payload.approver_id,
+        override_reason: payload.override_reason,
+      },
+    })),
     auditClaim: defaultAuditClaim,
     auditClaimStream: defaultAuditClaimStream,
     ...overrides,

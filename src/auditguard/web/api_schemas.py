@@ -13,6 +13,7 @@ AuditGuard M2 只读 BFF 强类型契约（Pydantic v2）
 
 from __future__ import annotations
 
+import unicodedata
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, Any, Literal
@@ -26,7 +27,7 @@ from pydantic import (
     field_validator,
 )
 
-from auditguard.audit_log import HumanOverrideRecord
+from auditguard.audit_log import HumanOverrideRecord, InvalidOverrideReasonError
 from auditguard.schemas import LLMUsage
 
 __all__ = [
@@ -40,11 +41,15 @@ __all__ = [
     "ClaimAuditResponse",
     "ClaimDetailResponse",
     "ClaimListResponse",
+    "ClaimOverrideRequest",
+    "ClaimOverrideResponse",
     "ClaimSummaryItem",
     "EffectiveStatus",
     "ErrorEnvelope",
     "ErrorResponse",
     "MoneyStr",
+    "OverrideDecision",
+    "OverrideEffectiveStatus",
     "PolicyClauseResponse",
     "PolicyClauseSummary",
     "PolicyResponse",
@@ -362,48 +367,6 @@ class AuditLogListResponse(BaseModel):
     page_size: int = Field(..., ge=1, le=100)
 
 
-class ClaimDetailResponse(ClaimSnapshotView):
-    """单据全貌：聚合状态 + 初审轨迹 + 特批记录 + 事件时间线。"""
-
-    claim_id: str
-    effective_status: EffectiveStatus
-    has_system_fallback: bool
-    has_infra_llm_error: bool
-    etag: str
-    trace: AuditTraceView | None = None
-    override_record: HumanOverrideRecord | None = None
-    audit_events: tuple[AuditEventItem, ...] = ()
-
-
-# ──────────────────────────────────────────────
-# 同步单笔审单（POST /api/v1/claims/audit）
-# ──────────────────────────────────────────────
-
-AuditMode = Literal["mock", "live"]
-HistorySource = Literal["db_auto", "client_supplied", "none"]
-StepCode = Literal[
-    "RULE_0",
-    "DETERMINISTIC_RULES",
-    "RULE_C_LLM",
-    "AUDIT_LOG_FSYNC",
-]
-StepStatus = Literal["RUNNING", "PASSED", "ALERT", "SHORT_CIRCUITED"]
-
-
-class StepTimingItem(BaseModel):
-    """四步流水线单步状态与耗时（与 AuditStepEvent 字段语义完全一致）。"""
-
-    model_config = _FROZEN_CONFIG
-
-    step_index: int = Field(..., ge=1, le=4)
-    step_code: StepCode
-    status: StepStatus
-    latency_ms: float | None = Field(default=None, ge=0.0)
-    alerts_count: int | None = Field(default=None, ge=0)
-    llm_called: bool | None = None
-    summary: str = ""
-
-
 class RelatedClaimDetail(BaseModel):
     """3 日拆单滑动窗口关联单据明细（金额严格为 Decimal 定点字符串，严禁 float）。"""
 
@@ -438,6 +401,115 @@ class RelatedClaimDetail(BaseModel):
                 raise ValueError("amount 必须为合法定点金额字符串") from None
             return _serialize_money(parsed)
         raise ValueError("amount 必须为 Decimal 或定点金额字符串")
+
+
+class ClaimDetailResponse(ClaimSnapshotView):
+    """单据全貌：聚合状态 + 初审轨迹 + 特批记录 + 关联拆单明细 + 事件时间线。"""
+
+    claim_id: str
+    effective_status: EffectiveStatus
+    has_system_fallback: bool
+    has_infra_llm_error: bool
+    etag: str
+    trace: AuditTraceView | None = None
+    override_record: HumanOverrideRecord | None = None
+    related_claims_detail: list[RelatedClaimDetail] = Field(default_factory=list)
+    audit_events: tuple[AuditEventItem, ...] = ()
+
+
+# ──────────────────────────────────────────────
+# 人工特批 / 确认退单（POST /api/v1/claims/{claim_id}/override）
+# ──────────────────────────────────────────────
+
+OverrideDecision = Literal["APPROVE", "REJECT"]
+OverrideEffectiveStatus = Literal["OVERRIDDEN_APPROVED", "OVERRIDDEN_REJECTED"]
+
+
+class ClaimOverrideRequest(BaseModel):
+    """人工特批 / 确认退单请求体（严格 extra='forbid'，禁止前端传入 decided_at / logged_at）。"""
+
+    model_config = _FROZEN_CONFIG
+
+    approver_id: str = Field(..., min_length=1, description="人工审批人唯一标识")
+    decision: OverrideDecision = Field(
+        ..., description="人工终审决策：APPROVE(特批放行) / REJECT(确认退单)"
+    )
+    override_reason: str = Field(
+        ...,
+        min_length=4,
+        description="特批放行或确认退单的实质理由（至少 4 个非空白有效字符，禁控制字符、纯数字或纯标点）",
+    )
+
+    @field_validator("approver_id", mode="before")
+    @classmethod
+    def _validate_approver_id(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError("approver_id 必须为字符串")  # noqa: TRY004
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("approver_id 不得包含控制字符")
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("approver_id 不能为空白字符串")
+        return stripped
+
+    @field_validator("override_reason", mode="before")
+    @classmethod
+    def _validate_override_reason(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise InvalidOverrideReasonError("override_reason 必须为字符串")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise InvalidOverrideReasonError("override_reason 不得包含控制字符")
+        stripped = value.strip()
+        if sum(1 for ch in stripped if not ch.isspace()) < 4:
+            raise InvalidOverrideReasonError(
+                "override_reason 至少需要 4 个非空白有效字符"
+            )
+        if not any(unicodedata.category(ch).startswith("L") for ch in stripped):
+            raise InvalidOverrideReasonError(
+                "override_reason 必须包含实质文字说明，拒绝纯数字或纯标点符号"
+            )
+        return stripped
+
+
+class ClaimOverrideResponse(BaseModel):
+    """人工特批 / 确认退单响应体。"""
+
+    model_config = _FROZEN_CONFIG
+
+    claim_id: str
+    effective_status: OverrideEffectiveStatus
+    etag: str
+    idempotency_replayed: bool = False
+    override_record: HumanOverrideRecord
+
+
+# ──────────────────────────────────────────────
+# 同步单笔审单（POST /api/v1/claims/audit）
+# ──────────────────────────────────────────────
+
+AuditMode = Literal["mock", "live"]
+HistorySource = Literal["db_auto", "client_supplied", "none"]
+StepCode = Literal[
+    "RULE_0",
+    "DETERMINISTIC_RULES",
+    "RULE_C_LLM",
+    "AUDIT_LOG_FSYNC",
+]
+StepStatus = Literal["RUNNING", "PASSED", "ALERT", "SHORT_CIRCUITED"]
+
+
+class StepTimingItem(BaseModel):
+    """四步流水线单步状态与耗时（与 AuditStepEvent 字段语义完全一致）。"""
+
+    model_config = _FROZEN_CONFIG
+
+    step_index: int = Field(..., ge=1, le=4)
+    step_code: StepCode
+    status: StepStatus
+    latency_ms: float | None = Field(default=None, ge=0.0)
+    alerts_count: int | None = Field(default=None, ge=0)
+    llm_called: bool | None = None
+    summary: str = ""
 
 
 class ClaimAuditRequest(BaseModel):
