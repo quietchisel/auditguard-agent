@@ -258,15 +258,28 @@ export function AuditInputPanel({
                 <label htmlFor="field-category" className={LABEL_CLASS}>
                   费用类别 (category)
                 </label>
-                <input
+                <select
                   id="field-category"
-                  type="text"
                   value={formState.category}
                   onChange={(e) =>
                     onFormFieldChange("category", e.target.value)
                   }
                   className={INPUT_CLASS}
-                />
+                >
+                  <option value="lodging">差旅住宿 (lodging)</option>
+                  <option value="transport">差旅交通 (transport)</option>
+                  <option value="meal">业务招待/餐饮 (meal)</option>
+                  <option value="other">其他费用 (other)</option>
+                  {formState.category !== "lodging" &&
+                  formState.category !== "transport" &&
+                  formState.category !== "meal" &&
+                  formState.category !== "other" &&
+                  formState.category !== "" ? (
+                    <option value={formState.category}>
+                      {formState.category}
+                    </option>
+                  ) : null}
+                </select>
               </div>
 
               <div>
@@ -423,9 +436,9 @@ export function AuditInputPanel({
                     <div
                       key={row.id}
                       data-testid={`history-row-${idx}`}
-                      className="grid grid-cols-1 gap-2 rounded-md border border-slate-200 bg-white p-2.5 sm:grid-cols-12 sm:items-end"
+                      className="grid grid-cols-1 gap-2 rounded-md border border-slate-200 bg-white p-2.5 sm:grid-cols-6 sm:items-end"
                     >
-                      <div className="sm:col-span-2">
+                      <div className="min-w-0 sm:col-span-2">
                         <label
                           htmlFor={`hist-id-${row.id}`}
                           className="block text-[10px] text-slate-500"
@@ -446,7 +459,7 @@ export function AuditInputPanel({
                           className={cn(INPUT_CLASS, "font-mono-ag py-1")}
                         />
                       </div>
-                      <div className="sm:col-span-2">
+                      <div className="min-w-0 sm:col-span-2">
                         <label
                           htmlFor={`hist-date-${row.id}`}
                           className="block text-[10px] text-slate-500"
@@ -470,7 +483,27 @@ export function AuditInputPanel({
                           )}
                         />
                       </div>
-                      <div className="sm:col-span-3">
+                      <div className="min-w-0 sm:col-span-2">
+                        <label
+                          htmlFor={`hist-amount-${row.id}`}
+                          className="block text-[10px] text-slate-500"
+                        >
+                          金额
+                        </label>
+                        <input
+                          id={`hist-amount-${row.id}`}
+                          type="text"
+                          value={row.amount}
+                          onChange={(e) =>
+                            onUpdateHistoryRow(row.id, "amount", e.target.value)
+                          }
+                          className={cn(
+                            INPUT_CLASS,
+                            "font-mono-ag tabular-nums py-1",
+                          )}
+                        />
+                      </div>
+                      <div className="min-w-0 sm:col-span-2">
                         <label
                           htmlFor={`hist-merchant-${row.id}`}
                           className="block text-[10px] text-slate-500"
@@ -491,27 +524,7 @@ export function AuditInputPanel({
                           className={cn(INPUT_CLASS, "py-1")}
                         />
                       </div>
-                      <div className="sm:col-span-2">
-                        <label
-                          htmlFor={`hist-amount-${row.id}`}
-                          className="block text-[10px] text-slate-500"
-                        >
-                          金额
-                        </label>
-                        <input
-                          id={`hist-amount-${row.id}`}
-                          type="text"
-                          value={row.amount}
-                          onChange={(e) =>
-                            onUpdateHistoryRow(row.id, "amount", e.target.value)
-                          }
-                          className={cn(
-                            INPUT_CLASS,
-                            "font-mono-ag tabular-nums py-1",
-                          )}
-                        />
-                      </div>
-                      <div className="sm:col-span-2">
+                      <div className="min-w-0 sm:col-span-3">
                         <label
                           htmlFor={`hist-reason-${row.id}`}
                           className="block text-[10px] text-slate-500"

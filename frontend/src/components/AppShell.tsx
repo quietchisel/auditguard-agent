@@ -9,7 +9,7 @@ import {
   Shield,
   UserCircle2,
 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { NavLink, Outlet } from "react-router";
 import { type BffConnectionState, useClaims } from "../api/queries.ts";
 import {
@@ -69,8 +69,34 @@ const CONNECTION_META: Record<
   },
 };
 
+const DESKTOP_SIDEBAR_BREAKPOINT_PX = 1024;
+
+function isCompactViewport(): boolean {
+  if (typeof window === "undefined") {
+    return false;
+  }
+  return window.innerWidth < DESKTOP_SIDEBAR_BREAKPOINT_PX;
+}
+
 export function AppShell() {
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() =>
+    isCompactViewport(),
+  );
+  const prevCompactRef = useRef<boolean>(isCompactViewport());
+
+  useEffect(() => {
+    const handleResize = (): void => {
+      const nextCompact = isCompactViewport();
+      if (nextCompact !== prevCompactRef.current) {
+        prevCompactRef.current = nextCompact;
+        setSidebarCollapsed(nextCompact);
+      }
+    };
+    window.addEventListener("resize", handleResize);
+    return () => {
+      window.removeEventListener("resize", handleResize);
+    };
+  }, []);
   const {
     client,
     personaId,
@@ -249,11 +275,11 @@ export function AppShell() {
 
       {/* Right Main Column */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Top Global Context Bar (48px) */}
-        <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-white px-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <div className="flex items-center gap-2 rounded-md border border-slate-200 bg-[#F8FAFC] px-2.5 py-1 text-xs">
-              <span className="text-slate-500">制度版本</span>
+        {/* Top Global Context Bar */}
+        <header className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-slate-200 bg-white px-4 py-1.5">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <div className="flex items-center gap-2 rounded-md border border-slate-200 bg-[#F8FAFC] px-2.5 py-1 text-xs whitespace-nowrap">
+              <span className="hidden xl:inline text-slate-500">制度版本</span>
               <span
                 data-testid="topbar-policy-version"
                 className="font-mono-ag font-semibold text-slate-900"
@@ -274,14 +300,14 @@ export function AppShell() {
               role="status"
               aria-label="运行模式状态（只读）"
               data-testid="topbar-mode-indicator"
-              className="inline-flex items-center rounded-md border border-slate-200 bg-[#F1F5F9] p-0.5 text-xs select-none"
+              className="inline-flex shrink-0 items-center rounded-md border border-slate-200 bg-[#F1F5F9] p-0.5 text-xs whitespace-nowrap select-none"
             >
               <span
                 data-testid="topbar-mode-mock"
                 data-active={String(activeMode === "mock")}
                 title="只读模式状态：当前默认离线确定性仿真引擎"
                 className={cn(
-                  "rounded px-2 py-0.5 font-medium",
+                  "rounded px-2 py-0.5 font-medium whitespace-nowrap",
                   activeMode === "mock"
                     ? "bg-white text-[#1E3A8A] shadow-2xs"
                     : "text-slate-500",
@@ -300,7 +326,7 @@ export function AppShell() {
                     : "未检测到服务端 API Key，已启用零消耗确定性仿真引擎"
                 }
                 className={cn(
-                  "rounded px-2 py-0.5 font-medium",
+                  "rounded px-2 py-0.5 font-medium whitespace-nowrap",
                   !liveAvailable
                     ? "cursor-not-allowed text-slate-400"
                     : activeMode === "live"
@@ -314,16 +340,17 @@ export function AppShell() {
           </div>
 
           {/* Demo Identity Switcher + Permanent Unauthenticated Badge */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
             <span
               data-testid="auth-mode-badge"
               className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 whitespace-nowrap"
             >
-              演示身份 · 未接入认证
+              演示身份
+              <span className="hidden xl:inline"> · 未接入认证</span>
             </span>
-            <label className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700">
+            <label className="inline-flex min-w-0 items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700">
               <UserCircle2
-                className="h-3.5 w-3.5 text-slate-500"
+                className="h-3.5 w-3.5 shrink-0 text-slate-500"
                 strokeWidth={1.75}
                 aria-hidden="true"
               />
@@ -332,7 +359,7 @@ export function AppShell() {
                 aria-label="当前演示审批人身份"
                 value={personaId}
                 onChange={(e) => setPersonaId(e.target.value as DemoPersonaId)}
-                className="font-mono-ag bg-transparent text-xs font-medium text-slate-900 focus:outline-none"
+                className="font-mono-ag max-w-[200px] truncate bg-transparent text-xs font-medium text-slate-900 focus:outline-none sm:max-w-[260px]"
               >
                 {DEMO_PERSONAS.map((persona) => (
                   <option key={persona.id} value={persona.id}>
@@ -345,7 +372,7 @@ export function AppShell() {
         </header>
 
         {/* Main Scrollable Viewport */}
-        <main className="flex-1 overflow-y-auto p-4">
+        <main className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4">
           <Outlet />
         </main>
       </div>

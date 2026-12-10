@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   ApiError,
   type AuditGuardApiClient,
+  type ClaimAuditRequest,
   type ClaimAuditResponse,
   type PolicyResponse,
   type SystemPresetsResponse,
@@ -891,5 +892,71 @@ describe("Audit Sandbox v1 (PlaygroundPage)", () => {
         .getByTestId("audit-result-panel")
         .querySelector('[data-status="AUTO_PASS"]'),
     ).toBeNull();
+  });
+
+  it("defaults sandbox form category to valid backend enum 'lodging' and formats float latency_ms to 2 decimals (D1, D3)", async () => {
+    const auditClaim = vi.fn(async (_body: ClaimAuditRequest) =>
+      makeAuditResponse({
+        trace: {
+          ...makeAuditResponse().trace,
+          latency_ms: 2.9475000010279473,
+        },
+      }),
+    );
+    const client = createSandboxClient({ auditClaim });
+    renderPlayground(client);
+
+    const categoryField = screen.getByLabelText(
+      "费用类别 (category)",
+    ) as HTMLSelectElement;
+    expect(categoryField.value).toBe("lodging");
+
+    fireEvent.click(screen.getByTestId("submit-audit-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("result-latency")).toHaveTextContent("2.95 ms");
+    });
+
+    expect(auditClaim).toHaveBeenCalledTimes(1);
+    const submittedBody = auditClaim.mock.calls[0]?.[0];
+    expect(submittedBody?.raw_claim.category).toBe("lodging");
+  });
+
+  it("invalidates claims cache when SSE stream disconnects unexpectedly before complete frame (D16)", async () => {
+    const getClaims = vi.fn(async () => ({
+      items: [],
+      page: 1,
+      page_size: 1,
+      total: 0,
+      pending_review_count: 1,
+    }));
+    const auditClaimStream = vi.fn(async () => {
+      throw new ApiError({
+        kind: "network",
+        status: null,
+        code: "SSE_STREAM_EOF",
+        message: "SSE 连接在完成帧前意外断开",
+        requestId: null,
+        details: {},
+        retryable: true,
+      });
+    });
+
+    const client = createSandboxClient({ getClaims, auditClaimStream });
+    renderPlayground(client);
+
+    await waitFor(() => {
+      expect(getClaims.mock.calls.length).toBeGreaterThanOrEqual(1);
+    });
+    const callsBeforeSubmit = getClaims.mock.calls.length;
+
+    fireEvent.click(screen.getByTestId("submit-audit-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("unknown-outcome-banner")).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(getClaims.mock.calls.length).toBeGreaterThan(callsBeforeSubmit);
+    });
   });
 });

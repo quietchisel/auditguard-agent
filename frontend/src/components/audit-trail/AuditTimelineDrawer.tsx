@@ -2,6 +2,8 @@ import { Clock, Cpu, Lock, ShieldCheck, UserCheck, X } from "lucide-react";
 import { useEffect, useMemo } from "react";
 import type { AuditEventItem, AuditGuardApiClient } from "../../api/client.ts";
 import { useClaimAuditTimeline } from "../../api/queries.ts";
+import { formatLatencyMs } from "../../lib/formatLatency.ts";
+import { formatCurrency } from "../../lib/money.ts";
 import { sanitizeDisplay } from "../../lib/sanitizeDisplay.ts";
 import { ErrorBanner } from "../ErrorBanner.tsx";
 import { PolicyChip } from "../PolicyChip.tsx";
@@ -118,10 +120,11 @@ function TimelineDecisionCard({
         </div>
         <div className="min-w-0">
           <dt className="text-[11px] text-slate-500">审核耗时 (latency_ms)</dt>
-          <dd className="font-mono-ag tabular-nums text-slate-800">
-            {typeof event.latency_ms === "number"
-              ? `${event.latency_ms} ms`
-              : "—"}
+          <dd
+            data-testid="timeline-latency"
+            className="font-mono-ag tabular-nums text-slate-800"
+          >
+            {formatLatencyMs(event.latency_ms)}
           </dd>
         </div>
       </dl>
@@ -164,8 +167,11 @@ function TimelineDecisionCard({
                       onSelect={onSelectClause}
                     />
                   </div>
-                  <span className="font-mono-ag tabular-nums text-[11px] font-semibold text-amber-900">
-                    超标差额: ¥{sanitizeDisplay(alert.amount_diff)}
+                  <span
+                    data-testid="timeline-alert-amount-diff"
+                    className="font-mono-ag tabular-nums text-[11px] font-semibold text-amber-900"
+                  >
+                    超标差额: {formatCurrency(alert.amount_diff)}
                   </span>
                 </div>
                 <p className="min-w-0 max-w-full break-all [overflow-wrap:anywhere] text-slate-800">

@@ -196,7 +196,7 @@ export function EvalErrorDrilldownTable({
         accessorKey: "description",
         header: "摘要说明",
         cell: ({ row }) => (
-          <span className="block max-w-xs truncate text-xs text-slate-600">
+          <span className="block min-w-[180px] max-w-xs whitespace-normal break-words [overflow-wrap:anywhere] text-xs text-slate-600">
             {sanitizeDisplay(row.original.description)}
           </span>
         ),
@@ -274,7 +274,7 @@ export function EvalErrorDrilldownTable({
       </div>
 
       {/* TanStack Table */}
-      <div className="overflow-auto rounded-md border border-slate-200 max-h-[460px]">
+      <div className="min-w-0 max-w-full overflow-x-auto overflow-y-auto rounded-md border border-slate-200 max-h-[460px]">
         <table
           data-testid="eval-drilldown-table"
           className="w-full border-collapse text-left text-[13px] leading-[18px]"
@@ -331,7 +331,12 @@ export function EvalErrorDrilldownTable({
                       {row.getVisibleCells().map((cell) => (
                         <td
                           key={cell.id}
-                          className="px-3 py-2 align-middle whitespace-nowrap"
+                          className={cn(
+                            "px-3 py-2 align-middle",
+                            cell.column.id === "description"
+                              ? "whitespace-normal"
+                              : "whitespace-nowrap",
+                          )}
                         >
                           {flexRender(
                             cell.column.columnDef.cell,

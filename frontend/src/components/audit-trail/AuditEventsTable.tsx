@@ -94,7 +94,7 @@ export function AuditEventsTable({
         id: "claim_id",
         header: "单号 (claim_id)",
         cell: ({ row }) => (
-          <div className="min-w-0 max-w-[180px] break-all font-mono-ag text-xs font-medium text-slate-900">
+          <div className="whitespace-nowrap font-mono-ag text-xs font-medium text-slate-900">
             {sanitizeDisplay(row.original.claim_id)}
           </div>
         ),
@@ -103,7 +103,7 @@ export function AuditEventsTable({
         id: "employee_id",
         header: "员工",
         cell: ({ row }) => (
-          <div className="min-w-0 max-w-[140px] break-all font-mono-ag text-xs text-slate-700">
+          <div className="whitespace-nowrap font-mono-ag text-xs text-slate-700">
             {row.original.employee_id
               ? sanitizeDisplay(row.original.employee_id)
               : "—"}
@@ -114,7 +114,7 @@ export function AuditEventsTable({
         id: "approver_id",
         header: "审批人",
         cell: ({ row }) => (
-          <div className="min-w-0 max-w-[150px] break-all font-mono-ag text-xs text-slate-700">
+          <div className="whitespace-nowrap font-mono-ag text-xs text-slate-700">
             {row.original.approver_id
               ? sanitizeDisplay(row.original.approver_id)
               : "—"}

@@ -1007,4 +1007,32 @@ describe("ReviewsPage 3-column HITL Workbench", () => {
     expect(screen.getByTestId("conflict-412-banner")).toBeInTheDocument();
     expect(screen.getByTestId("submit-override-btn")).toBeDisabled();
   });
+
+  it("formats 17-digit float latency_ms to 2 decimal places in evidence panel (D3)", async () => {
+    const baseTrace = CLAIM_A_DETAIL.trace;
+    if (!baseTrace) {
+      throw new Error("Expected CLAIM_A_DETAIL.trace to be defined");
+    }
+    const floatDetail = {
+      ...CLAIM_A_DETAIL,
+      trace: {
+        ...baseTrace,
+        latency_ms: 2.9475000010279473,
+      },
+    };
+    const client = createReviewsClient({
+      getClaim: vi.fn(async () => floatDetail),
+    });
+
+    renderReviews(client, "/reviews?claimId=CLM-REV-001");
+
+    await waitFor(() => {
+      expect(screen.getByTestId("evidence-trace-summary")).toHaveTextContent(
+        "2.95 ms",
+      );
+    });
+    expect(
+      screen.getByTestId("evidence-trace-summary").textContent,
+    ).not.toContain("2.9475000010279473");
+  });
 });

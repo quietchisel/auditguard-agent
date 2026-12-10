@@ -15,6 +15,7 @@ import {
 import { useState } from "react";
 import { type ClaimAuditResponse, isApiError } from "../../api/client.ts";
 import type { PipelineStepView } from "../../api/sse.ts";
+import { formatLatencyMs } from "../../lib/formatLatency.ts";
 import { formatCurrency } from "../../lib/money.ts";
 import { sanitizeDisplay } from "../../lib/sanitizeDisplay.ts";
 import { ErrorBanner } from "../ErrorBanner.tsx";
@@ -302,7 +303,7 @@ export function AuditResultPanel({
                     data-testid="result-latency"
                     className="font-mono-ag tabular-nums text-slate-900"
                   >
-                    {result.trace.latency_ms} ms
+                    {formatLatencyMs(result.trace.latency_ms)}
                   </strong>
                 </span>
 
