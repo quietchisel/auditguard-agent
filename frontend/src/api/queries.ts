@@ -15,6 +15,13 @@ import {
   type ClaimOverrideRequest,
   type ClaimOverrideResponse,
   type ClaimsQueryParams,
+  type EvalReportDocument,
+  type EvalReportListResponse,
+  type EvalRunCreateRequest,
+  type EvalRunDetailResponse,
+  type EvalRunListResponse,
+  type EvalRunResumeRequest,
+  type EvalRunsQueryParams,
   type PolicyClauseResponse,
   type PolicyResponse,
   type SystemPresetsResponse,
@@ -37,6 +44,11 @@ export const queryKeys = {
   claimDetail: (claimId: string) => ["claimDetail", claimId] as const,
   auditLogs: (params?: Record<string, unknown>) =>
     ["auditLogs", params ?? {}] as const,
+  evalReports: () => ["evals", "reports"] as const,
+  evalReport: (reportId: string) => ["evals", "reports", reportId] as const,
+  evalRuns: (params?: EvalRunsQueryParams) =>
+    ["evals", "runs", params ?? {}] as const,
+  evalRun: (jobId: string) => ["evals", "runs", jobId] as const,
 };
 
 /**
@@ -232,6 +244,107 @@ export function useAuditClaim(
       if (data.queued_for_review) {
         void queryClient.invalidateQueries({ queryKey: ["claims"] });
       }
+    },
+  });
+}
+
+export function useEvalReports(
+  client: AuditGuardApiClient = apiClient,
+): UseQueryResult<EvalReportListResponse> {
+  return useQuery({
+    queryKey: queryKeys.evalReports(),
+    queryFn: ({ signal }) => client.getEvalReports(signal),
+    retry: (failureCount, error) => defaultQueryRetry(failureCount, error),
+  });
+}
+
+export function useEvalReport(
+  reportId: string | undefined,
+  client: AuditGuardApiClient = apiClient,
+): UseQueryResult<EvalReportDocument> {
+  return useQuery({
+    queryKey: queryKeys.evalReport(reportId ?? ""),
+    queryFn: ({ signal }) => client.getEvalReport(reportId ?? "", signal),
+    enabled: Boolean(reportId),
+    retry: (failureCount, error) => defaultQueryRetry(failureCount, error),
+  });
+}
+
+export function useEvalRuns(
+  params?: EvalRunsQueryParams,
+  client: AuditGuardApiClient = apiClient,
+): UseQueryResult<EvalRunListResponse> {
+  return useQuery({
+    queryKey: queryKeys.evalRuns(params),
+    queryFn: ({ signal }) => client.getEvalRuns(params, signal),
+    retry: (failureCount, error) => defaultQueryRetry(failureCount, error),
+  });
+}
+
+export function useEvalRun(
+  jobId: string | undefined,
+  client: AuditGuardApiClient = apiClient,
+  options?: { enabled?: boolean; refetchInterval?: number | false },
+): UseQueryResult<EvalRunDetailResponse> {
+  return useQuery({
+    queryKey: queryKeys.evalRun(jobId ?? ""),
+    queryFn: ({ signal }) => client.getEvalRun(jobId ?? "", signal),
+    enabled: options?.enabled ?? Boolean(jobId),
+    refetchInterval: options?.refetchInterval ?? false,
+    refetchIntervalInBackground: false,
+    retry: (failureCount, error) => defaultQueryRetry(failureCount, error),
+  });
+}
+
+export function useStartEvalRun(
+  client: AuditGuardApiClient = apiClient,
+): UseMutationResult<EvalRunDetailResponse, Error, EvalRunCreateRequest> {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (payload: EvalRunCreateRequest) => client.startEvalRun(payload),
+    retry: false,
+    onSuccess: (data) => {
+      queryClient.setQueryData(queryKeys.evalRun(data.job_id), data);
+      void queryClient.invalidateQueries({ queryKey: ["evals", "runs"] });
+    },
+  });
+}
+
+export function useCancelEvalRun(
+  client: AuditGuardApiClient = apiClient,
+): UseMutationResult<EvalRunDetailResponse, Error, string> {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (jobId: string) => client.cancelEvalRun(jobId),
+    retry: false,
+    onSuccess: (data) => {
+      queryClient.setQueryData(queryKeys.evalRun(data.job_id), data);
+      void queryClient.invalidateQueries({ queryKey: ["evals", "runs"] });
+      void queryClient.invalidateQueries({ queryKey: ["evals", "reports"] });
+    },
+  });
+}
+
+export interface ResumeEvalRunVariables {
+  jobId: string;
+  payload?: EvalRunResumeRequest;
+}
+
+export function useResumeEvalRun(
+  client: AuditGuardApiClient = apiClient,
+): UseMutationResult<EvalRunDetailResponse, Error, ResumeEvalRunVariables> {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: ({ jobId, payload }: ResumeEvalRunVariables) =>
+      client.resumeEvalRun(jobId, payload),
+    retry: false,
+    onSuccess: (data) => {
+      queryClient.setQueryData(queryKeys.evalRun(data.job_id), data);
+      void queryClient.invalidateQueries({ queryKey: ["evals", "runs"] });
+      void queryClient.invalidateQueries({ queryKey: ["evals", "reports"] });
     },
   });
 }

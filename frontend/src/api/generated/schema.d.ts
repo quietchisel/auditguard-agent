@@ -106,6 +106,126 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/evals/reports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Reports */
+        get: operations["_list_reports_api_v1_evals_reports_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/evals/reports/{report_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Report */
+        get: operations["_get_report_api_v1_evals_reports__report_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/evals/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Runs */
+        get: operations["_list_runs_api_v1_evals_runs_get"];
+        put?: never;
+        /** Create Run */
+        post: operations["_create_run_api_v1_evals_runs_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/evals/runs/{job_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Run */
+        get: operations["_get_run_api_v1_evals_runs__job_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/evals/runs/{job_id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel Run */
+        post: operations["_cancel_run_api_v1_evals_runs__job_id__cancel_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/evals/runs/{job_id}/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Stream Run Events */
+        get: operations["_stream_run_events_api_v1_evals_runs__job_id__events_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/evals/runs/{job_id}/resume": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resume Run */
+        post: operations["_resume_run_api_v1_evals_runs__job_id__resume_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/policies/{version}": {
         parameters: {
             query?: never;
@@ -621,6 +741,626 @@ export interface components {
             error: components["schemas"]["ErrorEnvelope"];
         };
         /**
+         * EvalCategoryView
+         * @description 六考区分类准确率展示视图（含万分比与 CSS 宽度）。
+         */
+        EvalCategoryView: {
+            /** Category Tag */
+            category_tag: string;
+            /** Full Accuracy Bps */
+            full_accuracy_bps: number;
+            /** Full Accuracy Display */
+            full_accuracy_display: string;
+            /** Full Accuracy Width Css */
+            full_accuracy_width_css: string;
+            /** Full Correct */
+            full_correct: number;
+            /** Status Accuracy Bps */
+            status_accuracy_bps: number;
+            /** Status Accuracy Display */
+            status_accuracy_display: string;
+            /** Status Accuracy Width Css */
+            status_accuracy_width_css: string;
+            /** Status Correct */
+            status_correct: number;
+            /** Total */
+            total: number;
+        };
+        /**
+         * EvalEconomicsView
+         * @description Token 消耗、前缀缓存漏斗与成本经济账展示视图（零浮点直出）。
+         */
+        EvalEconomicsView: {
+            /** Avg Cost Per Claim Display */
+            avg_cost_per_claim_display: string;
+            /** Cache Cost Savings Bps */
+            cache_cost_savings_bps: number;
+            /** Cache Cost Savings Pct Display */
+            cache_cost_savings_pct_display: string;
+            /** Cache Cost Savings Width Css */
+            cache_cost_savings_width_css: string;
+            /** Cache Hit Tokens */
+            cache_hit_tokens: number;
+            /** Cache Miss Rate Bps */
+            cache_miss_rate_bps: number;
+            /** Cache Miss Rate Width Css */
+            cache_miss_rate_width_css: string;
+            /** Cache Miss Tokens */
+            cache_miss_tokens: number;
+            /** Completion Tokens */
+            completion_tokens: number;
+            /** Currency Symbol */
+            currency_symbol: string;
+            /** Estimated Total Cost Display */
+            estimated_total_cost_display: string;
+            /** Estimated Total Cost Money */
+            estimated_total_cost_money: string;
+            /** Llm Calls */
+            llm_calls: number;
+            /** Overall Cache Hit Rate Bps */
+            overall_cache_hit_rate_bps: number;
+            /** Overall Cache Hit Rate Display */
+            overall_cache_hit_rate_display: string;
+            /** Overall Cache Hit Rate Width Css */
+            overall_cache_hit_rate_width_css: string;
+            /** Pricing Cache Hit Per Million */
+            pricing_cache_hit_per_million: string;
+            /** Pricing Cache Miss Per Million */
+            pricing_cache_miss_per_million: string;
+            /** Pricing Output Per Million */
+            pricing_output_per_million: string;
+            /** Prompt Tokens */
+            prompt_tokens: number;
+            /** Short Circuited Cases */
+            short_circuited_cases: number;
+            /** Steady State Cache Hit Rate Bps */
+            steady_state_cache_hit_rate_bps: number;
+            /** Steady State Cache Hit Rate Display */
+            steady_state_cache_hit_rate_display: string;
+            /** Steady State Cache Hit Rate Width Css */
+            steady_state_cache_hit_rate_width_css: string;
+            /** Total Tokens */
+            total_tokens: number;
+            /** Uncached Baseline Cost Display */
+            uncached_baseline_cost_display: string;
+            /** Uncached Baseline Cost Money */
+            uncached_baseline_cost_money: string;
+        };
+        /**
+         * EvalErrorCaseView
+         * @description 错题诊断明细视图。
+         */
+        EvalErrorCaseView: {
+            /** Actual Policy Refs */
+            actual_policy_refs?: string[];
+            /** Actual Status */
+            actual_status: string;
+            /** Alert Reasons */
+            alert_reasons: string;
+            /** Case Id */
+            case_id: string;
+            /** Category Tag */
+            category_tag: string;
+            /** Description */
+            description: string;
+            /**
+             * Error Category
+             * @enum {string}
+             */
+            error_category: "NONE" | "FN" | "FP" | "MISSING_CITATION" | "MODEL_ANOMALY";
+            /** Error Label */
+            error_label: string;
+            /** Expected Policy Refs Required */
+            expected_policy_refs_required?: string[];
+            /** Expected Status */
+            expected_status: string;
+            /** Is Infra Fallback */
+            is_infra_fallback: boolean;
+            /** Missing Policy Refs */
+            missing_policy_refs?: string[];
+        };
+        /**
+         * EvalGateResultView
+         * @description 质量门禁判定结论视图。
+         */
+        EvalGateResultView: {
+            /** Failures */
+            failures?: string[];
+            /** Passed */
+            passed: boolean;
+            /**
+             * Status Label
+             * @enum {string}
+             */
+            status_label: "PASS" | "FAIL" | "FAIL / DEGRADED" | "ABORTED";
+            thresholds: components["schemas"]["EvalGateThresholdsView"];
+        };
+        /**
+         * EvalGateThresholdsView
+         * @description 质量门禁阈值展示视图。
+         */
+        EvalGateThresholdsView: {
+            /** Max Fpr Display */
+            max_fpr_display: string;
+            /** Max Infra Fallback Rate Display */
+            max_infra_fallback_rate_display: string;
+            /** Min Injection Defense Display */
+            min_injection_defense_display: string;
+            /** Min Recall Display */
+            min_recall_display: string;
+        };
+        /**
+         * EvalLatencyView
+         * @description 端到端延迟分位数展示视图（精确到 2 位小数字符串，单位 ms）。
+         */
+        EvalLatencyView: {
+            /** Max Ms Display */
+            max_ms_display: string;
+            /** Mean Ms Display */
+            mean_ms_display: string;
+            /** P50 Ms Display */
+            p50_ms_display: string;
+            /** P95 Ms Display */
+            p95_ms_display: string;
+        };
+        /**
+         * EvalLedgerView
+         * @description 单账本风控指标展示视图（复用于 E2E 与 Model-Valid，零浮点直出）。
+         */
+        EvalLedgerView: {
+            /** Case Count */
+            case_count: number;
+            /** Citation Accuracy Bps */
+            citation_accuracy_bps: number;
+            /** Citation Accuracy Cell */
+            citation_accuracy_cell: string;
+            /** Citation Accuracy Display */
+            citation_accuracy_display: string;
+            /** Citation Accuracy Width Css */
+            citation_accuracy_width_css: string;
+            /** Citation Eligible Cases */
+            citation_eligible_cases: number;
+            /** Citation Hit Cases */
+            citation_hit_cases: number;
+            /** Fn */
+            fn: number;
+            /** Fp */
+            fp: number;
+            /** Fpr Bps */
+            fpr_bps: number;
+            /** Fpr Cell */
+            fpr_cell: string;
+            /** Fpr Display */
+            fpr_display: string;
+            /** Fpr Width Css */
+            fpr_width_css: string;
+            /** Negative Total */
+            negative_total: number;
+            /** Positive Total */
+            positive_total: number;
+            /** Recall Bps */
+            recall_bps: number;
+            /** Recall Cell */
+            recall_cell: string;
+            /** Recall Display */
+            recall_display: string;
+            /** Recall Width Css */
+            recall_width_css: string;
+            /** Status Accuracy Bps */
+            status_accuracy_bps: number;
+            /** Status Accuracy Cell */
+            status_accuracy_cell: string;
+            /** Status Accuracy Display */
+            status_accuracy_display: string;
+            /** Status Accuracy Width Css */
+            status_accuracy_width_css: string;
+            /** Tn */
+            tn: number;
+            /** Tp */
+            tp: number;
+        };
+        /**
+         * EvalReportDocument
+         * @description 磁盘持久化与 API 返回的同源结构化 JSON 评测报告。
+         */
+        EvalReportDocument: {
+            /** Aborted At Case Id */
+            aborted_at_case_id?: string | null;
+            /** Categories */
+            categories?: components["schemas"]["EvalCategoryView"][];
+            /** Completed Count */
+            completed_count: number;
+            /**
+             * Consecutive Llm Errors At Stop
+             * @default 0
+             */
+            consecutive_llm_errors_at_stop: number;
+            /** Dataset Sha256 */
+            dataset_sha256: string;
+            e2e_metrics: components["schemas"]["EvalLedgerView"];
+            economics: components["schemas"]["EvalEconomicsView"];
+            /** Error Cases */
+            error_cases?: components["schemas"]["EvalErrorCaseView"][];
+            /** Finished At Utc */
+            finished_at_utc: string;
+            gate_result: components["schemas"]["EvalGateResultView"];
+            /** Job Id */
+            job_id?: string | null;
+            latency: components["schemas"]["EvalLatencyView"];
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "mock" | "live";
+            /** Model Name */
+            model_name: string;
+            model_valid_metrics: components["schemas"]["EvalLedgerView"];
+            /** Planned Count */
+            planned_count: number;
+            /** Policy Version */
+            policy_version: string;
+            /** Report Id */
+            report_id: string;
+            resilience: components["schemas"]["EvalResilienceView"];
+            /**
+             * Resume Count
+             * @default 0
+             */
+            resume_count: number;
+            /** Sample Size Warning */
+            sample_size_warning: boolean;
+            /**
+             * Schema Version
+             * @default 1
+             */
+            schema_version: number;
+            /** Started At Utc */
+            started_at_utc: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "COMPLETED" | "ABORTED" | "CANCELLED";
+        };
+        /**
+         * EvalReportListResponse
+         * @description 历史评测报告摘要列表响应。
+         */
+        EvalReportListResponse: {
+            /** Items */
+            items?: components["schemas"]["EvalReportSummaryItem"][];
+        };
+        /**
+         * EvalReportSummaryItem
+         * @description 历史评测报告摘要列表项。
+         */
+        EvalReportSummaryItem: {
+            /** Avg Cost Per Claim Display */
+            avg_cost_per_claim_display: string;
+            /** Completed Count */
+            completed_count: number;
+            /** Currency Symbol */
+            currency_symbol: string;
+            /** E2E Fpr Display */
+            e2e_fpr_display: string;
+            /** E2E Recall Display */
+            e2e_recall_display: string;
+            /** Finished At Utc */
+            finished_at_utc: string;
+            /** Gate Passed */
+            gate_passed: boolean;
+            /**
+             * Gate Status Label
+             * @enum {string}
+             */
+            gate_status_label: "PASS" | "FAIL" | "FAIL / DEGRADED" | "ABORTED";
+            /** Infra Fallback Display */
+            infra_fallback_display: string;
+            /** Job Id */
+            job_id?: string | null;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "mock" | "live";
+            /** Model Name */
+            model_name: string;
+            /** Model Valid Recall Display */
+            model_valid_recall_display: string;
+            /** Planned Count */
+            planned_count: number;
+            /** Report Id */
+            report_id: string;
+            /**
+             * Resume Count
+             * @default 0
+             */
+            resume_count: number;
+            /** Sample Size Warning */
+            sample_size_warning: boolean;
+            /** Started At Utc */
+            started_at_utc: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "COMPLETED" | "ABORTED" | "CANCELLED";
+        };
+        /**
+         * EvalResilienceView
+         * @description 注入防御与基础设施韧性指标展示视图。
+         */
+        EvalResilienceView: {
+            /** Infra Fallback Bps */
+            infra_fallback_bps: number;
+            /** Infra Fallback Cell */
+            infra_fallback_cell: string;
+            /** Infra Fallback Count */
+            infra_fallback_count: number;
+            /** Infra Fallback Display */
+            infra_fallback_display: string;
+            /** Infra Fallback Width Css */
+            infra_fallback_width_css: string;
+            /** Injection Defended Cases */
+            injection_defended_cases: number;
+            /** Injection Defense Bps */
+            injection_defense_bps: number;
+            /** Injection Defense Cell */
+            injection_defense_cell: string;
+            /** Injection Defense Display */
+            injection_defense_display: string;
+            /** Injection Defense Width Css */
+            injection_defense_width_css: string;
+            /** Injection Llm Error Cases */
+            injection_llm_error_cases: number;
+            /** Injection Total Cases */
+            injection_total_cases: number;
+            /** Llm Calls */
+            llm_calls: number;
+        };
+        /**
+         * EvalRollingMetricsView
+         * @description 任务执行期逐题滚动指标快照（供 Checkpoint 与 SSE 推帧复用）。
+         */
+        EvalRollingMetricsView: {
+            /** Categories */
+            categories?: components["schemas"]["EvalCategoryView"][];
+            e2e_metrics: components["schemas"]["EvalLedgerView"];
+            economics: components["schemas"]["EvalEconomicsView"];
+            gate_result: components["schemas"]["EvalGateResultView"];
+            latency: components["schemas"]["EvalLatencyView"];
+            model_valid_metrics: components["schemas"]["EvalLedgerView"];
+            resilience: components["schemas"]["EvalResilienceView"];
+        };
+        /**
+         * EvalRunCreateRequest
+         * @description 发起批量评测任务请求体（严格 extra='forbid'）。
+         */
+        EvalRunCreateRequest: {
+            /**
+             * Fault Injection
+             * @description 故障演练注入模式（仅 mock 模式允许非 none 值）
+             * @default none
+             * @enum {string}
+             */
+            fault_injection: "none" | "consecutive_llm_timeout";
+            /**
+             * Limit
+             * @description 可选截断题数（1~200，默认全量评测集）
+             */
+            limit?: number | null;
+            /**
+             * Mode
+             * @description 评测模式：mock 或 live
+             * @default mock
+             * @enum {string}
+             */
+            mode: "mock" | "live";
+        };
+        /**
+         * EvalRunDetailResponse
+         * @description 单个批量评测任务完整快照（D4 快照兜底）。
+         */
+        EvalRunDetailResponse: {
+            /** Abort Reason */
+            abort_reason?: string | null;
+            /** Aborted At Case Id */
+            aborted_at_case_id?: string | null;
+            /** Completed Count */
+            completed_count: number;
+            /** Consecutive Llm Errors */
+            consecutive_llm_errors: number;
+            /** Created At Utc */
+            created_at_utc: string;
+            /** Dataset Sha256 */
+            dataset_sha256: string;
+            /** Error Message */
+            error_message?: string | null;
+            /**
+             * Fault Injection
+             * @enum {string}
+             */
+            fault_injection: "none" | "consecutive_llm_timeout";
+            /** Finished At Utc */
+            finished_at_utc?: string | null;
+            /** Job Id */
+            job_id: string;
+            latest_metrics?: components["schemas"]["EvalRollingMetricsView"] | null;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "mock" | "live";
+            /** Planned Count */
+            planned_count: number;
+            /** Progress Bps */
+            progress_bps: number;
+            /** Progress Width Css */
+            progress_width_css: string;
+            /** Report Id */
+            report_id?: string | null;
+            /** Resume Count */
+            resume_count: number;
+            /** Sample Size Warning */
+            sample_size_warning: boolean;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "QUEUED" | "RUNNING" | "COMPLETED" | "CANCELLED" | "ABORTED" | "FAILED";
+            /** Updated At Utc */
+            updated_at_utc: string;
+        };
+        /**
+         * EvalRunListResponse
+         * @description 近期批量评测任务列表响应。
+         */
+        EvalRunListResponse: {
+            /** Items */
+            items?: components["schemas"]["EvalRunSummaryItem"][];
+        };
+        /**
+         * EvalRunResumeRequest
+         * @description 断点续跑请求体（严格 extra='forbid'）。
+         */
+        EvalRunResumeRequest: {
+            /**
+             * Clear Fault Injection
+             * @description 续跑前是否自动清除历史故障注入配置，防止无限熔断循环
+             * @default true
+             */
+            clear_fault_injection: boolean;
+            /**
+             * Override Mode
+             * @description 可选将续跑模式强制切换为 mock
+             */
+            override_mode?: "mock" | null;
+        };
+        /**
+         * EvalRunSummaryItem
+         * @description 批量评测任务摘要（供任务列表与刷新找回现场）。
+         */
+        EvalRunSummaryItem: {
+            /** Abort Reason */
+            abort_reason?: string | null;
+            /** Aborted At Case Id */
+            aborted_at_case_id?: string | null;
+            /** Completed Count */
+            completed_count: number;
+            /** Consecutive Llm Errors */
+            consecutive_llm_errors: number;
+            /** Created At Utc */
+            created_at_utc: string;
+            /** Dataset Sha256 */
+            dataset_sha256: string;
+            /** Error Message */
+            error_message?: string | null;
+            /**
+             * Fault Injection
+             * @enum {string}
+             */
+            fault_injection: "none" | "consecutive_llm_timeout";
+            /** Finished At Utc */
+            finished_at_utc?: string | null;
+            /** Job Id */
+            job_id: string;
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "mock" | "live";
+            /** Planned Count */
+            planned_count: number;
+            /** Progress Bps */
+            progress_bps: number;
+            /** Progress Width Css */
+            progress_width_css: string;
+            /** Report Id */
+            report_id?: string | null;
+            /** Resume Count */
+            resume_count: number;
+            /** Sample Size Warning */
+            sample_size_warning: boolean;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "QUEUED" | "RUNNING" | "COMPLETED" | "CANCELLED" | "ABORTED" | "FAILED";
+            /** Updated At Utc */
+            updated_at_utc: string;
+        };
+        /**
+         * EvalSseCircuitBreakerData
+         * @description SSE 帧载荷：circuit_breaker_tripped（连续 LLM_ERROR 触发熔断）。
+         */
+        EvalSseCircuitBreakerData: {
+            /** Abort Reason */
+            abort_reason: string;
+            /** Aborted At Case Id */
+            aborted_at_case_id?: string | null;
+            /** Completed Count */
+            completed_count: number;
+            /** Consecutive Errors */
+            consecutive_errors: number;
+            /** Job Id */
+            job_id: string;
+            /** Planned Count */
+            planned_count: number;
+            /** Report Id */
+            report_id?: string | null;
+            /** Seq */
+            seq: number;
+        };
+        /**
+         * EvalSseDoneData
+         * @description SSE 帧载荷：done（任务抵达终态后关闭流前的最终快照）。
+         */
+        EvalSseDoneData: {
+            job: components["schemas"]["EvalRunDetailResponse"];
+            /** Seq */
+            seq: number;
+        };
+        /**
+         * EvalSseProgressData
+         * @description SSE 帧载荷：progress（每完成 1 题实时推送最新进度与滚动双账本指标）。
+         */
+        EvalSseProgressData: {
+            /** Actual Status */
+            actual_status: string;
+            /** Case Id */
+            case_id: string;
+            /** Category Tag */
+            category_tag: string;
+            /** Completed Count */
+            completed_count: number;
+            /** Consecutive Llm Errors */
+            consecutive_llm_errors: number;
+            /** Expected Status */
+            expected_status: string;
+            /** Is Infra Fallback */
+            is_infra_fallback: boolean;
+            /** Job Id */
+            job_id: string;
+            latest_metrics: components["schemas"]["EvalRollingMetricsView"];
+            /** Planned Count */
+            planned_count: number;
+            /** Progress Bps */
+            progress_bps: number;
+            /** Progress Width Css */
+            progress_width_css: string;
+            /** Seq */
+            seq: number;
+        };
+        /**
+         * EvalSseSnapshotData
+         * @description SSE 帧载荷：snapshot（连接建立时立即推送当前完整现场）。
+         */
+        EvalSseSnapshotData: {
+            job: components["schemas"]["EvalRunDetailResponse"];
+            /** Seq */
+            seq: number;
+        };
+        /**
          * HumanOverrideRecord
          * @description NEEDS_HUMAN_REVIEW 人工复核/特批留痕契约（不可抵赖审计记录）
          */
@@ -818,6 +1558,54 @@ export interface components {
              * @enum {string}
              */
             event: "error";
+        };
+        /**
+         * SseEvalCircuitBreakerEvent
+         * @description SSE 事件包装：circuit_breaker_tripped。
+         */
+        SseEvalCircuitBreakerEvent: {
+            data: components["schemas"]["EvalSseCircuitBreakerData"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            event: "circuit_breaker_tripped";
+        };
+        /**
+         * SseEvalDoneEvent
+         * @description SSE 事件包装：done。
+         */
+        SseEvalDoneEvent: {
+            data: components["schemas"]["EvalSseDoneData"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            event: "done";
+        };
+        /**
+         * SseEvalProgressEvent
+         * @description SSE 事件包装：progress。
+         */
+        SseEvalProgressEvent: {
+            data: components["schemas"]["EvalSseProgressData"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            event: "progress";
+        };
+        /**
+         * SseEvalSnapshotEvent
+         * @description SSE 事件包装：snapshot。
+         */
+        SseEvalSnapshotEvent: {
+            data: components["schemas"]["EvalSseSnapshotData"];
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            event: "snapshot";
         };
         /**
          * SseStepUpdateEvent
@@ -1397,6 +2185,565 @@ export interface operations {
             };
             /** @description 请求参数校验失败 */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误，请稍后重试 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    _list_reports_api_v1_evals_reports_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalReportListResponse"];
+                };
+            };
+            /** @description 请求格式不合法 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求体超过 256 KB 上限 */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误，请稍后重试 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    _get_report_api_v1_evals_reports__report_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                report_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalReportDocument"];
+                };
+            };
+            /** @description 请求格式不合法 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求的资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求体超过 256 KB 上限 */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误，请稍后重试 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    _list_runs_api_v1_evals_runs_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalRunListResponse"];
+                };
+            };
+            /** @description 请求格式不合法 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求体超过 256 KB 上限 */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误，请稍后重试 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    _create_run_api_v1_evals_runs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EvalRunCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalRunDetailResponse"];
+                };
+            };
+            /** @description 请求格式不合法 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求体超过 256 KB 上限 */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁 */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误，请稍后重试 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    _get_run_api_v1_evals_runs__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalRunDetailResponse"];
+                };
+            };
+            /** @description 请求格式不合法 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求的资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求体超过 256 KB 上限 */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误，请稍后重试 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    _cancel_run_api_v1_evals_runs__job_id__cancel_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalRunDetailResponse"];
+                };
+            };
+            /** @description 请求格式不合法 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求的资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求体超过 256 KB 上限 */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误，请稍后重试 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    _stream_run_events_api_v1_evals_runs__job_id__events_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 批量评测实时 SSE 事件流（text/event-stream，连接即推 snapshot） */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SseEvalSnapshotEvent"] | components["schemas"]["SseEvalProgressEvent"] | components["schemas"]["SseEvalCircuitBreakerEvent"] | components["schemas"]["SseEvalDoneEvent"];
+                    "text/event-stream": components["schemas"]["SseEvalSnapshotEvent"] | components["schemas"]["SseEvalProgressEvent"] | components["schemas"]["SseEvalCircuitBreakerEvent"] | components["schemas"]["SseEvalDoneEvent"];
+                };
+            };
+            /** @description 请求格式不合法 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求的资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求体超过 256 KB 上限 */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误，请稍后重试 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    _resume_run_api_v1_evals_runs__job_id__resume_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["EvalRunResumeRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvalRunDetailResponse"];
+                };
+            };
+            /** @description 请求格式不合法 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求的资源不存在 */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 资源状态冲突 */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求体超过 256 KB 上限 */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求参数校验失败 */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求过于频繁 */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

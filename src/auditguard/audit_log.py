@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import weakref
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
@@ -70,19 +71,30 @@ AuditLogRecord = Annotated[
 ]
 _AUDIT_LOG_ADAPTER: TypeAdapter[AuditLogRecord] = TypeAdapter(AuditLogRecord)
 
+class _PathLockBox:
+    """带 __weakref__ 槽的 RLock 轻量包装，使临时日志路径锁随 AuditLogger GC 自动回收。"""
+
+    __slots__ = ("__weakref__", "lock")
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+
+
 _PATH_LOCKS_GUARD = threading.Lock()
-_PATH_LOCKS: dict[str, threading.RLock] = {}
+_PATH_LOCKS: weakref.WeakValueDictionary[str, _PathLockBox] = (
+    weakref.WeakValueDictionary()
+)
 
 
-def _get_path_lock(path: Path) -> threading.RLock:
-    """按规范化绝对路径获取进程内共享的 RLock，防止跨实例并发写同一 JSONL 文件。"""
+def _get_path_lock_box(path: Path) -> _PathLockBox:
+    """按规范化绝对路径获取进程内共享的 RLock 包装对象，防止跨实例并发写同一 JSONL 文件。"""
     key = os.path.normcase(str(path.resolve()))
     with _PATH_LOCKS_GUARD:
-        lock = _PATH_LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _PATH_LOCKS[key] = lock
-        return lock
+        box = _PATH_LOCKS.get(key)
+        if box is None:
+            box = _PathLockBox()
+            _PATH_LOCKS[key] = box
+        return box
 
 
 class AuditLogger:
@@ -90,7 +102,8 @@ class AuditLogger:
 
     def __init__(self, log_path: Path | str) -> None:
         self._log_path = Path(log_path)
-        self._lock = _get_path_lock(self._log_path)
+        self._lock_box = _get_path_lock_box(self._log_path)
+        self._lock = self._lock_box.lock
 
     @property
     def log_path(self) -> Path:

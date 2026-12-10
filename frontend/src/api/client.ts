@@ -1,6 +1,10 @@
 import createClient, { type Client } from "openapi-fetch";
 import type { components, paths } from "./generated/schema.d.ts";
-import { streamClaimAudit } from "./sse.ts";
+import {
+  type EvalRunStreamHandlers,
+  streamClaimAudit,
+  streamEvalRunEvents,
+} from "./sse.ts";
 
 export type SystemStatusResponse =
   components["schemas"]["SystemStatusResponse"];
@@ -34,11 +38,49 @@ export type RelatedClaimDetail = components["schemas"]["RelatedClaimDetail"];
 export type SseStepUpdateEvent = components["schemas"]["SseStepUpdateEvent"];
 export type SseCompleteEvent = components["schemas"]["SseCompleteEvent"];
 export type SseErrorEvent = components["schemas"]["SseErrorEvent"];
+export type EvalCategoryView = components["schemas"]["EvalCategoryView"];
+export type EvalEconomicsView = components["schemas"]["EvalEconomicsView"];
+export type EvalErrorCaseView = components["schemas"]["EvalErrorCaseView"];
+export type EvalGateResultView = components["schemas"]["EvalGateResultView"];
+export type EvalGateThresholdsView =
+  components["schemas"]["EvalGateThresholdsView"];
+export type EvalLatencyView = components["schemas"]["EvalLatencyView"];
+export type EvalLedgerView = components["schemas"]["EvalLedgerView"];
+export type EvalReportDocument = components["schemas"]["EvalReportDocument"];
+export type EvalReportListResponse =
+  components["schemas"]["EvalReportListResponse"];
+export type EvalReportSummaryItem =
+  components["schemas"]["EvalReportSummaryItem"];
+export type EvalResilienceView = components["schemas"]["EvalResilienceView"];
+export type EvalRollingMetricsView =
+  components["schemas"]["EvalRollingMetricsView"];
+export type EvalRunCreateRequest =
+  components["schemas"]["EvalRunCreateRequest"];
+export type EvalRunDetailResponse =
+  components["schemas"]["EvalRunDetailResponse"];
+export type EvalRunListResponse = components["schemas"]["EvalRunListResponse"];
+export type EvalRunResumeRequest =
+  components["schemas"]["EvalRunResumeRequest"];
+export type EvalRunSummaryItem = components["schemas"]["EvalRunSummaryItem"];
+export type EvalSseCircuitBreakerData =
+  components["schemas"]["EvalSseCircuitBreakerData"];
+export type EvalSseDoneData = components["schemas"]["EvalSseDoneData"];
+export type EvalSseProgressData = components["schemas"]["EvalSseProgressData"];
+export type EvalSseSnapshotData = components["schemas"]["EvalSseSnapshotData"];
+export type SseEvalCircuitBreakerEvent =
+  components["schemas"]["SseEvalCircuitBreakerEvent"];
+export type SseEvalDoneEvent = components["schemas"]["SseEvalDoneEvent"];
+export type SseEvalProgressEvent =
+  components["schemas"]["SseEvalProgressEvent"];
+export type SseEvalSnapshotEvent =
+  components["schemas"]["SseEvalSnapshotEvent"];
 export type ErrorEnvelope = components["schemas"]["ErrorEnvelope"];
 export type ErrorResponse = components["schemas"]["ErrorResponse"];
 
 export type ClaimsQueryParams =
   paths["/api/v1/claims"]["get"]["parameters"]["query"];
+export type EvalRunsQueryParams =
+  paths["/api/v1/evals/runs"]["get"]["parameters"]["query"];
 
 export type ApiErrorKind = "network" | "timeout" | "http";
 
@@ -61,6 +103,10 @@ export interface AuditClaimStreamOptions {
   idempotencyKey?: string;
   signal?: AbortSignal;
   callbacks?: AuditClaimStreamCallbacks;
+}
+
+export interface EvalRunStreamClientOptions {
+  signal?: AbortSignal;
 }
 
 export interface OverrideClaimOptions {
@@ -374,6 +420,37 @@ export interface AuditGuardApiClient {
     body: ClaimAuditRequest,
     options?: AuditClaimStreamOptions,
   ) => Promise<ClaimAuditResponse>;
+  getEvalReports: (signal?: AbortSignal) => Promise<EvalReportListResponse>;
+  getEvalReport: (
+    reportId: string,
+    signal?: AbortSignal,
+  ) => Promise<EvalReportDocument>;
+  getEvalRuns: (
+    query?: EvalRunsQueryParams,
+    signal?: AbortSignal,
+  ) => Promise<EvalRunListResponse>;
+  getEvalRun: (
+    jobId: string,
+    signal?: AbortSignal,
+  ) => Promise<EvalRunDetailResponse>;
+  startEvalRun: (
+    payload: EvalRunCreateRequest,
+    signal?: AbortSignal,
+  ) => Promise<EvalRunDetailResponse>;
+  cancelEvalRun: (
+    jobId: string,
+    signal?: AbortSignal,
+  ) => Promise<EvalRunDetailResponse>;
+  resumeEvalRun: (
+    jobId: string,
+    payload?: EvalRunResumeRequest,
+    signal?: AbortSignal,
+  ) => Promise<EvalRunDetailResponse>;
+  streamEvalRunEvents: (
+    jobId: string,
+    handlers?: EvalRunStreamHandlers,
+    options?: EvalRunStreamClientOptions,
+  ) => Promise<EvalRunDetailResponse | null>;
 }
 
 export function createApiClient(
@@ -520,6 +597,81 @@ export function createApiClient(
         idempotencyKey: streamOptions?.idempotencyKey,
         signal: streamOptions?.signal,
         callbacks: streamOptions?.callbacks,
+      }),
+    getEvalReports: (signal?: AbortSignal) =>
+      executeRequest(
+        (readSignal) =>
+          raw.GET("/api/v1/evals/reports", { signal: readSignal }),
+        signal,
+      ),
+    getEvalReport: (reportId: string, signal?: AbortSignal) =>
+      executeRequest(
+        (readSignal) =>
+          raw.GET("/api/v1/evals/reports/{report_id}", {
+            params: { path: { report_id: reportId } },
+            signal: readSignal,
+          }),
+        signal,
+      ),
+    getEvalRuns: (query?: EvalRunsQueryParams, signal?: AbortSignal) =>
+      executeRequest(
+        (readSignal) =>
+          raw.GET("/api/v1/evals/runs", {
+            params: { query },
+            signal: readSignal,
+          }),
+        signal,
+      ),
+    getEvalRun: (jobId: string, signal?: AbortSignal) =>
+      executeRequest(
+        (readSignal) =>
+          raw.GET("/api/v1/evals/runs/{job_id}", {
+            params: { path: { job_id: jobId } },
+            signal: readSignal,
+          }),
+        signal,
+      ),
+    startEvalRun: (payload: EvalRunCreateRequest, signal?: AbortSignal) =>
+      executeRequest(
+        (reqSignal) =>
+          raw.POST("/api/v1/evals/runs", {
+            body: payload,
+            signal: reqSignal,
+          }),
+        signal,
+      ),
+    cancelEvalRun: (jobId: string, signal?: AbortSignal) =>
+      executeRequest(
+        (reqSignal) =>
+          raw.POST("/api/v1/evals/runs/{job_id}/cancel", {
+            params: { path: { job_id: jobId } },
+            signal: reqSignal,
+          }),
+        signal,
+      ),
+    resumeEvalRun: (
+      jobId: string,
+      payload?: EvalRunResumeRequest,
+      signal?: AbortSignal,
+    ) =>
+      executeRequest(
+        (reqSignal) =>
+          raw.POST("/api/v1/evals/runs/{job_id}/resume", {
+            params: { path: { job_id: jobId } },
+            body: payload,
+            signal: reqSignal,
+          }),
+        signal,
+      ),
+    streamEvalRunEvents: (
+      jobId: string,
+      handlers?: EvalRunStreamHandlers,
+      streamOptions?: EvalRunStreamClientOptions,
+    ) =>
+      streamEvalRunEvents(jobId, handlers ?? {}, {
+        baseUrl: options.baseUrl ?? "",
+        fetch: options.fetch,
+        signal: streamOptions?.signal,
       }),
   };
 }

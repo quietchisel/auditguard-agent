@@ -34,14 +34,25 @@ def test_openapi_contains_all_endpoints() -> None:
         "/api/v1/claims/{claim_id}",
         "/api/v1/claims/{claim_id}/override",
         "/api/v1/audit-logs",
+        "/api/v1/evals/reports",
+        "/api/v1/evals/reports/{report_id}",
+        "/api/v1/evals/runs",
+        "/api/v1/evals/runs/{job_id}",
+        "/api/v1/evals/runs/{job_id}/events",
+        "/api/v1/evals/runs/{job_id}/cancel",
+        "/api/v1/evals/runs/{job_id}/resume",
     }
     for path, path_item in schema["paths"].items():
         if path in {
             "/api/v1/claims/audit",
             "/api/v1/claims/audit/stream",
             "/api/v1/claims/{claim_id}/override",
+            "/api/v1/evals/runs/{job_id}/cancel",
+            "/api/v1/evals/runs/{job_id}/resume",
         }:
             assert set(path_item) == {"post"}
+        elif path == "/api/v1/evals/runs":
+            assert set(path_item) == {"get", "post"}
         else:
             assert set(path_item) == {"get"}
 
@@ -94,6 +105,9 @@ def test_openapi_declares_not_found_for_path_param_routes() -> None:
         "/api/v1/policies/{version}",
         "/api/v1/policies/{version}/clauses/{clause_ref}",
         "/api/v1/claims/{claim_id}",
+        "/api/v1/evals/reports/{report_id}",
+        "/api/v1/evals/runs/{job_id}",
+        "/api/v1/evals/runs/{job_id}/events",
     ):
         operation = schema["paths"][path]["get"]
         assert operation["responses"]["404"]["content"]["application/json"][
@@ -147,3 +161,25 @@ def test_openapi_exposes_override_contract_and_detail_related_claims() -> None:
     override_op = schema["paths"]["/api/v1/claims/{claim_id}/override"]["post"]
     for status_code in ("200", "403", "404", "409", "412", "422"):
         assert status_code in override_op["responses"]
+
+
+def test_openapi_exposes_eval_sse_frames_and_report_document() -> None:
+    schema = create_app(enable_file_lock=False).openapi()
+    components = schema["components"]["schemas"]
+    for name in (
+        "EvalReportDocument",
+        "EvalRunDetailResponse",
+        "SseEvalSnapshotEvent",
+        "SseEvalProgressEvent",
+        "SseEvalCircuitBreakerEvent",
+        "SseEvalDoneEvent",
+    ):
+        assert name in components
+
+    events_200 = schema["paths"]["/api/v1/evals/runs/{job_id}/events"]["get"][
+        "responses"
+    ]["200"]
+    assert "text/event-stream" in events_200["content"]
+    sse_schema = events_200["content"]["text/event-stream"]["schema"]
+    assert sse_schema["discriminator"]["propertyName"] == "event"
+    assert len(sse_schema["oneOf"]) == 4

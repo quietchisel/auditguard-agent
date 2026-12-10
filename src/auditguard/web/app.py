@@ -113,6 +113,8 @@ from auditguard.web.audit_service import (
     compute_request_sha256,
     validate_idempotency_key,
 )
+from auditguard.web.eval_router import create_eval_router
+from auditguard.web.eval_service import EvalJobManager
 from auditguard.web.file_lock import LockAlreadyHeldError, SingleInstanceLock
 from auditguard.web.policy_index import (
     LEGACY_RULE_REF_TO_CLAUSE,
@@ -145,6 +147,7 @@ _MAX_VALIDATION_ERRORS = 20
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_DATASET_PATH = _REPO_ROOT / "evals" / "dataset_v1.jsonl"
+DEFAULT_REPORTS_DIR = _REPO_ROOT / "evals" / "reports"
 
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
@@ -2102,6 +2105,12 @@ def _register_routes(app: FastAPI) -> None:
         responses=_error_responses(),
         tags=["audit-logs"],
     )
+    app.include_router(
+        create_eval_router(
+            api_error_cls=ApiError,
+            error_responses_fn=_error_responses,
+        )
+    )
 
 
 def create_app(
@@ -2110,6 +2119,7 @@ def create_app(
     db_path: str | Path | None = None,
     policy_path: str | Path | None = None,
     dataset_path: str | Path | None = None,
+    reports_dir: str | Path | None = None,
     auth_mode: str = "demo_unauthenticated",
     enable_file_lock: bool = True,
 ) -> FastAPI:
@@ -2153,6 +2163,9 @@ def create_app(
     resolved_dataset = _resolve_path(
         dataset_path, "AUDITGUARD_DATASET_PATH", DEFAULT_DATASET_PATH
     )
+    resolved_reports = _resolve_path(
+        reports_dir, "AUDITGUARD_REPORTS_DIR", DEFAULT_REPORTS_DIR
+    )
 
     policy_index: PolicyIndex | None
     try:
@@ -2162,9 +2175,10 @@ def create_app(
 
     store = WorkbenchStore(db_path=resolved_db, log_path=resolved_log)
     lock_path = resolved_log.parent / ".workbench.lock"
+    live_quota_gate = LiveQuotaGate()
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
         lock = SingleInstanceLock(lock_path) if enable_file_lock else None
         if lock is not None:
             try:
@@ -2174,9 +2188,12 @@ def create_app(
                     f"工作台单实例锁已被占用: {lock_path}"
                 ) from exc
         store.cleanup_orphaned_in_progress_keys()
+        store.recover_zombie_batch_jobs()
         try:
             yield
         finally:
+            manager: EvalJobManager = fastapi_app.state.eval_job_manager
+            manager.shutdown(timeout_seconds=2.0)
             if lock is not None:
                 lock.release()
 
@@ -2194,11 +2211,12 @@ def create_app(
     app.state.store = store
     app.state.policy_index = policy_index
     app.state.dataset_path = resolved_dataset
+    app.state.reports_dir = resolved_reports
     app.state.auth_mode = auth_mode
     app.state.log_path = resolved_log
     app.state.db_path = resolved_db
     app.state.lock_path = lock_path
-    app.state.live_quota_gate = LiveQuotaGate()
+    app.state.live_quota_gate = live_quota_gate
     app.state.mock_llm_factory = DeterministicMockEvalLLMClient
     app.state.live_llm_factory = _default_live_llm_client
     app.state.live_wall_clock_deadline_seconds = None
@@ -2207,6 +2225,15 @@ def create_app(
     app.state.stream_step_observer = None
     app.state.override_write_lock = threading.Lock()
     app.state.override_clock = lambda: datetime.now(UTC)
+    app.state.eval_job_manager = EvalJobManager(
+        store=store,
+        dataset_path=resolved_dataset,
+        policy_path=resolved_policy,
+        reports_dir=resolved_reports,
+        live_quota_gate=live_quota_gate,
+        mock_llm_factory=lambda: app.state.mock_llm_factory(),
+        live_llm_factory=lambda: app.state.live_llm_factory(),
+    )
 
     app.add_middleware(_SecurityAndBodyLimitMiddleware)
     _register_exception_handlers(app)

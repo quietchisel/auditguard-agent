@@ -154,6 +154,24 @@ function createStubClient(
         },
       },
     })),
+    getEvalReports: vi.fn(async () => ({ items: [] })),
+    getEvalReport: vi.fn(async () => {
+      throw new Error("not used");
+    }),
+    getEvalRuns: vi.fn(async () => ({ items: [] })),
+    getEvalRun: vi.fn(async () => {
+      throw new Error("not used");
+    }),
+    startEvalRun: vi.fn(async () => {
+      throw new Error("not used");
+    }),
+    cancelEvalRun: vi.fn(async () => {
+      throw new Error("not used");
+    }),
+    resumeEvalRun: vi.fn(async () => {
+      throw new Error("not used");
+    }),
+    streamEvalRunEvents: vi.fn(async () => null),
     ...overrides,
   };
 }
