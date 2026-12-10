@@ -609,4 +609,69 @@ describe("AuditTrailPage integration", () => {
     });
     expect(createObjectURLSpy).not.toHaveBeenCalled();
   });
+
+  it("formats float latency_ms to 2 decimals and formats negative alert amount_diff via formatCurrency in timeline drawer (D3, D11)", async () => {
+    const decisionEvent = {
+      seq: 1,
+      event_id: "evt-float-neg-1",
+      event_type: "AUDIT_DECISION" as const,
+      claim_id: "CLM-TIMELINE-FMT",
+      employee_id: "EMP-1001",
+      approver_id: null,
+      status: "NEEDS_HUMAN_REVIEW" as const,
+      decision: null,
+      policy_version: "policy_v1",
+      alerts: [
+        {
+          rule_id: "RULE_0" as const,
+          message: "报销金额为负数，触发格式短路",
+          amount_diff: "-450.00",
+          related_claim_ids: [],
+          policy_ref: "RULE_0",
+          canonical_clause_id: null,
+        },
+      ],
+      override_reason: null,
+      original_policy_refs: [],
+      claim_reason: "测试负数差额与浮点耗时格式化",
+      llm_called: false,
+      steps_executed: 1,
+      latency_ms: 2.9475000010279473,
+      processed_at: "2026-06-01T10:00:00Z",
+      decided_at: null,
+      logged_at: "2026-06-01T10:00:01Z",
+    };
+
+    const client = createMockClient({
+      getAuditLogs: vi.fn(async () => ({
+        items: [decisionEvent],
+        page: 1,
+        page_size: 20,
+        total: 1,
+        corrupted_line_count: 0,
+      })),
+    });
+
+    renderAuditTrailPage(client);
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("inspect-timeline-btn-evt-float-neg-1"),
+      ).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByTestId("inspect-timeline-btn-evt-float-neg-1"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("audit-timeline-drawer")).toBeInTheDocument();
+      expect(screen.getByTestId("timeline-latency")).toHaveTextContent(
+        "2.95 ms",
+      );
+    });
+    expect(screen.getByTestId("timeline-latency").textContent).not.toContain(
+      "2.9475000010279473",
+    );
+    expect(screen.getByTestId("timeline-alert-amount-diff")).toHaveTextContent(
+      "超标差额: -¥450.00",
+    );
+  });
 });

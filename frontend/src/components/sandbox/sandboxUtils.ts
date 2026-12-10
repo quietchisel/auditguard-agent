@@ -118,7 +118,7 @@ export function createDefaultFormState(): SandboxFormState {
     claim_id: "CLM-SANDBOX-001",
     employee_id: "EMP-1001",
     employee_level: "staff",
-    category: "差旅住宿",
+    category: "lodging",
     city: "上海",
     amount: "1200.00",
     nights: "2",

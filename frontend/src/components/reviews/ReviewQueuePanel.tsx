@@ -132,8 +132,8 @@ export function ReviewQueuePanel({
           />
         </div>
 
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 lg:grid-cols-1 xl:grid-cols-2">
-          <label className="space-y-1">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 md:grid-cols-1">
+          <label className="min-w-0 space-y-1">
             <span className="block text-[10px] font-medium text-slate-500">
               单据状态
             </span>
@@ -147,7 +147,7 @@ export function ReviewQueuePanel({
                   page: 1,
                 })
               }
-              className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
+              className="w-full min-w-0 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
             >
               <option value="NEEDS_HUMAN_REVIEW">待人工复核</option>
               <option value="OVERRIDDEN_APPROVED">已特批放行</option>
@@ -157,7 +157,7 @@ export function ReviewQueuePanel({
             </select>
           </label>
 
-          <label className="space-y-1">
+          <label className="min-w-0 space-y-1">
             <span className="block text-[10px] font-medium text-slate-500">
               触发规则
             </span>
@@ -171,7 +171,7 @@ export function ReviewQueuePanel({
                   page: 1,
                 })
               }
-              className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
+              className="w-full min-w-0 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
             >
               <option value="">全部规则</option>
               <option value="RULE_0">RULE_0 (格式短路)</option>
@@ -181,7 +181,7 @@ export function ReviewQueuePanel({
             </select>
           </label>
 
-          <label className="space-y-1 sm:col-span-1 lg:col-span-1 xl:col-span-2">
+          <label className="min-w-0 space-y-1">
             <span className="block text-[10px] font-medium text-slate-500">
               系统兜底降级
             </span>
@@ -195,7 +195,7 @@ export function ReviewQueuePanel({
                   page: 1,
                 })
               }
-              className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
+              className="w-full min-w-0 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
             >
               <option value="">全部单据</option>
               <option value="true">仅含兜底降级 (Fallback)</option>

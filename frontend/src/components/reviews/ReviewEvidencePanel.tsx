@@ -13,6 +13,7 @@ import type {
   ClaimDetailResponse,
   ClaimSummaryItem,
 } from "../../api/client.ts";
+import { formatLatencyMs } from "../../lib/formatLatency.ts";
 import { formatCurrency } from "../../lib/money.ts";
 import { sanitizeDisplay } from "../../lib/sanitizeDisplay.ts";
 import { ErrorBanner } from "../ErrorBanner.tsx";
@@ -228,7 +229,7 @@ export function ReviewEvidencePanel({
                       strokeWidth={1.75}
                     />
                     <strong className="font-mono-ag tabular-nums text-slate-900">
-                      {detail.trace.latency_ms} ms
+                      {formatLatencyMs(detail.trace.latency_ms)}
                     </strong>
                   </span>
                   <span className="text-[11px] text-slate-500">

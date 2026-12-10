@@ -42,6 +42,7 @@ export const queryKeys = {
   policy: (version: string) => ["policies", version] as const,
   policyClause: (version: string, clauseRef: string) =>
     ["policies", version, "clauses", clauseRef] as const,
+  claimsPrefix: ["claims"] as const,
   claims: (params?: ClaimsQueryParams) => ["claims", params ?? {}] as const,
   claimDetail: (claimId: string) => ["claimDetail", claimId] as const,
   auditLogs: (params?: AuditLogsQueryParams) =>

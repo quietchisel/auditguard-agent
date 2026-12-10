@@ -156,10 +156,10 @@ function ReviewsWorkbenchContent() {
   return (
     <div
       data-testid="hitl-workbench-grid"
-      className="grid grid-cols-1 gap-4 lg:grid-cols-12"
+      className="grid grid-cols-1 gap-4 md:grid-cols-12 md:items-start xl:min-h-0 xl:flex-1 xl:items-stretch xl:overflow-hidden"
     >
       {/* Left Column: Queue & Filters */}
-      <div className="min-w-0 lg:col-span-4 xl:col-span-3">
+      <div className="min-w-0 md:col-span-4 md:row-span-2 xl:col-span-3 xl:row-span-1 xl:min-h-0 xl:overflow-y-auto">
         <ErrorBoundary panelTitle="复核队列">
           <ReviewQueuePanel
             urlState={urlState}
@@ -179,7 +179,7 @@ function ReviewsWorkbenchContent() {
       </div>
 
       {/* Middle Column: AI Audit Evidence Chain & SplitWindowChart */}
-      <div className="min-w-0 lg:col-span-8 xl:col-span-5">
+      <div className="min-w-0 md:col-span-8 xl:col-span-5 xl:min-h-0 xl:overflow-y-auto">
         <ErrorBoundary panelTitle="AI 审单证据链">
           <ReviewEvidencePanel
             selectedClaimId={urlState.claimId}
@@ -197,7 +197,7 @@ function ReviewsWorkbenchContent() {
       </div>
 
       {/* Right Column: SoD Guard, Override Form / Stamp, 409/412 Recovery */}
-      <div className="min-w-0 lg:col-span-12 xl:col-span-4">
+      <div className="min-w-0 md:col-span-8 xl:col-span-4 xl:min-h-0 xl:overflow-y-auto">
         <ErrorBoundary panelTitle="人工终审决策区">
           <ReviewDecisionPanel
             selectedClaimId={urlState.claimId}
@@ -221,8 +221,8 @@ function ReviewsWorkbenchContent() {
 
 export function ReviewsPage() {
   return (
-    <div className="mx-auto max-w-[1600px] space-y-4">
-      <div>
+    <div className="mx-auto flex w-full max-w-[1600px] flex-col gap-4 xl:h-full xl:min-h-0 xl:overflow-hidden">
+      <div className="shrink-0">
         <h1 className="text-lg font-semibold tracking-tight text-slate-900">
           分屏复核工作台 (HITL Review Workbench)
         </h1>

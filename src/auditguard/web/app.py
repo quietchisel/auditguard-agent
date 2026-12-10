@@ -2256,13 +2256,19 @@ def _register_routes(app: FastAPI) -> None:
     )
 
 
-_SPA_RESERVED_PREFIXES: tuple[str, ...] = ("api", "docs", "redoc", "openapi.json")
+_SPA_RESERVED_PREFIXES: frozenset[str] = frozenset(
+    {"api", "docs", "redoc", "openapi.json"}
+)
+_SPA_NO_FALLBACK_PREFIXES: frozenset[str] = _SPA_RESERVED_PREFIXES | frozenset(
+    {"assets"}
+)
 
 
 def _register_spa_dist_routes(app: FastAPI, dist_dir: Path) -> None:
     """
     仅在 ``dist_dir/index.html`` 存在时挂载生产单端口 SPA 与静态资源托管路由：
-    - ``/api``、``/api/*``、``/docs``、``/redoc``、``/openapi.json`` 永不回落 ``index.html``；
+    - ``/api``、``/api/*``、``/docs``、``/redoc``、``/openapi.json``（大小写不敏感）永不回落 ``index.html``；
+    - ``/assets/*`` 仅命中真实静态文件时返回，缺失时（含无扩展名路径如 ``/assets/chunk``）一律返回真实 404；
     - 所有静态路径经 ``resolve().is_relative_to(dist_root)`` 防目录穿越；
     - 带扩展名的未知路径（如 ``/assets/missing.js``、``/unknown.png``）必须返回真实 404；
     - ``/assets/*`` 使用 ``public, max-age=31536000, immutable``，``index.html`` 使用 ``no-cache``。
@@ -2275,8 +2281,8 @@ def _register_spa_dist_routes(app: FastAPI, dist_dir: Path) -> None:
     def _serve_spa_or_asset(full_path: str) -> Response:
         rel = full_path.lstrip("/")
         if rel:
-            head = rel.split("/", 1)[0]
-            if head in _SPA_RESERVED_PREFIXES:
+            head_lower = rel.split("/", 1)[0].lower()
+            if head_lower in _SPA_RESERVED_PREFIXES:
                 raise StarletteHTTPException(status_code=404)
             if "\\" in rel or "\x00" in rel:
                 raise StarletteHTTPException(status_code=404)
@@ -2295,7 +2301,10 @@ def _register_spa_dist_routes(app: FastAPI, dist_dir: Path) -> None:
                     candidate, headers={"Cache-Control": cache_control}
                 )
 
-            if "." in PurePosixPath(rel).name:
+            if (
+                head_lower in _SPA_NO_FALLBACK_PREFIXES
+                or "." in PurePosixPath(rel).name
+            ):
                 raise StarletteHTTPException(status_code=404)
 
         return FileResponse(
@@ -2375,7 +2384,11 @@ def create_app(
     except (PolicyIndexError, OSError, UnicodeError):
         policy_index = None
 
-    store = WorkbenchStore(db_path=resolved_db, log_path=resolved_log)
+    store = WorkbenchStore(
+        db_path=resolved_db,
+        log_path=resolved_log,
+        recover_zombies=False,
+    )
     lock_path = resolved_log.parent / ".workbench.lock"
     live_quota_gate = LiveQuotaGate()
 
@@ -2389,9 +2402,9 @@ def create_app(
                 raise RuntimeError(
                     f"工作台单实例锁已被占用: {lock_path}"
                 ) from exc
-        store.cleanup_orphaned_in_progress_keys()
-        store.recover_zombie_batch_jobs()
         try:
+            store.cleanup_orphaned_in_progress_keys()
+            store.recover_zombie_batch_jobs()
             yield
         finally:
             manager: EvalJobManager = fastapi_app.state.eval_job_manager

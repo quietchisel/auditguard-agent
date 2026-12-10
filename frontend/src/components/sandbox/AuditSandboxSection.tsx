@@ -6,7 +6,7 @@ import {
   isApiError,
   type SystemPresetItem,
 } from "../../api/client.ts";
-import { useSystemPresets } from "../../api/queries.ts";
+import { queryKeys, useSystemPresets } from "../../api/queries.ts";
 import {
   applyStepUpdate,
   createInitialPipelineSteps,
@@ -366,7 +366,9 @@ export function AuditSandboxSection() {
         setReusingKeyForUnknownResult(false);
 
         if (data.queued_for_review) {
-          void queryClient.invalidateQueries({ queryKey: ["claims"] });
+          void queryClient.invalidateQueries({
+            queryKey: queryKeys.claimsPrefix,
+          });
         }
       })
       .catch((err: unknown) => {
@@ -375,6 +377,9 @@ export function AuditSandboxSection() {
         }
         abortControllerRef.current = null;
         setIsStreaming(false);
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.claimsPrefix,
+        });
 
         if (isStreamAbortError(err)) {
           setIsAborted(true);

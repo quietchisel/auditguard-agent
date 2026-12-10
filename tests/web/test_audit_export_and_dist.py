@@ -1082,3 +1082,56 @@ def test_assets_traversal_never_immutable_and_jsonl_export_skips_snapshot_load(
         jsonl_resp = client.get("/api/v1/audit-logs/export", params={"format": "jsonl"})
         assert jsonl_resp.status_code == 200
         assert jsonl_resp.headers["x-auditguard-export-rows"] == "1"
+
+
+def test_spa_fallback_rejects_uppercase_reserved_prefix_and_extensionless_assets(
+    tmp_path: Path,
+) -> None:
+    """D13 & D14 回归：/API/v1/does-not-exist 与 /assets/chunk 必须返回真实 JSON 404，绝不回落 index.html。"""
+    dist_dir = tmp_path / "dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_text(
+        "<!doctype html><html><body>SPA_INDEX_OK</body></html>",
+        encoding="utf-8",
+    )
+    (assets_dir / "app.js").write_text("console.log('ok');", encoding="utf-8")
+
+    app = create_app(
+        log_path=tmp_path / "audit.jsonl",
+        db_path=tmp_path / "wb_spa_404.db",
+        dist_dir=dist_dir,
+        enable_file_lock=False,
+    )
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        # 真实静态资源仍正常返回 200 + immutable
+        asset_ok = client.get("/assets/app.js")
+        assert asset_ok.status_code == 200
+        assert asset_ok.headers.get("cache-control") == "public, max-age=31536000, immutable"
+
+        # D13: 大小写变体保留前缀绝不回落 index.html
+        for reserved_path in (
+            "/API/v1/does-not-exist",
+            "/Api/v1/claims",
+            "/DOCS",
+            "/Redoc",
+            "/OPENAPI.JSON",
+        ):
+            resp = client.get(reserved_path)
+            assert resp.status_code == 404, f"expected 404 for {reserved_path}"
+            assert resp.headers.get("content-type", "").startswith("application/json")
+            assert resp.json()["error"]["code"] == "NOT_FOUND"
+            assert "SPA_INDEX_OK" not in resp.text
+
+        # D14: 无扩展名的 /assets/* 缺失路径绝不回落 index.html
+        for missing_asset_path in ("/assets/chunk", "/ASSETS/chunk", "/assets/nested/chunk"):
+            resp = client.get(missing_asset_path)
+            assert resp.status_code == 404, f"expected 404 for {missing_asset_path}"
+            assert resp.headers.get("content-type", "").startswith("application/json")
+            assert resp.json()["error"]["code"] == "NOT_FOUND"
+            assert "SPA_INDEX_OK" not in resp.text
+
+        # 普通 SPA 前端路由仍正常回落 index.html
+        spa_resp = client.get("/reviews")
+        assert spa_resp.status_code == 200
+        assert "SPA_INDEX_OK" in spa_resp.text
