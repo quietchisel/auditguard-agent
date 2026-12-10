@@ -11,7 +11,8 @@
   - **PR #6（已完成）**：同步单笔审单（`POST /api/v1/claims/audit`，Mock/Live 引擎）、纯 ASGI 256KB 流式限流中间件、SQLite 持久化幂等与审单沙盒 v1（表单/JSON 双模式 + 结果卡 + 条款弹窗）；后端 `ruff` 0 警告、`pyright src/` 0 errors、`pytest` 全量通过；前端 `pnpm --dir frontend check` 6 道门禁全绿（Vitest 57 passed，`security:scan` 0 违规）、`pnpm --dir frontend test:e2e`（Playwright `E2E-1` / `E2E-2`）全绿。
   - **PR #7（已完成，已合入 `main`）**：SSE 流式四步审单（`POST /api/v1/claims/audit/stream`，前置 HTTP 校验、心跳与双点取消）、`audit_with_trace` 可选 `step_callback` / `cancel_event` / `commit_lock`、前端原生 Fetch-SSE 解析器、四步流水线与 Rule 0 零 Token 短路旁路线、3 日拆单窗口图；后端 `ruff` 0 警告、`pyright src/` 0 errors、`pytest` 471 passed；前端 `pnpm --dir frontend check` 6 道门禁全绿（Vitest 80 passed、`security:scan` 0 违规）、`pnpm --dir frontend test:e2e`（Playwright `E2E` 3/3）全绿。
   - **PR #8（已完成，已合入 `main`）**：HITL 复核工作台 + 特批写接口（`GET /claims` 分页筛选、`GET /claims/{id}` 强 ETag、`POST /claims/{id}/override` 的 `If-Match` + `Idempotency-Key` 幂等与四道防抵赖守卫、细分异常→403/409/422 映射）、三栏工作台与 URL 状态、`J/K` 键盘、SoD 面板、终审印章与 409/412 恢复；后端 `ruff` 0 警告、`pyright src/` 0 errors、`pytest` 514 passed；前端 `pnpm --dir frontend check` 6 道门禁全绿（Vitest 95 passed、`security:scan` 0 违规）、`pnpm --dir frontend test:e2e`（Playwright `E2E` 5/5）全绿。
-  - **PR #9（下一阶段）**：Evals 大盘 + 批量任务 + 熔断/续跑。
+  - **PR #9（已完成，已合入 `main`）**：Evals 大盘 + 批量任务 + 熔断/续跑（`evals/run_eval.py` 同源 JSON 报告与 `cancel_event`/断点续跑、SQLite `batch_jobs` v2→v3 原位迁移与启动僵尸自愈、`/api/v1/evals/*` 与有界 SSE 实时流、Live 预扣配额回滚、零算术双账本指标卡、门禁红绿灯与熔断横幅、考区条形图、错题钻取、Token 经济账与样本量警告）；后端 `ruff` 0 警告、`pyright src/` 0 errors、`pytest` 534 passed；前端 `pnpm --dir frontend check` 6 道门禁全绿（Vitest 106 passed、`security:scan` 0 违规）、`pnpm --dir frontend test:e2e`（Playwright `E2E` 6/6）全绿。
+  - **PR #10（下一阶段）**：审计黑匣子 + 安全导出（`/audit-logs` 检索、生命周期时间轴、CSV/JSONL 流式导出、索引从 JSONL 重建命令与 `dist` 单端口托管）。
 
 ## 项目目录地图
 
