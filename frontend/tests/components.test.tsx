@@ -106,6 +106,21 @@ function createStubClient(
         override_reason: payload.override_reason,
       },
     })),
+    getAuditLogs: vi.fn(async () => ({
+      items: [],
+      page: 1,
+      page_size: 20,
+      total: 0,
+      corrupted_line_count: 0,
+    })),
+    exportAuditLogs: vi.fn(async (params) => ({
+      blob: new Blob([], { type: "text/csv; charset=utf-8" }),
+      filename: `auditguard_audit_logs.${params.format}`,
+      format: params.format,
+      exportedRows: 0,
+      corruptedLines: 0,
+      contentType: "text/csv; charset=utf-8",
+    })),
     auditClaim: vi.fn(async () => ({
       claim_record_id: "CLM-STUB-001",
       effective_status: "AUTO_PASS" as const,

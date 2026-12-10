@@ -690,3 +690,87 @@ class TestProcessLevelPathLockConcurrency:
         gc.collect()
         # 全部实例释放后，WeakValueDictionary 自动回收
         assert key not in _PATH_LOCKS
+
+
+class TestSnapshotOffsetAndCorruptedStats:
+    """PR #10 波次 A：AuditLogger 快照偏移零写锁读与坏行统计。"""
+
+    def test_read_entries_with_stats_isolates_corrupted_lines(
+        self, tmp_path: Path
+    ) -> None:
+        from auditguard.audit_log import SnapshotReadStats
+
+        log_file = tmp_path / "audit.jsonl"
+        logger = AuditLogger(log_file)
+        assert logger.read_entries_with_stats() == ([], 0)
+        assert logger.get_snapshot_size() == 0
+
+        res1 = _make_review_result("EXP-STAT-01")
+        res2 = _make_review_result("EXP-STAT-02")
+        logger.log_decision(res1, steps_executed=4, llm_called=False)
+        with log_file.open("ab") as fh:
+            fh.write(b"\n")  # 空行不计入坏行
+            fh.write(b"\xff\xfe\xfd invalid utf8\n")  # UTF-8 坏行 #1
+            fh.write(b'{"broken_json": \n')  # JSON 坏行 #2
+            fh.write(b'{"event_type":"AUDIT_DECISION","claim_id":""}\n')  # Pydantic 坏行 #3
+        logger.log_decision(res2, steps_executed=4, llm_called=True)
+
+        entries, corrupted = logger.read_entries_with_stats(ignore_corrupted=True)
+        assert [e.claim_id for e in entries] == ["EXP-STAT-01", "EXP-STAT-02"]
+        assert corrupted == 3
+
+        # 快照流式读取与 read_entries_with_stats 坏行口径完全一致
+        snap_size = logger.get_snapshot_size()
+        assert snap_size == log_file.stat().st_size
+        stats = SnapshotReadStats()
+        streamed = list(logger.iter_snapshot_entries(snap_size, stats=stats))
+        assert [e.claim_id for e in streamed] == ["EXP-STAT-01", "EXP-STAT-02"]
+        assert stats.corrupted_line_count == 3
+
+    def test_get_snapshot_size_raises_on_directory(self, tmp_path: Path) -> None:
+        dir_path = tmp_path / "not_a_file"
+        dir_path.mkdir()
+        logger = AuditLogger(dir_path)
+        with pytest.raises(IsADirectoryError):
+            logger.get_snapshot_size()
+
+    def test_iter_snapshot_entries_does_not_block_on_write_lock_and_bounds_offset(
+        self, tmp_path: Path
+    ) -> None:
+        log_file = tmp_path / "audit.jsonl"
+        logger = AuditLogger(log_file)
+        logger.log_decision(
+            _make_review_result("EXP-SNAP-01"),
+            steps_executed=4,
+            llm_called=False,
+        )
+        snap_size = logger.get_snapshot_size()
+
+        # 确定性验证：即便另一线程持有 logger._lock 并追加新记录，iter_snapshot_entries 也不阻塞、不越界
+        lock_acquired = threading.Event()
+        release_lock = threading.Event()
+
+        def _hold_lock_and_append() -> None:
+            with logger._lock:
+                lock_acquired.set()
+                assert release_lock.wait(timeout=5.0)
+                logger.log_decision(
+                    _make_review_result("EXP-SNAP-02"),
+                    steps_executed=4,
+                    llm_called=False,
+                )
+
+        holder = threading.Thread(target=_hold_lock_and_append, daemon=True)
+        holder.start()
+        assert lock_acquired.wait(timeout=5.0)
+        try:
+            # 在写锁被占用期间完成快照迭代，绝不死锁
+            snapshot_entries = list(logger.iter_snapshot_entries(snap_size))
+            assert [e.claim_id for e in snapshot_entries] == ["EXP-SNAP-01"]
+        finally:
+            release_lock.set()
+            holder.join(timeout=5.0)
+
+        # 释放后账本已包含新记录，但旧 snapshot_size 仍严格停在第一条边界
+        assert len(logger.read_entries()) == 2
+        assert len(list(logger.iter_snapshot_entries(snap_size))) == 1

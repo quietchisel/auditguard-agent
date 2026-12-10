@@ -34,6 +34,7 @@ def test_openapi_contains_all_endpoints() -> None:
         "/api/v1/claims/{claim_id}",
         "/api/v1/claims/{claim_id}/override",
         "/api/v1/audit-logs",
+        "/api/v1/audit-logs/export",
         "/api/v1/evals/reports",
         "/api/v1/evals/reports/{report_id}",
         "/api/v1/evals/runs",

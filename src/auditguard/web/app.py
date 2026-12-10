@@ -29,13 +29,18 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal, cast
 
 import anyio
 from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
 from pydantic import ValidationError
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -102,6 +107,15 @@ from auditguard.web.api_schemas import (
     SystemPresetsResponse,
     SystemStatusResponse,
 )
+from auditguard.web.audit_export_service import (
+    DEFAULT_MAX_EXPORT_ROWS,
+    AuditLogFilter,
+    AuditLogReadError,
+    ExportFormat,
+    ExportLimitExceededError,
+    prepare_audit_export,
+    stream_audit_export,
+)
 from auditguard.web.audit_service import (
     WEB_LIVE_WALL_CLOCK_DEADLINE_SECONDS,
     LiveApiKeyNotConfiguredError,
@@ -148,6 +162,7 @@ _MAX_VALIDATION_ERRORS = 20
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_DATASET_PATH = _REPO_ROOT / "evals" / "dataset_v1.jsonl"
 DEFAULT_REPORTS_DIR = _REPO_ROOT / "evals" / "reports"
+DEFAULT_FRONTEND_DIST_DIR = _REPO_ROOT / "frontend" / "dist"
 
 _REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
@@ -1788,17 +1803,9 @@ async def _audit_claim_stream(
     )
 
 
-def _list_audit_logs(
-    request: Request,
-    event_type: Annotated[EventTypeFilter | None, Query()] = None,
-    claim_id: Annotated[str | None, Query(max_length=200)] = None,
-    employee_id: Annotated[str | None, Query(max_length=200)] = None,
-    approver_id: Annotated[str | None, Query(max_length=200)] = None,
-    from_time: Annotated[datetime | None, Query(alias="from")] = None,
-    to_time: Annotated[datetime | None, Query(alias="to")] = None,
-    page: Annotated[int, Query(ge=1, le=1_000_000)] = 1,
-    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
-) -> AuditLogListResponse:
+def _validate_aware_time_bounds(
+    from_time: datetime | None, to_time: datetime | None
+) -> None:
     for label, value in (("from", from_time), ("to", to_time)):
         if value is not None and (
             value.tzinfo is None or value.utcoffset() is None
@@ -1809,6 +1816,25 @@ def _list_audit_logs(
                 f"查询参数 {label} 必须携带显式时区",
             )
 
+
+def _list_audit_logs(
+    request: Request,
+    event_type: Annotated[EventTypeFilter | None, Query()] = None,
+    claim_id: Annotated[str | None, Query(max_length=200)] = None,
+    employee_id: Annotated[str | None, Query(max_length=200)] = None,
+    approver_id: Annotated[str | None, Query(max_length=200)] = None,
+    policy_ref: Annotated[str | None, Query(max_length=200)] = None,
+    from_time: Annotated[datetime | None, Query(alias="from")] = None,
+    to_time: Annotated[datetime | None, Query(alias="to")] = None,
+    page: Annotated[int, Query(ge=1, le=1_000_000)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> AuditLogListResponse:
+    claim_id = claim_id or None
+    employee_id = employee_id or None
+    approver_id = approver_id or None
+    policy_ref = policy_ref or None
+    _validate_aware_time_bounds(from_time, to_time)
+
     store: WorkbenchStore = request.app.state.store
     policy: PolicyIndex | None = request.app.state.policy_index
     records, total = store.list_events(
@@ -1818,6 +1844,7 @@ def _list_audit_logs(
         claim_id=claim_id,
         employee_id=employee_id,
         approver_id=approver_id,
+        policy_ref=policy_ref,
         from_time=from_time,
         to_time=to_time,
     )
@@ -1826,6 +1853,82 @@ def _list_audit_logs(
         total=total,
         page=page,
         page_size=page_size,
+        corrupted_line_count=store.get_corrupted_line_count(),
+    )
+
+
+def _export_audit_logs(
+    request: Request,
+    export_format: Annotated[ExportFormat, Query(alias="format")] = "csv",
+    event_type: Annotated[EventTypeFilter | None, Query()] = None,
+    claim_id: Annotated[str | None, Query(max_length=200)] = None,
+    employee_id: Annotated[str | None, Query(max_length=200)] = None,
+    approver_id: Annotated[str | None, Query(max_length=200)] = None,
+    policy_ref: Annotated[str | None, Query(max_length=200)] = None,
+    from_time: Annotated[datetime | None, Query(alias="from")] = None,
+    to_time: Annotated[datetime | None, Query(alias="to")] = None,
+) -> StreamingResponse:
+    """
+    零写锁流式安全导出审计日志（CSV / JSONL）：
+    - 发响应头前完成参数/格式校验（422 VALIDATION_ERROR）、账本可读性探测
+      （503 AUDIT_LOG_READ_ERROR）与行数上限预检（422 EXPORT_LIMIT_EXCEEDED）；
+    - 流式输出期间绝不持有 AuditLogger._lock。
+    """
+    claim_id = claim_id or None
+    employee_id = employee_id or None
+    approver_id = approver_id or None
+    policy_ref = policy_ref or None
+    _validate_aware_time_bounds(from_time, to_time)
+
+    flt = AuditLogFilter(
+        event_type=event_type,
+        claim_id=claim_id,
+        employee_id=employee_id,
+        approver_id=approver_id,
+        policy_ref=policy_ref,
+        from_time=from_time,
+        to_time=to_time,
+    )
+    log_path: Path = request.app.state.log_path
+    max_export_rows: int = int(request.app.state.max_export_rows)
+    try:
+        prepared = prepare_audit_export(
+            log_path=log_path,
+            export_format=export_format,
+            flt=flt,
+            max_export_rows=max_export_rows,
+        )
+    except AuditLogReadError:
+        raise ApiError(
+            503,
+            "AUDIT_LOG_READ_ERROR",
+            "审计日志账本不可读，无法执行导出",
+            retryable=True,
+        ) from None
+    except ExportLimitExceededError as exc:
+        raise ApiError(
+            422,
+            "EXPORT_LIMIT_EXCEEDED",
+            str(exc),
+            details={
+                "matched_rows": exc.matched_rows,
+                "max_export_rows": exc.max_rows,
+            },
+        ) from None
+
+    store: WorkbenchStore = request.app.state.store
+    claim_export_meta = (
+        store.get_claim_export_meta() if export_format == "csv" else {}
+    )
+    return StreamingResponse(
+        stream_audit_export(
+            log_path=log_path,
+            prepared=prepared,
+            flt=flt,
+            claim_export_meta=claim_export_meta,
+        ),
+        media_type=prepared.media_type,
+        headers=prepared.headers,
     )
 
 
@@ -1913,6 +2016,9 @@ def _build_audit_event(
             status=entry.status,
             policy_version=entry.policy_version,
             alerts=tuple(_build_alert(alert, policy) for alert in entry.alerts),
+            override_reason=None,
+            original_policy_refs=[],
+            claim_reason=record.claim_reason,
             llm_called=entry.llm_called,
             steps_executed=entry.steps_executed,
             latency_ms=entry.latency_ms,
@@ -1926,6 +2032,9 @@ def _build_audit_event(
         claim_id=entry.claim_id,
         approver_id=entry.approver_id,
         decision=entry.decision,
+        override_reason=entry.override_reason,
+        original_policy_refs=list(entry.original_policy_refs),
+        claim_reason=record.claim_reason,
         decided_at=entry.decided_at,
         logged_at=entry.logged_at,
     )
@@ -2105,11 +2214,99 @@ def _register_routes(app: FastAPI) -> None:
         responses=_error_responses(),
         tags=["audit-logs"],
     )
+    app.add_api_route(
+        "/api/v1/audit-logs/export",
+        _export_audit_logs,
+        methods=["GET"],
+        response_class=StreamingResponse,
+        responses={
+            200: {
+                "description": (
+                    "零写锁流式审计日志导出（text/csv; charset=utf-8 或 "
+                    "application/x-ndjson; charset=utf-8），响应头携带 "
+                    "X-AuditGuard-Export-Rows 与 X-AuditGuard-Corrupted-Lines"
+                ),
+                "content": {
+                    "text/csv; charset=utf-8": {"schema": {"type": "string"}},
+                    "application/x-ndjson; charset=utf-8": {
+                        "schema": {"type": "string"}
+                    },
+                },
+            },
+            **_error_responses(503),
+            422: {
+                "model": ErrorResponse,
+                "description": (
+                    "参数/导出格式校验失败（VALIDATION_ERROR）"
+                    "或导出结果超过上限（EXPORT_LIMIT_EXCEEDED）"
+                ),
+            },
+            503: {
+                "model": ErrorResponse,
+                "description": "审计账本不可读（AUDIT_LOG_READ_ERROR）",
+            },
+        },
+        tags=["audit-logs"],
+    )
     app.include_router(
         create_eval_router(
             api_error_cls=ApiError,
             error_responses_fn=_error_responses,
         )
+    )
+
+
+_SPA_RESERVED_PREFIXES: tuple[str, ...] = ("api", "docs", "redoc", "openapi.json")
+
+
+def _register_spa_dist_routes(app: FastAPI, dist_dir: Path) -> None:
+    """
+    仅在 ``dist_dir/index.html`` 存在时挂载生产单端口 SPA 与静态资源托管路由：
+    - ``/api``、``/api/*``、``/docs``、``/redoc``、``/openapi.json`` 永不回落 ``index.html``；
+    - 所有静态路径经 ``resolve().is_relative_to(dist_root)`` 防目录穿越；
+    - 带扩展名的未知路径（如 ``/assets/missing.js``、``/unknown.png``）必须返回真实 404；
+    - ``/assets/*`` 使用 ``public, max-age=31536000, immutable``，``index.html`` 使用 ``no-cache``。
+    """
+    dist_root = dist_dir.resolve()
+    index_file = dist_root / "index.html"
+    if not index_file.is_file():
+        return
+
+    def _serve_spa_or_asset(full_path: str) -> Response:
+        rel = full_path.lstrip("/")
+        if rel:
+            head = rel.split("/", 1)[0]
+            if head in _SPA_RESERVED_PREFIXES:
+                raise StarletteHTTPException(status_code=404)
+            if "\\" in rel or "\x00" in rel:
+                raise StarletteHTTPException(status_code=404)
+
+            candidate = (dist_root / rel).resolve()
+            if not candidate.is_relative_to(dist_root):
+                raise StarletteHTTPException(status_code=404)
+
+            if candidate.is_file():
+                cache_control = (
+                    "public, max-age=31536000, immutable"
+                    if candidate.relative_to(dist_root).parts[:1] == ("assets",)
+                    else "no-cache"
+                )
+                return FileResponse(
+                    candidate, headers={"Cache-Control": cache_control}
+                )
+
+            if "." in PurePosixPath(rel).name:
+                raise StarletteHTTPException(status_code=404)
+
+        return FileResponse(
+            index_file, headers={"Cache-Control": "no-cache"}
+        )
+
+    app.add_api_route(
+        "/{full_path:path}",
+        _serve_spa_or_asset,
+        methods=["GET", "HEAD"],
+        include_in_schema=False,
     )
 
 
@@ -2120,6 +2317,8 @@ def create_app(
     policy_path: str | Path | None = None,
     dataset_path: str | Path | None = None,
     reports_dir: str | Path | None = None,
+    dist_dir: str | Path | None = None,
+    max_export_rows: int = DEFAULT_MAX_EXPORT_ROWS,
     auth_mode: str = "demo_unauthenticated",
     enable_file_lock: bool = True,
 ) -> FastAPI:
@@ -2165,6 +2364,9 @@ def create_app(
     )
     resolved_reports = _resolve_path(
         reports_dir, "AUDITGUARD_REPORTS_DIR", DEFAULT_REPORTS_DIR
+    )
+    resolved_dist = _resolve_path(
+        dist_dir, "AUDITGUARD_FRONTEND_DIST_DIR", DEFAULT_FRONTEND_DIST_DIR
     )
 
     policy_index: PolicyIndex | None
@@ -2212,6 +2414,8 @@ def create_app(
     app.state.policy_index = policy_index
     app.state.dataset_path = resolved_dataset
     app.state.reports_dir = resolved_reports
+    app.state.dist_dir = resolved_dist
+    app.state.max_export_rows = max_export_rows
     app.state.auth_mode = auth_mode
     app.state.log_path = resolved_log
     app.state.db_path = resolved_db
@@ -2238,4 +2442,5 @@ def create_app(
     app.add_middleware(_SecurityAndBodyLimitMiddleware)
     _register_exception_handlers(app)
     _register_routes(app)
+    _register_spa_dist_routes(app, resolved_dist)
     return app

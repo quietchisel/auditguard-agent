@@ -84,6 +84,17 @@
             "title": "Claim Id",
             "type": "string"
           },
+          "claim_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claim Reason"
+          },
           "decided_at": {
             "anyOf": [
               {
@@ -157,6 +168,24 @@
             "title": "Logged At",
             "type": "string"
           },
+          "original_policy_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Original Policy Refs",
+            "type": "array"
+          },
+          "override_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Override Reason"
+          },
           "policy_version": {
             "anyOf": [
               {
@@ -222,6 +251,12 @@
         "additionalProperties": false,
         "description": "审计事件分页列表。",
         "properties": {
+          "corrupted_line_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Corrupted Line Count",
+            "type": "integer"
+          },
           "items": {
             "default": [],
             "items": {
@@ -3434,6 +3469,23 @@
           },
           {
             "in": "query",
+            "name": "policy_ref",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Policy Ref"
+            }
+          },
+          {
+            "in": "query",
             "name": "from",
             "required": false,
             "schema": {
@@ -3544,6 +3596,221 @@
           }
         },
         "summary": " List Audit Logs",
+        "tags": [
+          "audit-logs"
+        ]
+      }
+    },
+    "/api/v1/audit-logs/export": {
+      "get": {
+        "description": "零写锁流式安全导出审计日志（CSV / JSONL）：\n- 发响应头前完成参数/格式校验（422 VALIDATION_ERROR）、账本可读性探测\n  （503 AUDIT_LOG_READ_ERROR）与行数上限预检（422 EXPORT_LIMIT_EXCEEDED）；\n- 流式输出期间绝不持有 AuditLogger._lock。",
+        "operationId": "_export_audit_logs_api_v1_audit_logs_export_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "default": "csv",
+              "enum": [
+                "csv",
+                "jsonl"
+              ],
+              "title": "Format",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "event_type",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "AUDIT_DECISION",
+                    "HUMAN_OVERRIDE"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Event Type"
+            }
+          },
+          {
+            "in": "query",
+            "name": "claim_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Claim Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "employee_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Employee Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "approver_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Approver Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "policy_ref",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Policy Ref"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "From"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "To"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-ndjson; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "text/csv; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "零写锁流式审计日志导出（text/csv; charset=utf-8 或 application/x-ndjson; charset=utf-8），响应头携带 X-AuditGuard-Export-Rows 与 X-AuditGuard-Corrupted-Lines"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求格式不合法"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求体超过 256 KB 上限"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "参数/导出格式校验失败（VALIDATION_ERROR）或导出结果超过上限（EXPORT_LIMIT_EXCEEDED）"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "服务内部错误，请稍后重试"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "审计账本不可读（AUDIT_LOG_READ_ERROR）"
+          }
+        },
+        "summary": " Export Audit Logs",
         "tags": [
           "audit-logs"
         ]

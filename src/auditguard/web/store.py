@@ -48,10 +48,11 @@ __all__ = [
     "ClaimProjection",
     "IdempotencyBeginResult",
     "JobAlreadyRunningError",
+    "RebuildIndexStats",
     "WorkbenchStore",
 ]
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 _V2_BASE_TABLES = frozenset(
     {
         "meta",
@@ -61,7 +62,8 @@ _V2_BASE_TABLES = frozenset(
         "idempotency_keys",
     }
 )
-_REQUIRED_TABLES = _V2_BASE_TABLES | frozenset({"batch_jobs"})
+_V3_BASE_TABLES = _V2_BASE_TABLES | frozenset({"batch_jobs"})
+_REQUIRED_TABLES = _V3_BASE_TABLES | frozenset({"audit_event_policy_refs"})
 _WAL_RETRY_BUDGET_SECONDS = 5.0
 
 RULE_ORDER: tuple[str, ...] = ("RULE_0", "RULE_A", "RULE_B", "RULE_C")
@@ -180,6 +182,29 @@ CREATE TABLE IF NOT EXISTS batch_jobs (
 )
 """
 
+_CREATE_EVENT_POLICY_REFS = """
+CREATE TABLE IF NOT EXISTS audit_event_policy_refs (
+    event_id TEXT NOT NULL,
+    policy_ref TEXT NOT NULL,
+    PRIMARY KEY (event_id, policy_ref)
+)
+"""
+
+_CREATE_EVENT_POLICY_REFS_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_audit_event_policy_refs_ref "
+    "ON audit_event_policy_refs(policy_ref)"
+)
+
+_CREATE_EVENTS_EMPLOYEE_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_audit_events_employee_id "
+    "ON audit_events(employee_id)"
+)
+
+_CREATE_EVENTS_APPROVER_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_audit_events_approver_id "
+    "ON audit_events(approver_id)"
+)
+
 _CREATE_BATCH_JOBS_INDEX = (
     "CREATE INDEX IF NOT EXISTS idx_batch_jobs_status_created "
     "ON batch_jobs(status, created_at_utc DESC)"
@@ -193,6 +218,9 @@ _CREATE_INDEXES: tuple[str, ...] = (
     "CREATE INDEX idx_events_claim ON audit_events(claim_id, seq)",
     "CREATE INDEX idx_events_type ON audit_events(event_type)",
     "CREATE INDEX idx_events_logged ON audit_events(logged_at)",
+    _CREATE_EVENTS_EMPLOYEE_INDEX,
+    _CREATE_EVENTS_APPROVER_INDEX,
+    _CREATE_EVENT_POLICY_REFS_INDEX,
     _CREATE_BATCH_JOBS_INDEX,
 )
 
@@ -226,10 +254,23 @@ class ClaimProjection:
 
 @dataclass(frozen=True)
 class AuditEventRecord:
-    """审计事件（JSONL 原始条目 + 其在账本中的顺序号）。"""
+    """审计事件（JSONL 原始条目 + 其在账本中的顺序号 + 可选快照事由）。"""
 
     seq: int
     entry: AuditDecisionLogEntry | HumanOverrideRecord
+    claim_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class RebuildIndexStats:
+    """SQLite 投影索引重建统计摘要。"""
+
+    valid_events: int
+    deduped_events: int
+    corrupted_lines: int
+    projected_claims: int
+    log_path: str
+    db_path: str
 
 
 @dataclass(frozen=True)
@@ -307,11 +348,17 @@ class _ClaimAggregate:
 class WorkbenchStore:
     """JSONL → SQLite WAL 只读投影，线程安全、可确定性重建。"""
 
-    def __init__(self, *, db_path: Path | str, log_path: Path | str) -> None:
+    def __init__(
+        self,
+        *,
+        db_path: Path | str,
+        log_path: Path | str,
+        recover_zombies: bool = True,
+    ) -> None:
         self._db_path = Path(db_path)
         self._log_path = Path(log_path)
         self._lock = threading.RLock()
-        if self._db_path.exists():
+        if recover_zombies and self._db_path.exists():
             try:
                 self.recover_zombie_batch_jobs()
             except sqlite3.DatabaseError:
@@ -334,6 +381,69 @@ class WorkbenchStore:
         """按 JSONL 指纹同步投影（幂等、可重复调用）。"""
         with self._lock:
             self._sync_unlocked()
+
+    def rebuild_index_only(self) -> RebuildIndexStats:
+        """
+        独立原位重建可重建投影表（``claims_projection`` / ``audit_events`` /
+        ``audit_event_policy_refs``），原封不动保留 ``claim_snapshots``、
+        ``idempotency_keys`` 与 ``batch_jobs``。
+        """
+        with self._lock:
+            # 探测账本可读性：不存在返回 0，目录或权限拒绝立即抛出 OSError。
+            AuditLogger(self._log_path).get_snapshot_size()
+            fingerprint = self._compute_fingerprint()
+            conn = self._connect()
+            try:
+                self._ensure_schema(conn)
+                return self._rebuild(conn, fingerprint)
+            finally:
+                conn.close()
+
+    def get_corrupted_line_count(self) -> int:
+        """返回最近一次同步/重建隔离的 JSONL 坏行数。"""
+        with self._lock:
+            self._sync_unlocked()
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT value FROM meta WHERE key = 'corrupted_line_count'"
+                ).fetchone()
+            finally:
+                conn.close()
+        if row is None:
+            return 0
+        try:
+            return max(0, int(row["value"]))
+        except (TypeError, ValueError):
+            return 0
+
+    def get_claim_export_meta(self) -> dict[str, tuple[str | None, str | None]]:
+        """
+        安全读取 ``claim_snapshots`` 中的 ``(amount, reason)`` 映射，
+        供流式导出按 ``claim_id`` 补全金额与报销事由；无快照或库未初始化时返回空映射。
+        """
+        with self._lock:
+            if not self._db_path.exists():
+                return {}
+            conn = self._connect()
+            try:
+                self._ensure_schema(conn)
+                rows = conn.execute(
+                    "SELECT claim_id, amount, reason, raw_claim_json "
+                    "FROM claim_snapshots"
+                ).fetchall()
+            except sqlite3.DatabaseError:
+                return {}
+            finally:
+                conn.close()
+
+        result: dict[str, tuple[str | None, str | None]] = {}
+        for row in rows:
+            claim_id = str(row["claim_id"])
+            amount = _resolve_snapshot_amount(row["amount"], row["raw_claim_json"])
+            reason = _resolve_snapshot_reason(row["reason"], row["raw_claim_json"])
+            result[claim_id] = (amount, reason)
+        return result
 
     def _sync_unlocked(self) -> None:
         fingerprint = self._compute_fingerprint()
@@ -433,19 +543,48 @@ class WorkbenchStore:
                     if "meta" in existing_tables
                     else None
                 )
-                if (
-                    version_row is not None
-                    and version_row["value"] == "2"
-                    and _V2_BASE_TABLES <= existing_tables
-                ):
-                    # v2 -> v3 原位增量迁移：严禁 DROP 既有核心业务表，仅补充 batch_jobs 与版本升级
-                    conn.execute(_CREATE_BATCH_JOBS)
-                    conn.execute(_CREATE_BATCH_JOBS_INDEX)
+                version_value = (
+                    str(version_row["value"]) if version_row is not None else None
+                )
+                can_migrate_v2 = (
+                    version_value == "2" and _V2_BASE_TABLES <= existing_tables
+                )
+                can_migrate_v3 = (
+                    version_value == "3" and _V3_BASE_TABLES <= existing_tables
+                )
+                if can_migrate_v2 or can_migrate_v3:
+                    # 严守 [红线 11]：v2 -> v3 -> v4 / v3 -> v4 原位增量迁移，
+                    # 严禁 DROP 既有不可重建表（claim_snapshots / idempotency_keys / batch_jobs）。
+                    if can_migrate_v2:
+                        conn.execute(_CREATE_BATCH_JOBS)
+                        conn.execute(_CREATE_BATCH_JOBS_INDEX)
+                    conn.execute(_CREATE_EVENT_POLICY_REFS)
+                    conn.execute(_CREATE_EVENT_POLICY_REFS_INDEX)
+                    conn.execute(_CREATE_EVENTS_EMPLOYEE_INDEX)
+                    conn.execute(_CREATE_EVENTS_APPROVER_INDEX)
+                    self._backfill_event_policy_refs(conn)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO meta(key, value) "
+                        "VALUES ('corrupted_line_count', '0')"
+                    )
+                    has_nonempty_log = False
+                    try:
+                        has_nonempty_log = (
+                            self._log_path.is_file()
+                            and self._log_path.stat().st_size > 0
+                        )
+                    except OSError:
+                        has_nonempty_log = False
+                    if has_nonempty_log:
+                        conn.execute(
+                            "DELETE FROM meta WHERE key = 'source_fingerprint'"
+                        )
                     conn.execute(
                         "UPDATE meta SET value = ? WHERE key = 'schema_version'",
                         (SCHEMA_VERSION,),
                     )
                 else:
+                    conn.execute("DROP TABLE IF EXISTS audit_event_policy_refs")
                     conn.execute("DROP TABLE IF EXISTS claims_projection")
                     conn.execute("DROP TABLE IF EXISTS audit_events")
                     conn.execute("DROP TABLE IF EXISTS claim_snapshots")
@@ -455,6 +594,7 @@ class WorkbenchStore:
                     conn.execute(_CREATE_META)
                     conn.execute(_CREATE_CLAIMS)
                     conn.execute(_CREATE_EVENTS)
+                    conn.execute(_CREATE_EVENT_POLICY_REFS)
                     conn.execute(_CREATE_CLAIM_SNAPSHOTS)
                     conn.execute(_CREATE_IDEMPOTENCY)
                     conn.execute(_CREATE_BATCH_JOBS)
@@ -464,13 +604,39 @@ class WorkbenchStore:
                         "INSERT INTO meta(key, value) VALUES ('schema_version', ?)",
                         (SCHEMA_VERSION,),
                     )
+                    conn.execute(
+                        "INSERT INTO meta(key, value) "
+                        "VALUES ('corrupted_line_count', '0')"
+                    )
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")
             raise
 
-    def _rebuild(self, conn: sqlite3.Connection, fingerprint: str) -> None:
-        entries = AuditLogger(self._log_path).read_entries(ignore_corrupted=True)
+    @staticmethod
+    def _backfill_event_policy_refs(conn: sqlite3.Connection) -> None:
+        """从既有 ``audit_events.entry_json`` 原位回填 ``audit_event_policy_refs``。"""
+        rows = conn.execute(
+            "SELECT event_id, entry_json FROM audit_events"
+        ).fetchall()
+        for row in rows:
+            try:
+                entry = _LOG_ADAPTER.validate_json(row["entry_json"])
+            except (ValidationError, ValueError):
+                continue
+            for policy_ref in _extract_entry_policy_refs(entry):
+                conn.execute(
+                    "INSERT OR IGNORE INTO audit_event_policy_refs("
+                    "event_id, policy_ref) VALUES (?, ?)",
+                    (row["event_id"], policy_ref),
+                )
+
+    def _rebuild(
+        self, conn: sqlite3.Connection, fingerprint: str
+    ) -> RebuildIndexStats:
+        entries, corrupted_lines = AuditLogger(
+            self._log_path
+        ).read_entries_with_stats(ignore_corrupted=True)
         conn.execute("BEGIN IMMEDIATE")
         try:
             snapshot_rows = conn.execute("SELECT * FROM claim_snapshots").fetchall()
@@ -479,6 +645,7 @@ class WorkbenchStore:
             }
 
             conn.execute("DELETE FROM claims_projection")
+            conn.execute("DELETE FROM audit_event_policy_refs")
             conn.execute("DELETE FROM audit_events")
 
             aggregates: dict[str, _ClaimAggregate] = {}
@@ -508,10 +675,23 @@ class WorkbenchStore:
                 "VALUES ('source_fingerprint', ?)",
                 (fingerprint,),
             )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) "
+                "VALUES ('corrupted_line_count', ?)",
+                (str(corrupted_lines),),
+            )
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")
             raise
+        return RebuildIndexStats(
+            valid_events=len(entries),
+            deduped_events=len(seen_event_ids),
+            corrupted_lines=corrupted_lines,
+            projected_claims=len(aggregates),
+            log_path=str(self._log_path),
+            db_path=str(self._db_path),
+        )
 
     @staticmethod
     def _insert_event(
@@ -549,6 +729,12 @@ class WorkbenchStore:
                 entry_json,
             ),
         )
+        for policy_ref in _extract_entry_policy_refs(entry):
+            conn.execute(
+                "INSERT OR IGNORE INTO audit_event_policy_refs("
+                "event_id, policy_ref) VALUES (?, ?)",
+                (entry.event_id, policy_ref),
+            )
 
     @staticmethod
     def _aggregate(
@@ -735,10 +921,14 @@ class WorkbenchStore:
             finally:
                 conn.close()
 
+        claim_reason = _resolve_snapshot_reason(
+            row["reason"], row["raw_claim_json"]
+        )
         events = tuple(
             AuditEventRecord(
                 seq=int(event_row["seq"]),
                 entry=_LOG_ADAPTER.validate_json(event_row["entry_json"]),
+                claim_reason=claim_reason,
             )
             for event_row in event_rows
         )
@@ -756,6 +946,7 @@ class WorkbenchStore:
         claim_id: str | None = None,
         employee_id: str | None = None,
         approver_id: str | None = None,
+        policy_ref: str | None = None,
         from_time: datetime | None = None,
         to_time: datetime | None = None,
     ) -> tuple[tuple[AuditEventRecord, ...], int]:
@@ -766,34 +957,45 @@ class WorkbenchStore:
             where: list[str] = []
             params: list[Any] = []
             if event_type:
-                where.append("event_type = ?")
+                where.append("e.event_type = ?")
                 params.append(event_type)
             if claim_id:
-                where.append("claim_id = ?")
+                where.append("e.claim_id = ?")
                 params.append(claim_id)
             if employee_id:
-                where.append("employee_id = ?")
+                where.append("e.employee_id = ?")
                 params.append(employee_id)
             if approver_id:
-                where.append("approver_id = ?")
+                where.append("e.approver_id = ?")
                 params.append(approver_id)
+            if policy_ref:
+                where.append(
+                    "EXISTS (SELECT 1 FROM audit_event_policy_refs pr "
+                    "WHERE pr.event_id = e.event_id AND pr.policy_ref = ?)"
+                )
+                params.append(policy_ref)
             if from_time is not None:
-                where.append("logged_at >= ?")
+                where.append("e.logged_at >= ?")
                 params.append(_utc_iso(from_time))
             if to_time is not None:
-                where.append("logged_at <= ?")
+                where.append("e.logged_at <= ?")
                 params.append(_utc_iso(to_time))
 
             where_sql = f" WHERE {' AND '.join(where)}" if where else ""
             conn = self._connect()
             try:
                 total = conn.execute(
-                    f"SELECT COUNT(*) AS count FROM audit_events{where_sql}",
+                    f"SELECT COUNT(*) AS count FROM audit_events e{where_sql}",
                     params,
                 ).fetchone()["count"]
                 rows = conn.execute(
-                    f"SELECT seq, entry_json FROM audit_events{where_sql} "
-                    "ORDER BY seq DESC LIMIT ? OFFSET ?",
+                    "SELECT e.seq, e.entry_json, "
+                    "cs.reason AS snapshot_reason, "
+                    "cs.raw_claim_json AS snapshot_raw_json "
+                    "FROM audit_events e "
+                    "LEFT JOIN claim_snapshots cs ON cs.claim_id = e.claim_id"
+                    f"{where_sql} "
+                    "ORDER BY e.seq DESC LIMIT ? OFFSET ?",
                     (*params, page_size, (page - 1) * page_size),
                 ).fetchall()
             finally:
@@ -803,6 +1005,9 @@ class WorkbenchStore:
             AuditEventRecord(
                 seq=int(row["seq"]),
                 entry=_LOG_ADAPTER.validate_json(row["entry_json"]),
+                claim_reason=_resolve_snapshot_reason(
+                    row["snapshot_reason"], row["snapshot_raw_json"]
+                ),
             )
             for row in rows
         )
@@ -1464,6 +1669,62 @@ def _parse_utc(value: str | None) -> datetime | None:
     if value is None:
         return None
     return datetime.fromisoformat(value)
+
+
+def _extract_entry_policy_refs(
+    entry: AuditDecisionLogEntry | HumanOverrideRecord,
+) -> tuple[str, ...]:
+    """提取单条审计事件的全部去重制度条款引用（覆盖 AUDIT_DECISION 与 HUMAN_OVERRIDE）。"""
+    seen: list[str] = []
+    if isinstance(entry, AuditDecisionLogEntry):
+        for alert in entry.alerts:
+            if alert.policy_ref and alert.policy_ref not in seen:
+                seen.append(alert.policy_ref)
+    else:
+        for ref in entry.original_policy_refs:
+            if ref and ref not in seen:
+                seen.append(ref)
+    return tuple(seen)
+
+
+def _resolve_snapshot_reason(
+    reason_col: Any, raw_claim_json: Any
+) -> str | None:
+    """从 claim_snapshots.reason 提取报销事由，缺失时安全回退至 raw_claim_json.reason。"""
+    if isinstance(reason_col, str) and reason_col:
+        return reason_col
+    if isinstance(raw_claim_json, str) and raw_claim_json:
+        try:
+            raw = json.loads(raw_claim_json)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(raw, dict):
+            raw_reason = raw.get("reason")
+            if isinstance(raw_reason, str) and raw_reason:
+                return raw_reason
+    return None
+
+
+def _resolve_snapshot_amount(
+    amount_col: Any, raw_claim_json: Any
+) -> str | None:
+    """从 claim_snapshots.amount 提取金额字符串，缺失时安全回退至 raw_claim_json.amount。"""
+    if isinstance(amount_col, str) and amount_col:
+        return amount_col
+    if isinstance(raw_claim_json, str) and raw_claim_json:
+        try:
+            raw = json.loads(raw_claim_json)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(raw, dict):
+            raw_amount = raw.get("amount")
+            if isinstance(raw_amount, bool):
+                return None
+            if isinstance(raw_amount, (int, float)):
+                return str(raw_amount)
+            if isinstance(raw_amount, str) and raw_amount.strip():
+                return raw_amount.strip()
+    return None
 
 
 def _escape_like(value: str) -> str:
