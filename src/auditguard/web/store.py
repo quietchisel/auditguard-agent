@@ -38,16 +38,20 @@ from auditguard.audit_log import (
     HumanOverrideRecord,
 )
 from auditguard.schemas import ExpenseClaim
+from auditguard.web.eval_schemas import BatchJobStatus, FaultInjectionMode
 
 __all__ = [
     "AuditEventRecord",
+    "BatchJobRecord",
+    "BatchJobStateConflictError",
     "ClaimDetailData",
     "ClaimProjection",
     "IdempotencyBeginResult",
+    "JobAlreadyRunningError",
     "WorkbenchStore",
 ]
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 _REQUIRED_TABLES = frozenset(
     {
         "meta",
@@ -55,6 +59,7 @@ _REQUIRED_TABLES = frozenset(
         "audit_events",
         "claim_snapshots",
         "idempotency_keys",
+        "batch_jobs",
     }
 )
 _WAL_RETRY_BUDGET_SECONDS = 5.0
@@ -151,6 +156,30 @@ CREATE TABLE idempotency_keys (
 )
 """
 
+_CREATE_BATCH_JOBS = """
+CREATE TABLE batch_jobs (
+    job_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    fault_injection TEXT NOT NULL,
+    dataset_sha256 TEXT NOT NULL,
+    checkpoint_schema_version INTEGER NOT NULL,
+    planned_count INTEGER NOT NULL,
+    completed_count INTEGER NOT NULL,
+    consecutive_llm_errors INTEGER NOT NULL,
+    aborted_at_case_id TEXT,
+    abort_reason TEXT,
+    resume_count INTEGER NOT NULL DEFAULT 0,
+    checkpoint_json TEXT NOT NULL,
+    latest_metrics_json TEXT,
+    report_id TEXT,
+    error_message TEXT,
+    created_at_utc TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL,
+    finished_at_utc TEXT
+)
+"""
+
 _CREATE_INDEXES: tuple[str, ...] = (
     "CREATE INDEX idx_claims_status ON claims_projection(effective_status)",
     "CREATE INDEX idx_claims_employee ON claims_projection(employee_id)",
@@ -159,6 +188,7 @@ _CREATE_INDEXES: tuple[str, ...] = (
     "CREATE INDEX idx_events_claim ON audit_events(claim_id, seq)",
     "CREATE INDEX idx_events_type ON audit_events(event_type)",
     "CREATE INDEX idx_events_logged ON audit_events(logged_at)",
+    "CREATE INDEX idx_batch_jobs_status_created ON batch_jobs(status, created_at_utc DESC)",
 )
 
 
@@ -205,6 +235,43 @@ class ClaimDetailData:
     events: tuple[AuditEventRecord, ...]
 
 
+class JobAlreadyRunningError(RuntimeError):
+    """已有处于 QUEUED 或 RUNNING 状态的活跃批量评测任务（单活冲突）。"""
+
+    def __init__(self, active_job_id: str) -> None:
+        super().__init__(f"已有活跃批量评测任务运行中: {active_job_id}")
+        self.active_job_id = active_job_id
+
+
+class BatchJobStateConflictError(RuntimeError):
+    """批量评测任务原子 CAS 状态翻转失败（状态不满足前置条件或任务不存在）。"""
+
+
+@dataclass(frozen=True)
+class BatchJobRecord:
+    """SQLite ``batch_jobs`` 持久化记录快照。"""
+
+    job_id: str
+    status: BatchJobStatus
+    mode: Literal["mock", "live"]
+    fault_injection: FaultInjectionMode
+    dataset_sha256: str
+    checkpoint_schema_version: int
+    planned_count: int
+    completed_count: int
+    consecutive_llm_errors: int
+    aborted_at_case_id: str | None
+    abort_reason: str | None
+    resume_count: int
+    checkpoint_json: str
+    latest_metrics_json: str | None
+    report_id: str | None
+    error_message: str | None
+    created_at_utc: str
+    updated_at_utc: str
+    finished_at_utc: str | None
+
+
 @dataclass(frozen=True)
 class IdempotencyBeginResult:
     """幂等键原子占位结果。"""
@@ -239,6 +306,12 @@ class WorkbenchStore:
         self._db_path = Path(db_path)
         self._log_path = Path(log_path)
         self._lock = threading.RLock()
+        if self._db_path.exists():
+            try:
+                self.recover_zombie_batch_jobs()
+            except sqlite3.DatabaseError:
+                # 若数据库损坏，留待后续 sync() 走标准自愈重建路径。
+                pass
 
     @property
     def db_path(self) -> Path:
@@ -346,12 +419,14 @@ class WorkbenchStore:
                 conn.execute("DROP TABLE IF EXISTS audit_events")
                 conn.execute("DROP TABLE IF EXISTS claim_snapshots")
                 conn.execute("DROP TABLE IF EXISTS idempotency_keys")
+                conn.execute("DROP TABLE IF EXISTS batch_jobs")
                 conn.execute("DROP TABLE IF EXISTS meta")
                 conn.execute(_CREATE_META)
                 conn.execute(_CREATE_CLAIMS)
                 conn.execute(_CREATE_EVENTS)
                 conn.execute(_CREATE_CLAIM_SNAPSHOTS)
                 conn.execute(_CREATE_IDEMPOTENCY)
+                conn.execute(_CREATE_BATCH_JOBS)
                 for statement in _CREATE_INDEXES:
                     conn.execute(statement)
                 conn.execute(
@@ -994,6 +1069,313 @@ class WorkbenchStore:
             finally:
                 conn.close()
 
+    # ──────────────────────────────────────────
+    # 批量评测任务持久化（batch_jobs：原子 CAS 状态机 + 启动僵尸自愈）
+    # ──────────────────────────────────────────
+
+    def recover_zombie_batch_jobs(self) -> int:
+        """
+        启动自愈：扫描所有遗留 ``QUEUED``/``RUNNING`` 状态的批量评测任务，
+        原子翻转为 ``ABORTED`` 并标记 ``abort_reason='SERVER_RESTARTED'``，
+        防止进程意外强杀后永久锁死 409，并允许用户断点续跑。
+        """
+        now_iso = _utc_iso(datetime.now(UTC))
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cursor = conn.execute(
+                        "UPDATE batch_jobs "
+                        "SET status = 'ABORTED', abort_reason = 'SERVER_RESTARTED', "
+                        "updated_at_utc = ?, finished_at_utc = COALESCE(finished_at_utc, ?) "
+                        "WHERE status IN ('QUEUED', 'RUNNING')",
+                        (now_iso, now_iso),
+                    )
+                    recovered = int(cursor.rowcount)
+                    conn.execute("COMMIT")
+                    return recovered
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+
+    def create_batch_job(
+        self,
+        *,
+        job_id: str,
+        mode: Literal["mock", "live"],
+        fault_injection: FaultInjectionMode,
+        dataset_sha256: str,
+        planned_count: int,
+        checkpoint_schema_version: int = 1,
+    ) -> BatchJobRecord:
+        """
+        单活校验 + 原子创建 ``QUEUED`` 批量评测任务：
+        同一事务内若已存在 ``QUEUED``/``RUNNING`` 任务，立即抛出 ``JobAlreadyRunningError``。
+        """
+        now_iso = _utc_iso(datetime.now(UTC))
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    active = conn.execute(
+                        "SELECT job_id FROM batch_jobs "
+                        "WHERE status IN ('QUEUED', 'RUNNING') LIMIT 1"
+                    ).fetchone()
+                    if active is not None:
+                        raise JobAlreadyRunningError(str(active["job_id"]))
+
+                    conn.execute(
+                        "INSERT INTO batch_jobs("
+                        "job_id, status, mode, fault_injection, dataset_sha256, "
+                        "checkpoint_schema_version, planned_count, completed_count, "
+                        "consecutive_llm_errors, aborted_at_case_id, abort_reason, "
+                        "resume_count, checkpoint_json, latest_metrics_json, report_id, "
+                        "error_message, created_at_utc, updated_at_utc, finished_at_utc"
+                        ") VALUES (?, 'QUEUED', ?, ?, ?, ?, ?, 0, 0, NULL, NULL, 0, ?, NULL, NULL, NULL, ?, ?, NULL)",
+                        (
+                            job_id,
+                            mode,
+                            fault_injection,
+                            dataset_sha256,
+                            checkpoint_schema_version,
+                            planned_count,
+                            '{"cases":[]}',
+                            now_iso,
+                            now_iso,
+                        ),
+                    )
+                    row = conn.execute(
+                        "SELECT * FROM batch_jobs WHERE job_id = ?", (job_id,)
+                    ).fetchone()
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+        assert row is not None
+        return _row_to_batch_job(row)
+
+    def get_batch_job(self, job_id: str) -> BatchJobRecord | None:
+        """按 ``job_id`` 查询批量评测任务快照，不存在返回 ``None``。"""
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._ensure_schema(conn)
+                row = conn.execute(
+                    "SELECT * FROM batch_jobs WHERE job_id = ?", (job_id,)
+                ).fetchone()
+            finally:
+                conn.close()
+        return _row_to_batch_job(row) if row is not None else None
+
+    def list_batch_jobs(self, *, limit: int = 50) -> tuple[BatchJobRecord, ...]:
+        """按创建时间倒序返回近期批量评测任务。"""
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._ensure_schema(conn)
+                rows = conn.execute(
+                    "SELECT * FROM batch_jobs "
+                    "ORDER BY created_at_utc DESC, job_id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            finally:
+                conn.close()
+        return tuple(_row_to_batch_job(row) for row in rows)
+
+    def transition_batch_job_status(
+        self,
+        *,
+        job_id: str,
+        expected_statuses: tuple[BatchJobStatus, ...],
+        new_status: BatchJobStatus,
+        aborted_at_case_id: str | None = None,
+        abort_reason: str | None = None,
+        report_id: str | None = None,
+        error_message: str | None = None,
+        latest_metrics_json: str | None = None,
+        completed_count: int | None = None,
+        consecutive_llm_errors: int | None = None,
+        finished: bool = False,
+    ) -> BatchJobRecord:
+        """
+        原子 CAS 状态迁移：仅当当前状态命中 ``expected_statuses`` 且 ``rowcount == 1``
+        时提交，杜绝并发双击 ``cancel``/``resume`` 造成状态倒退或双写。
+        """
+        if not expected_statuses:
+            raise ValueError("expected_statuses 不能为空")
+        now_iso = _utc_iso(datetime.now(UTC))
+        placeholders = ", ".join("?" for _ in expected_statuses)
+
+        set_clauses: list[str] = ["status = ?", "updated_at_utc = ?"]
+        params: list[Any] = [new_status, now_iso]
+
+        if aborted_at_case_id is not None:
+            set_clauses.append("aborted_at_case_id = ?")
+            params.append(aborted_at_case_id)
+        if abort_reason is not None:
+            set_clauses.append("abort_reason = ?")
+            params.append(abort_reason)
+        if report_id is not None:
+            set_clauses.append("report_id = ?")
+            params.append(report_id)
+        if error_message is not None:
+            set_clauses.append("error_message = ?")
+            params.append(error_message)
+        if latest_metrics_json is not None:
+            set_clauses.append("latest_metrics_json = ?")
+            params.append(latest_metrics_json)
+        if completed_count is not None:
+            set_clauses.append("completed_count = ?")
+            params.append(completed_count)
+        if consecutive_llm_errors is not None:
+            set_clauses.append("consecutive_llm_errors = ?")
+            params.append(consecutive_llm_errors)
+        if finished:
+            set_clauses.append("finished_at_utc = ?")
+            params.append(now_iso)
+
+        params.append(job_id)
+        params.extend(expected_statuses)
+
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cursor = conn.execute(
+                        f"UPDATE batch_jobs SET {', '.join(set_clauses)} "
+                        f"WHERE job_id = ? AND status IN ({placeholders})",
+                        params,
+                    )
+                    if cursor.rowcount != 1:
+                        raise BatchJobStateConflictError(
+                            f"任务 {job_id} 当前状态不允许迁移至 {new_status}"
+                        )
+                    row = conn.execute(
+                        "SELECT * FROM batch_jobs WHERE job_id = ?", (job_id,)
+                    ).fetchone()
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+        assert row is not None
+        return _row_to_batch_job(row)
+
+    def update_batch_job_checkpoint(
+        self,
+        *,
+        job_id: str,
+        completed_count: int,
+        consecutive_llm_errors: int,
+        checkpoint_json: str,
+        latest_metrics_json: str,
+    ) -> BatchJobRecord:
+        """逐题完成时原子落盘 Checkpoint 与滚动指标（仅允许处于 RUNNING 状态）。"""
+        now_iso = _utc_iso(datetime.now(UTC))
+        safe_checkpoint = checkpoint_json.encode("utf-8", errors="replace").decode(
+            "utf-8"
+        )
+        safe_metrics = latest_metrics_json.encode("utf-8", errors="replace").decode(
+            "utf-8"
+        )
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cursor = conn.execute(
+                        "UPDATE batch_jobs SET "
+                        "completed_count = ?, consecutive_llm_errors = ?, "
+                        "checkpoint_json = ?, latest_metrics_json = ?, updated_at_utc = ? "
+                        "WHERE job_id = ? AND status = 'RUNNING'",
+                        (
+                            completed_count,
+                            consecutive_llm_errors,
+                            safe_checkpoint,
+                            safe_metrics,
+                            now_iso,
+                            job_id,
+                        ),
+                    )
+                    if cursor.rowcount != 1:
+                        raise BatchJobStateConflictError(
+                            f"任务 {job_id} 不处于 RUNNING 状态，无法更新 Checkpoint"
+                        )
+                    row = conn.execute(
+                        "SELECT * FROM batch_jobs WHERE job_id = ?", (job_id,)
+                    ).fetchone()
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+        assert row is not None
+        return _row_to_batch_job(row)
+
+    def resume_batch_job_atomic(
+        self,
+        *,
+        job_id: str,
+        new_mode: Literal["mock", "live"],
+        new_fault_injection: FaultInjectionMode,
+    ) -> BatchJobRecord:
+        """
+        原子断点续跑：同一事务内校验无其他活跃任务（单活约束）且目标任务处于
+        ``ABORTED``/``CANCELLED``，原位翻转为 ``RUNNING``、重置连错计数并 ``resume_count += 1``。
+        """
+        now_iso = _utc_iso(datetime.now(UTC))
+        with self._lock:
+            conn = self._connect()
+            try:
+                self._ensure_schema(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    active = conn.execute(
+                        "SELECT job_id FROM batch_jobs "
+                        "WHERE status IN ('QUEUED', 'RUNNING') LIMIT 1"
+                    ).fetchone()
+                    if active is not None:
+                        raise JobAlreadyRunningError(str(active["job_id"]))
+
+                    cursor = conn.execute(
+                        "UPDATE batch_jobs SET "
+                        "status = 'RUNNING', mode = ?, fault_injection = ?, "
+                        "consecutive_llm_errors = 0, aborted_at_case_id = NULL, "
+                        "abort_reason = NULL, error_message = NULL, "
+                        "finished_at_utc = NULL, resume_count = resume_count + 1, "
+                        "updated_at_utc = ? "
+                        "WHERE job_id = ? AND status IN ('ABORTED', 'CANCELLED')",
+                        (new_mode, new_fault_injection, now_iso, job_id),
+                    )
+                    if cursor.rowcount != 1:
+                        raise BatchJobStateConflictError(
+                            f"任务 {job_id} 当前状态不允许断点续跑"
+                        )
+                    row = conn.execute(
+                        "SELECT * FROM batch_jobs WHERE job_id = ?", (job_id,)
+                    ).fetchone()
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
+            finally:
+                conn.close()
+        assert row is not None
+        return _row_to_batch_job(row)
+
     def close(self) -> None:
         """兼容显式关闭语义；当前实现每次操作独立连接，无需常驻句柄。"""
         return
@@ -1074,4 +1456,28 @@ def _row_to_projection(row: sqlite3.Row) -> ClaimProjection:
         ),
         nights=int(row["nights"]) if row["nights"] is not None else None,
         employee_level=row["employee_level"],
+    )
+
+
+def _row_to_batch_job(row: sqlite3.Row) -> BatchJobRecord:
+    return BatchJobRecord(
+        job_id=str(row["job_id"]),
+        status=row["status"],
+        mode=row["mode"],
+        fault_injection=row["fault_injection"],
+        dataset_sha256=str(row["dataset_sha256"]),
+        checkpoint_schema_version=int(row["checkpoint_schema_version"]),
+        planned_count=int(row["planned_count"]),
+        completed_count=int(row["completed_count"]),
+        consecutive_llm_errors=int(row["consecutive_llm_errors"]),
+        aborted_at_case_id=row["aborted_at_case_id"],
+        abort_reason=row["abort_reason"],
+        resume_count=int(row["resume_count"]),
+        checkpoint_json=str(row["checkpoint_json"]),
+        latest_metrics_json=row["latest_metrics_json"],
+        report_id=row["report_id"],
+        error_message=row["error_message"],
+        created_at_utc=str(row["created_at_utc"]),
+        updated_at_utc=str(row["updated_at_utc"]),
+        finished_at_utc=row["finished_at_utc"],
     )

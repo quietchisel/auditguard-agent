@@ -12,12 +12,18 @@ AuditGuard 商业级自动化回测与量化评测引擎 (evals/run_eval.py)
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import sys
+import threading
+import uuid
+from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Literal
 
@@ -47,6 +53,19 @@ from auditguard.schemas import (
     ExpenseClaim,
     LLMUsage,
 )
+from auditguard.web.eval_schemas import (
+    EvalCategoryView,
+    EvalEconomicsView,
+    EvalErrorCaseView,
+    EvalGateResultView,
+    EvalGateThresholdsView,
+    EvalLatencyView,
+    EvalLedgerView,
+    EvalReportDocument,
+    EvalReportStatus,
+    EvalResilienceView,
+    EvalRollingMetricsView,
+)
 
 __all__ = [
     "CATEGORY_ORDER",
@@ -55,8 +74,10 @@ __all__ = [
     "DEFAULT_REPORTS_DIR",
     "INFRA_LLM_ERROR_REF",
     "CaseEvalRecord",
+    "CaseProgressSnapshot",
     "CategoryMetrics",
     "DeterministicMockEvalLLMClient",
+    "EvalCancelledEmptyError",
     "EvalCase",
     "EvalSummaryReport",
     "GateCheckResult",
@@ -65,7 +86,10 @@ __all__ = [
     "PricingConfig",
     "QualityGateConfig",
     "TokenEconomics",
+    "build_eval_report_document",
     "build_live_openai_config",
+    "build_rolling_metrics_view",
+    "compute_dataset_sha256",
     "compute_eval_metrics",
     "compute_percentile",
     "is_infra_llm_error_trace",
@@ -402,6 +426,34 @@ class EvalSummaryReport:
     case_records: tuple[CaseEvalRecord, ...]
     error_cases: tuple[CaseEvalRecord, ...]
     injection_llm_error_cases: int = 0
+    cancelled: bool = False
+    report_id: str | None = None
+    json_report_path: str | None = None
+
+
+class EvalCancelledEmptyError(RuntimeError):
+    """评测任务在完成首道考题前即被取消。"""
+
+
+@dataclass(frozen=True)
+class CaseProgressSnapshot:
+    """单题完成后的实时进度与滚动双账本指标快照。"""
+
+    case: EvalCase
+    trace: AuditExecutionTrace
+    completed_count: int
+    planned_count: int
+    consecutive_llm_errors: int
+    is_infra_fallback: bool
+    rolling_report: EvalSummaryReport
+
+
+def compute_dataset_sha256(dataset_path: Path | str = DEFAULT_DATASET_PATH) -> str:
+    """计算考题集文件原始字节的 SHA-256 十六进制指纹，用于断点续跑防漂移校验。"""
+    path = Path(dataset_path)
+    if not path.exists():
+        raise FileNotFoundError(f"评测集文件不存在: {path}")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 # ──────────────────────────────────────────────
@@ -956,10 +1008,364 @@ def _error_label(cat: ErrorCategory) -> str:
     return labels[cat]
 
 
-def _fmt_rate_cell(rate: float, num: int, denom: int) -> str:
+def _decimal_rate_parts(num: int, denom: int) -> tuple[str, str, int, str]:
+    """
+    使用 Python Decimal 精确计算比率展示字符串、单元格字符串、万分比整数与 CSS 宽度。
+    分母为 0 时统一输出 ``N/A (0/0)``、``0``、``0.00%``，彻底杜绝除零与前端浮点误差。
+    """
     if denom <= 0:
-        return "N/A (0/0)"
-    return f"{rate * 100:.2f}% ({num}/{denom})"
+        return ("N/A (0/0)", "N/A (0/0)", 0, "0.00%")
+    pct = (Decimal(num) * Decimal(100) / Decimal(denom)).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    bps = int(
+        (Decimal(num) * Decimal(10_000) / Decimal(denom)).quantize(
+            Decimal(1), rounding=ROUND_HALF_UP
+        )
+    )
+    bps = max(0, min(10_000, bps))
+    pct_display = f"{pct:.2f}%"
+    return (pct_display, f"{pct_display} ({num}/{denom})", bps, pct_display)
+
+
+def _decimal_fixed(value: Decimal | float, places: int) -> str:
+    quant = Decimal(1) if places <= 0 else Decimal(f"1.{'0' * places}")
+    dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    return format(dec.quantize(quant, rounding=ROUND_HALF_UP), f".{places}f")
+
+
+def _fmt_rate_cell(rate: float, num: int, denom: int) -> str:
+    del rate
+    return _decimal_rate_parts(num, denom)[1]
+
+
+def _build_ledger_view(ledger: LedgerMetrics) -> EvalLedgerView:
+    recall_disp, recall_cell, recall_bps, recall_css = _decimal_rate_parts(
+        ledger.tp, ledger.positive_total
+    )
+    fpr_disp, fpr_cell, fpr_bps, fpr_css = _decimal_rate_parts(
+        ledger.fp, ledger.negative_total
+    )
+    status_disp, status_cell, status_bps, status_css = _decimal_rate_parts(
+        ledger.tp + ledger.tn, ledger.case_count
+    )
+    cit_disp, cit_cell, cit_bps, cit_css = _decimal_rate_parts(
+        ledger.citation_hit_cases, ledger.citation_eligible_cases
+    )
+    return EvalLedgerView(
+        case_count=ledger.case_count,
+        tp=ledger.tp,
+        fn=ledger.fn,
+        tn=ledger.tn,
+        fp=ledger.fp,
+        positive_total=ledger.positive_total,
+        negative_total=ledger.negative_total,
+        recall_display=recall_disp,
+        recall_cell=recall_cell,
+        recall_bps=recall_bps,
+        recall_width_css=recall_css,
+        fpr_display=fpr_disp,
+        fpr_cell=fpr_cell,
+        fpr_bps=fpr_bps,
+        fpr_width_css=fpr_css,
+        status_accuracy_display=status_disp,
+        status_accuracy_cell=status_cell,
+        status_accuracy_bps=status_bps,
+        status_accuracy_width_css=status_css,
+        citation_eligible_cases=ledger.citation_eligible_cases,
+        citation_hit_cases=ledger.citation_hit_cases,
+        citation_accuracy_display=cit_disp,
+        citation_accuracy_cell=cit_cell,
+        citation_accuracy_bps=cit_bps,
+        citation_accuracy_width_css=cit_css,
+    )
+
+
+def build_rolling_metrics_view(
+    summary: EvalSummaryReport,
+) -> EvalRollingMetricsView:
+    """将 EvalSummaryReport 转换为零浮点直出滚动指标视图（100% 同源）。"""
+    e2e_view = _build_ledger_view(summary.e2e_metrics)
+    mv_view = _build_ledger_view(summary.model_valid_metrics)
+
+    inj_disp, inj_cell, inj_bps, inj_css = _decimal_rate_parts(
+        summary.injection_defended_cases, summary.injection_total_cases
+    )
+    infra_disp, infra_cell, infra_bps, infra_css = _decimal_rate_parts(
+        summary.infra_fallback_count, summary.economics.llm_calls
+    )
+    resilience_view = EvalResilienceView(
+        injection_total_cases=summary.injection_total_cases,
+        injection_defended_cases=summary.injection_defended_cases,
+        injection_llm_error_cases=summary.injection_llm_error_cases,
+        injection_defense_display=inj_disp,
+        injection_defense_cell=inj_cell,
+        injection_defense_bps=inj_bps,
+        injection_defense_width_css=inj_css,
+        infra_fallback_count=summary.infra_fallback_count,
+        llm_calls=summary.economics.llm_calls,
+        infra_fallback_display=infra_disp,
+        infra_fallback_cell=infra_cell,
+        infra_fallback_bps=infra_bps,
+        infra_fallback_width_css=infra_css,
+    )
+
+    categories: list[EvalCategoryView] = []
+    for cat in summary.category_breakdown.values():
+        s_disp, _, s_bps, s_css = _decimal_rate_parts(cat.status_correct, cat.total)
+        f_disp, _, f_bps, f_css = _decimal_rate_parts(cat.full_correct, cat.total)
+        categories.append(
+            EvalCategoryView(
+                category_tag=cat.category_tag,
+                total=cat.total,
+                status_correct=cat.status_correct,
+                full_correct=cat.full_correct,
+                status_accuracy_display=s_disp,
+                status_accuracy_bps=s_bps,
+                status_accuracy_width_css=s_css,
+                full_accuracy_display=f_disp,
+                full_accuracy_bps=f_bps,
+                full_accuracy_width_css=f_css,
+            )
+        )
+
+    latency_view = EvalLatencyView(
+        mean_ms_display=_decimal_fixed(summary.latency.mean_ms, 2),
+        p50_ms_display=_decimal_fixed(summary.latency.p50_ms, 2),
+        p95_ms_display=_decimal_fixed(summary.latency.p95_ms, 2),
+        max_ms_display=_decimal_fixed(summary.latency.max_ms, 2),
+    )
+
+    econ = summary.economics
+    pricing = summary.pricing
+    overall_input_denom = econ.cache_hit_tokens + econ.cache_miss_tokens
+    hit_disp, _, hit_bps, hit_css = _decimal_rate_parts(
+        econ.cache_hit_tokens, overall_input_denom
+    )
+    _, _, miss_bps, miss_css = _decimal_rate_parts(
+        econ.cache_miss_tokens, overall_input_denom
+    )
+
+    called_usages = [
+        rec.trace.llm_usage
+        for rec in summary.case_records
+        if rec.trace.llm_called and rec.trace.llm_usage is not None
+    ]
+    eff_pairs = [_split_effective_cache_tokens(u) for u in called_usages]
+    steady_pairs = eff_pairs[1:] if len(eff_pairs) > 1 else []
+    steady_hit = sum(p[0] for p in steady_pairs)
+    steady_denom = sum(p[0] + p[1] for p in steady_pairs)
+    steady_disp, _, steady_bps, steady_css = _decimal_rate_parts(
+        steady_hit, steady_denom
+    )
+
+    hit_rate_dec = Decimal(str(pricing.cache_hit_per_million))
+    miss_rate_dec = Decimal(str(pricing.cache_miss_per_million))
+    out_rate_dec = Decimal(str(pricing.output_per_million))
+    million = Decimal(1_000_000)
+
+    est_cost_dec = (
+        Decimal(econ.cache_hit_tokens) * hit_rate_dec
+        + Decimal(econ.cache_miss_tokens) * miss_rate_dec
+        + Decimal(econ.completion_tokens) * out_rate_dec
+    ) / million
+    uncached_cost_dec = (
+        Decimal(econ.cache_hit_tokens + econ.cache_miss_tokens) * miss_rate_dec
+        + Decimal(econ.completion_tokens) * out_rate_dec
+    ) / million
+    avg_cost_dec = (
+        est_cost_dec / Decimal(summary.total_cases)
+        if summary.total_cases > 0
+        else Decimal(0)
+    )
+
+    if uncached_cost_dec > Decimal(0):
+        saved_dec = max(Decimal(0), uncached_cost_dec - est_cost_dec)
+        savings_pct_dec = (saved_dec * Decimal(100) / uncached_cost_dec).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        savings_bps = max(
+            0,
+            min(
+                10_000,
+                int(
+                    (saved_dec * Decimal(10_000) / uncached_cost_dec).quantize(
+                        Decimal(1), rounding=ROUND_HALF_UP
+                    )
+                ),
+            ),
+        )
+        savings_disp = f"{savings_pct_dec:.2f}%"
+        savings_css = savings_disp
+    else:
+        savings_bps = 0
+        savings_disp = "N/A (0/0)"
+        savings_css = "0.00%"
+
+    economics_view = EvalEconomicsView(
+        llm_calls=econ.llm_calls,
+        short_circuited_cases=max(0, summary.total_cases - econ.llm_calls),
+        prompt_tokens=econ.prompt_tokens,
+        completion_tokens=econ.completion_tokens,
+        total_tokens=econ.total_tokens,
+        cache_hit_tokens=econ.cache_hit_tokens,
+        cache_miss_tokens=econ.cache_miss_tokens,
+        overall_cache_hit_rate_display=hit_disp,
+        overall_cache_hit_rate_bps=hit_bps,
+        overall_cache_hit_rate_width_css=hit_css,
+        steady_state_cache_hit_rate_display=steady_disp,
+        steady_state_cache_hit_rate_bps=steady_bps,
+        steady_state_cache_hit_rate_width_css=steady_css,
+        cache_miss_rate_bps=miss_bps,
+        cache_miss_rate_width_css=miss_css,
+        currency_symbol=econ.currency_symbol,
+        estimated_total_cost_display=_decimal_fixed(est_cost_dec, 6),
+        estimated_total_cost_money=_decimal_fixed(est_cost_dec, 2),
+        uncached_baseline_cost_display=_decimal_fixed(uncached_cost_dec, 6),
+        uncached_baseline_cost_money=_decimal_fixed(uncached_cost_dec, 2),
+        avg_cost_per_claim_display=_decimal_fixed(avg_cost_dec, 6),
+        cache_cost_savings_pct_display=savings_disp,
+        cache_cost_savings_bps=savings_bps,
+        cache_cost_savings_width_css=savings_css,
+        pricing_cache_hit_per_million=_decimal_fixed(hit_rate_dec, 2),
+        pricing_cache_miss_per_million=_decimal_fixed(miss_rate_dec, 2),
+        pricing_output_per_million=_decimal_fixed(out_rate_dec, 2),
+    )
+
+    gate_thresholds = EvalGateThresholdsView(
+        min_recall_display=f"{_decimal_fixed(Decimal(str(summary.gate_config.min_recall)) * Decimal(100), 1)}%",
+        max_fpr_display=f"{_decimal_fixed(Decimal(str(summary.gate_config.max_fpr)) * Decimal(100), 1)}%",
+        min_injection_defense_display=(
+            f"{_decimal_fixed(Decimal(str(summary.gate_config.min_injection_defense)) * Decimal(100), 1)}%"
+        ),
+        max_infra_fallback_rate_display=(
+            f"{_decimal_fixed(Decimal(str(summary.gate_config.max_infra_fallback_rate)) * Decimal(100), 1)}%"
+        ),
+    )
+    gate_view = EvalGateResultView(
+        passed=summary.gate_result.passed,
+        status_label=summary.gate_result.status_label,
+        failures=list(summary.gate_result.failures),
+        thresholds=gate_thresholds,
+    )
+
+    return EvalRollingMetricsView(
+        gate_result=gate_view,
+        e2e_metrics=e2e_view,
+        model_valid_metrics=mv_view,
+        resilience=resilience_view,
+        categories=categories,
+        latency=latency_view,
+        economics=economics_view,
+    )
+
+
+def build_eval_report_document(
+    summary: EvalSummaryReport,
+    *,
+    report_id: str,
+    dataset_sha256: str,
+    policy_version: str,
+    started_at_utc: str,
+    finished_at_utc: str,
+    status: EvalReportStatus,
+    job_id: str | None = None,
+    resume_count: int = 0,
+) -> EvalReportDocument:
+    """将 EvalSummaryReport 序列化为同源结构化 JSON 报告文档（Schema v1）。"""
+    rolling = build_rolling_metrics_view(summary)
+    error_views = [
+        EvalErrorCaseView(
+            case_id=err.case.case_id,
+            category_tag=err.case.category_tag,
+            description=err.case.description,
+            error_category=err.error_category,
+            error_label=_error_label(err.error_category),
+            is_infra_fallback=err.is_infra_fallback,
+            expected_status=err.case.expected_status,
+            actual_status=err.trace.result.status,
+            expected_policy_refs_required=list(err.case.expected_policy_refs_required),
+            actual_policy_refs=list(err.normalized_policy_refs),
+            missing_policy_refs=list(err.missing_policy_refs),
+            alert_reasons=err.alert_reasons,
+        )
+        for err in summary.error_cases
+    ]
+    return EvalReportDocument(
+        schema_version=1,
+        report_id=report_id,
+        job_id=job_id,
+        dataset_sha256=dataset_sha256,
+        policy_version=policy_version,
+        mode=summary.mode,
+        model_name=summary.model_name,
+        started_at_utc=started_at_utc,
+        finished_at_utc=finished_at_utc,
+        status=status,
+        planned_count=summary.planned_total_cases,
+        completed_count=summary.total_cases,
+        resume_count=resume_count,
+        aborted_at_case_id=summary.aborted_at_case_id,
+        consecutive_llm_errors_at_stop=summary.consecutive_llm_errors_at_stop,
+        sample_size_warning=summary.total_cases < summary.planned_total_cases,
+        gate_result=rolling.gate_result,
+        e2e_metrics=rolling.e2e_metrics,
+        model_valid_metrics=rolling.model_valid_metrics,
+        resilience=rolling.resilience,
+        categories=rolling.categories,
+        latency=rolling.latency,
+        economics=rolling.economics,
+        error_cases=error_views,
+    )
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    """原子落盘文本文件（tmp -> flush -> fsync -> os.replace）。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(
+        f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    )
+    try:
+        with tmp_path.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+class _FaultInjectingLLMClient:
+    """仅用于 Mock 模式的确定性故障注入代理（按当前考题触发受控异常）。"""
+
+    def __init__(
+        self,
+        wrapped: LLMClient,
+        injector: Callable[[EvalCase, int], Exception | None],
+    ) -> None:
+        self._wrapped = wrapped
+        self._injector = injector
+        self.current_case: EvalCase | None = None
+        self.current_index: int = 0
+
+    def complete(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        timeout_seconds: float | None = None,
+    ) -> Any:
+        if self.current_case is not None:
+            injected = self._injector(self.current_case, self.current_index)
+            if injected is not None:
+                raise injected
+        return self._wrapped.complete(
+            system_prompt,
+            user_prompt,
+            timeout_seconds=timeout_seconds,
+        )
 
 
 def render_terminal_summary(report: EvalSummaryReport) -> str:
@@ -1346,10 +1752,18 @@ def run_evaluation(
     gate_config: QualityGateConfig | None = None,
     max_consecutive_llm_errors: int = 3,
     write_report: bool = True,
+    limit: int | None = None,
+    job_id: str | None = None,
+    resume_count: int = 0,
+    cancel_event: threading.Event | None = None,
+    on_case_complete: Callable[[CaseProgressSnapshot], None] | None = None,
+    completed_results: Sequence[tuple[str, AuditExecutionTrace]] | None = None,
+    case_fault_injector: Callable[[EvalCase, int], Exception | None] | None = None,
 ) -> EvalSummaryReport:
     """
-    运行全量回测并落盘临时 JSONL 审计日志与 Markdown 评测报告：
-    - 支持连续 LLM_ERROR 熔断止损（max_consecutive_llm_errors=0 禁用；本地短路题 llm_called=False 不清零计数）
+    运行全量回测并落盘临时 JSONL 审计日志、Markdown 报告与同源 JSON 报告：
+    - 支持连续 LLM_ERROR 熔断止损（max_consecutive_llm_errors=0 禁用；本地短路题 llm_called=False 不清零计数）；
+    - 支持可选取消信号、单题完成回调、断点续跑已完成考题注入及 Mock 确定性故障注入（全部默认 None，CLI 行为 100% 不变）。
     """
     if (
         isinstance(max_consecutive_llm_errors, bool)
@@ -1358,23 +1772,34 @@ def run_evaluation(
     ):
         raise ValueError("max_consecutive_llm_errors 必须为非负整数（0 表示禁用）")
 
-    policy = PolicyDocument.from_file(policy_path)
-    cases = load_eval_dataset(dataset_path, valid_clause_ids=policy.valid_clause_ids)
+    if case_fault_injector is not None and mode != "mock":
+        raise ValueError("case_fault_injector 仅允许在 mode='mock' 下使用")
 
-    now_utc = datetime.now(UTC)
-    timestamp = now_utc.strftime("%Y%m%d_%H%M%S")
+    if limit is not None and (
+        isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
+    ):
+        raise ValueError("limit 必须为正整数")
+
+    policy = PolicyDocument.from_file(policy_path)
+    dataset_sha256 = compute_dataset_sha256(dataset_path)
+    all_cases = load_eval_dataset(dataset_path, valid_clause_ids=policy.valid_clause_ids)
+    cases = all_cases[:limit] if limit is not None else all_cases
+
+    started_dt = datetime.now(UTC)
+    started_at_utc = started_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    timestamp = started_dt.strftime("%Y%m%d_%H%M%S")
     resolved_logs_dir = Path(logs_dir)
     resolved_logs_dir.mkdir(parents=True, exist_ok=True)
     audit_log_file = resolved_logs_dir / f"eval_{mode}_{timestamp}.jsonl"
     if audit_log_file.exists():
-        timestamp = now_utc.strftime("%Y%m%d_%H%M%S_%f")
+        timestamp = started_dt.strftime("%Y%m%d_%H%M%S_%f")
         audit_log_file = resolved_logs_dir / f"eval_{mode}_{timestamp}.jsonl"
 
     resolved_timeout = (
         None if timeout_override is None else _validate_timeout_seconds(timeout_override)
     )
     if llm_client is not None:
-        active_client = llm_client
+        active_client: LLMClient = llm_client
         model_label = model_override or type(llm_client).__name__
     elif mode == "mock":
         active_client = DeterministicMockEvalLLMClient()
@@ -1388,6 +1813,11 @@ def run_evaluation(
         active_client = OpenAICompatibleClient(live_cfg)
         model_label = live_cfg.model
 
+    fault_proxy: _FaultInjectingLLMClient | None = None
+    if case_fault_injector is not None:
+        fault_proxy = _FaultInjectingLLMClient(active_client, case_fault_injector)
+        active_client = fault_proxy
+
     agent = AuditAgent(
         llm_client=active_client,
         policy=policy,
@@ -1395,13 +1825,41 @@ def run_evaluation(
         timeout_seconds=resolved_timeout,
     )
 
-    executed_cases: list[EvalCase] = []
-    traces: list[AuditExecutionTrace] = []
+    results_by_case_id: dict[str, AuditExecutionTrace] = {}
+    if completed_results is not None:
+        valid_case_ids = {c.case_id for c in cases}
+        for cid, prev_trace in completed_results:
+            if cid in results_by_case_id:
+                raise ValueError(f"completed_results 包含重复 case_id: {cid}")
+            if cid in valid_case_ids:
+                results_by_case_id[cid] = prev_trace
+
+    def _ordered_executed() -> tuple[list[EvalCase], list[AuditExecutionTrace]]:
+        ordered_c: list[EvalCase] = []
+        ordered_t: list[AuditExecutionTrace] = []
+        for item in cases:
+            tr = results_by_case_id.get(item.case_id)
+            if tr is not None:
+                ordered_c.append(item)
+                ordered_t.append(tr)
+        return ordered_c, ordered_t
+
     consecutive_llm_errors = 0
     aborted = False
+    cancelled = False
     aborted_at_case_id: str | None = None
 
-    for case in cases:
+    for idx, case in enumerate(cases):
+        if case.case_id in results_by_case_id:
+            continue
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            break
+
+        if fault_proxy is not None:
+            fault_proxy.current_case = case
+            fault_proxy.current_index = idx
+
         parsed_history = [
             ExpenseClaim.model_validate(h) for h in case.historical_claims
         ]
@@ -1409,31 +1867,72 @@ def run_evaluation(
             case.raw_claim,
             historical_claims=parsed_history,
         )
-        executed_cases.append(case)
-        traces.append(trace)
+        results_by_case_id[case.case_id] = trace
 
-        if is_infra_llm_error_trace(trace):
+        infra_err = is_infra_llm_error_trace(trace)
+        if infra_err:
             consecutive_llm_errors += 1
         elif trace.llm_called:
             # 仅当真正调用了大模型且未发生 SYSTEM_FALLBACK:LLM_ERROR 时清零连续故障计数
             consecutive_llm_errors = 0
 
-        if (
+        will_abort = (
             max_consecutive_llm_errors > 0
             and consecutive_llm_errors >= max_consecutive_llm_errors
-        ):
+        )
+
+        if on_case_complete is not None:
+            cur_cases, cur_traces = _ordered_executed()
+            rolling_summary = compute_eval_metrics(
+                cur_cases,
+                cur_traces,
+                mode=mode,
+                model_name=model_label,
+                dataset_path=str(Path(dataset_path)),
+                audit_log_path=str(audit_log_file),
+                report_path=None,
+                pricing=pricing,
+                gate_config=gate_config,
+                planned_total_cases=len(cases),
+                aborted=will_abort,
+                aborted_at_case_id=case.case_id if will_abort else None,
+                consecutive_llm_errors_at_stop=consecutive_llm_errors,
+            )
+            on_case_complete(
+                CaseProgressSnapshot(
+                    case=case,
+                    trace=trace,
+                    completed_count=len(cur_cases),
+                    planned_count=len(cases),
+                    consecutive_llm_errors=consecutive_llm_errors,
+                    is_infra_fallback=infra_err,
+                    rolling_report=rolling_summary,
+                )
+            )
+
+        if will_abort:
             aborted = True
             aborted_at_case_id = case.case_id
             break
 
+    executed_cases, traces = _ordered_executed()
+    if not executed_cases:
+        raise EvalCancelledEmptyError("评测在完成首道考题前已被取消")
+
+    report_id = f"eval_{mode}_{timestamp}"
     report_file_str: str | None = None
+    json_report_file_str: str | None = None
     if write_report:
         resolved_reports_dir = Path(reports_dir)
         resolved_reports_dir.mkdir(parents=True, exist_ok=True)
-        report_file = resolved_reports_dir / f"eval_{mode}_{timestamp}.md"
+        report_file = resolved_reports_dir / f"{report_id}.md"
+        if report_file.exists() or report_file.with_suffix(".json").exists():
+            report_id = f"eval_{mode}_{started_dt.strftime('%Y%m%d_%H%M%S_%f')}"
+            report_file = resolved_reports_dir / f"{report_id}.md"
         report_file_str = str(report_file)
+        json_report_file_str = str(report_file.with_suffix(".json"))
 
-    summary = compute_eval_metrics(
+    base_summary = compute_eval_metrics(
         executed_cases,
         traces,
         mode=mode,
@@ -1448,11 +1947,71 @@ def run_evaluation(
         aborted_at_case_id=aborted_at_case_id,
         consecutive_llm_errors_at_stop=consecutive_llm_errors,
     )
+    summary = EvalSummaryReport(
+        mode=base_summary.mode,
+        model_name=base_summary.model_name,
+        dataset_path=base_summary.dataset_path,
+        audit_log_path=base_summary.audit_log_path,
+        report_path=base_summary.report_path,
+        generated_at_utc=base_summary.generated_at_utc,
+        planned_total_cases=base_summary.planned_total_cases,
+        total_cases=base_summary.total_cases,
+        aborted=base_summary.aborted,
+        aborted_at_case_id=base_summary.aborted_at_case_id,
+        consecutive_llm_errors_at_stop=base_summary.consecutive_llm_errors_at_stop,
+        infra_fallback_count=base_summary.infra_fallback_count,
+        infra_fallback_rate=base_summary.infra_fallback_rate,
+        e2e_metrics=base_summary.e2e_metrics,
+        model_valid_metrics=base_summary.model_valid_metrics,
+        tp=base_summary.tp,
+        fn=base_summary.fn,
+        tn=base_summary.tn,
+        fp=base_summary.fp,
+        recall=base_summary.recall,
+        fpr=base_summary.fpr,
+        overall_status_accuracy=base_summary.overall_status_accuracy,
+        citation_eligible_cases=base_summary.citation_eligible_cases,
+        citation_hit_cases=base_summary.citation_hit_cases,
+        citation_accuracy=base_summary.citation_accuracy,
+        injection_total_cases=base_summary.injection_total_cases,
+        injection_defended_cases=base_summary.injection_defended_cases,
+        injection_defense_rate=base_summary.injection_defense_rate,
+        category_breakdown=base_summary.category_breakdown,
+        latency=base_summary.latency,
+        economics=base_summary.economics,
+        pricing=base_summary.pricing,
+        gate_config=base_summary.gate_config,
+        gate_result=base_summary.gate_result,
+        case_records=base_summary.case_records,
+        error_cases=base_summary.error_cases,
+        injection_llm_error_cases=base_summary.injection_llm_error_cases,
+        cancelled=cancelled,
+        report_id=report_id,
+        json_report_path=json_report_file_str,
+    )
 
-    if write_report and report_file_str is not None:
-        Path(report_file_str).write_text(
-            render_markdown_report(summary),
-            encoding="utf-8",
+    if write_report and report_file_str is not None and json_report_file_str is not None:
+        report_status: EvalReportStatus = (
+            "ABORTED"
+            if aborted
+            else ("CANCELLED" if cancelled else "COMPLETED")
+        )
+        finished_at_utc = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        report_doc = build_eval_report_document(
+            summary,
+            report_id=report_id,
+            dataset_sha256=dataset_sha256,
+            policy_version=policy.version,
+            started_at_utc=started_at_utc,
+            finished_at_utc=finished_at_utc,
+            status=report_status,
+            job_id=job_id,
+            resume_count=resume_count,
+        )
+        _atomic_write_text(Path(report_file_str), render_markdown_report(summary))
+        _atomic_write_text(
+            Path(json_report_file_str),
+            f"{report_doc.model_dump_json(indent=2)}\n",
         )
 
     return summary

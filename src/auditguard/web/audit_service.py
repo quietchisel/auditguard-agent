@@ -238,6 +238,37 @@ class LiveQuotaGate:
             self._timestamps.append(now)
             return True
 
+    def remaining_quota(self, *, limit: int | None = None) -> int:
+        """返回当前 1 小时滑动窗口内剩余可用 Live 调用配额。"""
+        effective_limit = (
+            resolve_web_live_hourly_quota() if limit is None else limit
+        )
+        now = time.monotonic()
+        cutoff = now - self._window_seconds
+        with self._lock:
+            while self._timestamps and self._timestamps[0] <= cutoff:
+                self._timestamps.popleft()
+            return max(0, effective_limit - len(self._timestamps))
+
+    def try_consume_batch(
+        self, count: int, *, limit: int | None = None
+    ) -> bool:
+        """原子预检并扣减批量 Live 调用配额；剩余不足时零扣减并返回 ``False``。"""
+        if count <= 0:
+            return True
+        effective_limit = (
+            resolve_web_live_hourly_quota() if limit is None else limit
+        )
+        now = time.monotonic()
+        cutoff = now - self._window_seconds
+        with self._lock:
+            while self._timestamps and self._timestamps[0] <= cutoff:
+                self._timestamps.popleft()
+            if len(self._timestamps) + count > effective_limit:
+                return False
+            self._timestamps.extend(now for _ in range(count))
+            return True
+
     def get_semaphore(self) -> asyncio.Semaphore:
         """返回绑定到当前事件循环的并发闸（支持测试多事件循环隔离）。"""
         loop = asyncio.get_running_loop()

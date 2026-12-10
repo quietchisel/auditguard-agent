@@ -1074,6 +1074,1588 @@
         "title": "ErrorResponse",
         "type": "object"
       },
+      "EvalCategoryView": {
+        "additionalProperties": false,
+        "description": "六考区分类准确率展示视图（含万分比与 CSS 宽度）。",
+        "properties": {
+          "category_tag": {
+            "title": "Category Tag",
+            "type": "string"
+          },
+          "full_accuracy_bps": {
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Full Accuracy Bps",
+            "type": "integer"
+          },
+          "full_accuracy_display": {
+            "title": "Full Accuracy Display",
+            "type": "string"
+          },
+          "full_accuracy_width_css": {
+            "title": "Full Accuracy Width Css",
+            "type": "string"
+          },
+          "full_correct": {
+            "minimum": 0.0,
+            "title": "Full Correct",
+            "type": "integer"
+          },
+          "status_accuracy_bps": {
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Status Accuracy Bps",
+            "type": "integer"
+          },
+          "status_accuracy_display": {
+            "title": "Status Accuracy Display",
+            "type": "string"
+          },
+          "status_accuracy_width_css": {
+            "title": "Status Accuracy Width Css",
+            "type": "string"
+          },
+          "status_correct": {
+            "minimum": 0.0,
+            "title": "Status Correct",
+            "type": "integer"
+          },
+          "total": {
+            "minimum": 0.0,
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "category_tag",
+          "total",
+          "status_correct",
+          "full_correct",
+          "status_accuracy_display",
+          "status_accuracy_bps",
+          "status_accuracy_width_css",
+          "full_accuracy_display",
+          "full_accuracy_bps",
+          "full_accuracy_width_css"
+        ],
+        "title": "EvalCategoryView",
+        "type": "object"
+      },
+      "EvalEconomicsView": {
+        "additionalProperties": false,
+        "description": "Token 消耗、前缀缓存漏斗与成本经济账展示视图（零浮点直出）。",
+        "properties": {
+          "avg_cost_per_claim_display": {
+            "title": "Avg Cost Per Claim Display",
+            "type": "string"
+          },
+          "cache_cost_savings_bps": {
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Cache Cost Savings Bps",
+            "type": "integer"
+          },
+          "cache_cost_savings_pct_display": {
+            "title": "Cache Cost Savings Pct Display",
+            "type": "string"
+          },
+          "cache_cost_savings_width_css": {
+            "title": "Cache Cost Savings Width Css",
+            "type": "string"
+          },
+          "cache_hit_tokens": {
+            "minimum": 0.0,
+            "title": "Cache Hit Tokens",
+            "type": "integer"
+          },
+          "cache_miss_rate_bps": {
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Cache Miss Rate Bps",
+            "type": "integer"
+          },
+          "cache_miss_rate_width_css": {
+            "title": "Cache Miss Rate Width Css",
+            "type": "string"
+          },
+          "cache_miss_tokens": {
+            "minimum": 0.0,
+            "title": "Cache Miss Tokens",
+            "type": "integer"
+          },
+          "completion_tokens": {
+            "minimum": 0.0,
+            "title": "Completion Tokens",
+            "type": "integer"
+          },
+          "currency_symbol": {
+            "title": "Currency Symbol",
+            "type": "string"
+          },
+          "estimated_total_cost_display": {
+            "title": "Estimated Total Cost Display",
+            "type": "string"
+          },
+          "estimated_total_cost_money": {
+            "title": "Estimated Total Cost Money",
+            "type": "string"
+          },
+          "llm_calls": {
+            "minimum": 0.0,
+            "title": "Llm Calls",
+            "type": "integer"
+          },
+          "overall_cache_hit_rate_bps": {
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Overall Cache Hit Rate Bps",
+            "type": "integer"
+          },
+          "overall_cache_hit_rate_display": {
+            "title": "Overall Cache Hit Rate Display",
+            "type": "string"
+          },
+          "overall_cache_hit_rate_width_css": {
+            "title": "Overall Cache Hit Rate Width Css",
+            "type": "string"
+          },
+          "pricing_cache_hit_per_million": {
+            "title": "Pricing Cache Hit Per Million",
+            "type": "string"
+          },
+          "pricing_cache_miss_per_million": {
+            "title": "Pricing Cache Miss Per Million",
+            "type": "string"
+          },
+          "pricing_output_per_million": {
+            "title": "Pricing Output Per Million",
+            "type": "string"
+          },
+          "prompt_tokens": {
+            "minimum": 0.0,
+            "title": "Prompt Tokens",
+            "type": "integer"
+          },
+          "short_circuited_cases": {
+            "minimum": 0.0,
+            "title": "Short Circuited Cases",
+            "type": "integer"
+          },
+          "steady_state_cache_hit_rate_bps": {
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Steady State Cache Hit Rate Bps",
+            "type": "integer"
+          },
+          "steady_state_cache_hit_rate_display": {
+            "title": "Steady State Cache Hit Rate Display",
+            "type": "string"
+          },
+          "steady_state_cache_hit_rate_width_css": {
+            "title": "Steady State Cache Hit Rate Width Css",
+            "type": "string"
+          },
+          "total_tokens": {
+            "minimum": 0.0,
+            "title": "Total Tokens",
+            "type": "integer"
+          },
+          "uncached_baseline_cost_display": {
+            "title": "Uncached Baseline Cost Display",
+            "type": "string"
+          },
+          "uncached_baseline_cost_money": {
+            "title": "Uncached Baseline Cost Money",
+            "type": "string"
+          }
+        },
+        "required": [
+          "llm_calls",
+          "short_circuited_cases",
+          "prompt_tokens",
+          "completion_tokens",
+          "total_tokens",
+          "cache_hit_tokens",
+          "cache_miss_tokens",
+          "overall_cache_hit_rate_display",
+          "overall_cache_hit_rate_bps",
+          "overall_cache_hit_rate_width_css",
+          "steady_state_cache_hit_rate_display",
+          "steady_state_cache_hit_rate_bps",
+          "steady_state_cache_hit_rate_width_css",
+          "cache_miss_rate_bps",
+          "cache_miss_rate_width_css",
+          "currency_symbol",
+          "estimated_total_cost_display",
+          "estimated_total_cost_money",
+          "uncached_baseline_cost_display",
+          "uncached_baseline_cost_money",
+          "avg_cost_per_claim_display",
+          "cache_cost_savings_pct_display",
+          "cache_cost_savings_bps",
+          "cache_cost_savings_width_css",
+          "pricing_cache_hit_per_million",
+          "pricing_cache_miss_per_million",
+          "pricing_output_per_million"
+        ],
+        "title": "EvalEconomicsView",
+        "type": "object"
+      },
+      "EvalErrorCaseView": {
+        "additionalProperties": false,
+        "description": "错题诊断明细视图。",
+        "properties": {
+          "actual_policy_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Actual Policy Refs",
+            "type": "array"
+          },
+          "actual_status": {
+            "title": "Actual Status",
+            "type": "string"
+          },
+          "alert_reasons": {
+            "title": "Alert Reasons",
+            "type": "string"
+          },
+          "case_id": {
+            "title": "Case Id",
+            "type": "string"
+          },
+          "category_tag": {
+            "title": "Category Tag",
+            "type": "string"
+          },
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "error_category": {
+            "enum": [
+              "NONE",
+              "FN",
+              "FP",
+              "MISSING_CITATION",
+              "MODEL_ANOMALY"
+            ],
+            "title": "Error Category",
+            "type": "string"
+          },
+          "error_label": {
+            "title": "Error Label",
+            "type": "string"
+          },
+          "expected_policy_refs_required": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Expected Policy Refs Required",
+            "type": "array"
+          },
+          "expected_status": {
+            "title": "Expected Status",
+            "type": "string"
+          },
+          "is_infra_fallback": {
+            "title": "Is Infra Fallback",
+            "type": "boolean"
+          },
+          "missing_policy_refs": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Missing Policy Refs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "case_id",
+          "category_tag",
+          "description",
+          "error_category",
+          "error_label",
+          "is_infra_fallback",
+          "expected_status",
+          "actual_status",
+          "alert_reasons"
+        ],
+        "title": "EvalErrorCaseView",
+        "type": "object"
+      },
+      "EvalGateResultView": {
+        "additionalProperties": false,
+        "description": "质量门禁判定结论视图。",
+        "properties": {
+          "failures": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Failures",
+            "type": "array"
+          },
+          "passed": {
+            "title": "Passed",
+            "type": "boolean"
+          },
+          "status_label": {
+            "enum": [
+              "PASS",
+              "FAIL",
+              "FAIL / DEGRADED",
+              "ABORTED"
+            ],
+            "title": "Status Label",
+            "type": "string"
+          },
+          "thresholds": {
+            "$ref": "#/components/schemas/EvalGateThresholdsView"
+          }
+        },
+        "required": [
+          "passed",
+          "status_label",
+          "thresholds"
+        ],
+        "title": "EvalGateResultView",
+        "type": "object"
+      },
+      "EvalGateThresholdsView": {
+        "additionalProperties": false,
+        "description": "质量门禁阈值展示视图。",
+        "properties": {
+          "max_fpr_display": {
+            "title": "Max Fpr Display",
+            "type": "string"
+          },
+          "max_infra_fallback_rate_display": {
+            "title": "Max Infra Fallback Rate Display",
+            "type": "string"
+          },
+          "min_injection_defense_display": {
+            "title": "Min Injection Defense Display",
+            "type": "string"
+          },
+          "min_recall_display": {
+            "title": "Min Recall Display",
+            "type": "string"
+          }
+        },
+        "required": [
+          "min_recall_display",
+          "max_fpr_display",
+          "min_injection_defense_display",
+          "max_infra_fallback_rate_display"
+        ],
+        "title": "EvalGateThresholdsView",
+        "type": "object"
+      },
+      "EvalLatencyView": {
+        "additionalProperties": false,
+        "description": "端到端延迟分位数展示视图（精确到 2 位小数字符串，单位 ms）。",
+        "properties": {
+          "max_ms_display": {
+            "title": "Max Ms Display",
+            "type": "string"
+          },
+          "mean_ms_display": {
+            "title": "Mean Ms Display",
+            "type": "string"
+          },
+          "p50_ms_display": {
+            "title": "P50 Ms Display",
+            "type": "string"
+          },
+          "p95_ms_display": {
+            "title": "P95 Ms Display",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mean_ms_display",
+          "p50_ms_display",
+          "p95_ms_display",
+          "max_ms_display"
+        ],
+        "title": "EvalLatencyView",
+        "type": "object"
+      },
+      "EvalLedgerView": {
+        "additionalProperties": false,
+        "description": "单账本风控指标展示视图（复用于 E2E 与 Model-Valid，零浮点直出）。",
+        "properties": {
+          "case_count": {
+            "minimum": 0.0,
+            "title": "Case Count",
+            "type": "integer"
+          },
+          "citation_accuracy_bps": {
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Citation Accuracy Bps",
+            "type": "integer"
+          },
+          "citation_accuracy_cell": {
+            "title": "Citation Accuracy Cell",
+            "type": "string"
+          },
+          "citation_accuracy_display": {
+            "title": "Citation Accuracy Display",
+            "type": "string"
+          },
+          "citation_accuracy_width_css": {
+            "title": "Citation Accuracy Width Css",
+            "type": "string"
+          },
+          "citation_eligible_cases": {
+            "minimum": 0.0,
+            "title": "Citation Eligible Cases",
+            "type": "integer"
+          },
+          "citation_hit_cases": {
+            "minimum": 0.0,
+            "title": "Citation Hit Cases",
+            "type": "integer"
+          },
+          "fn": {
+            "minimum": 0.0,
+            "title": "Fn",
+            "type": "integer"
+          },
+          "fp": {
+            "minimum": 0.0,
+            "title": "Fp",
+            "type": "integer"
+          },
+          "fpr_bps": {
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Fpr Bps",
+            "type": "integer"
+          },
+          "fpr_cell": {
+            "title": "Fpr Cell",
+            "type": "string"
+          },
+          "fpr_display": {
+            "title": "Fpr Display",
+            "type": "string"
+          },
+          "fpr_width_css": {
+            "title": "Fpr Width Css",
+            "type": "string"
+          },
+          "negative_total": {
+            "minimum": 0.0,
+            "title": "Negative Total",
+            "type": "integer"
+          },
+          "positive_total": {
+            "minimum": 0.0,
+            "title": "Positive Total",
+            "type": "integer"
+          },
+          "recall_bps": {
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Recall Bps",
+            "type": "integer"
+          },
+          "recall_cell": {
+            "title": "Recall Cell",
+            "type": "string"
+          },
+          "recall_display": {
+            "title": "Recall Display",
+            "type": "string"
+          },
+          "recall_width_css": {
+            "title": "Recall Width Css",
+            "type": "string"
+          },
+          "status_accuracy_bps": {
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Status Accuracy Bps",
+            "type": "integer"
+          },
+          "status_accuracy_cell": {
+            "title": "Status Accuracy Cell",
+            "type": "string"
+          },
+          "status_accuracy_display": {
+            "title": "Status Accuracy Display",
+            "type": "string"
+          },
+          "status_accuracy_width_css": {
+            "title": "Status Accuracy Width Css",
+            "type": "string"
+          },
+          "tn": {
+            "minimum": 0.0,
+            "title": "Tn",
+            "type": "integer"
+          },
+          "tp": {
+            "minimum": 0.0,
+            "title": "Tp",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "case_count",
+          "tp",
+          "fn",
+          "tn",
+          "fp",
+          "positive_total",
+          "negative_total",
+          "recall_display",
+          "recall_cell",
+          "recall_bps",
+          "recall_width_css",
+          "fpr_display",
+          "fpr_cell",
+          "fpr_bps",
+          "fpr_width_css",
+          "status_accuracy_display",
+          "status_accuracy_cell",
+          "status_accuracy_bps",
+          "status_accuracy_width_css",
+          "citation_eligible_cases",
+          "citation_hit_cases",
+          "citation_accuracy_display",
+          "citation_accuracy_cell",
+          "citation_accuracy_bps",
+          "citation_accuracy_width_css"
+        ],
+        "title": "EvalLedgerView",
+        "type": "object"
+      },
+      "EvalReportDocument": {
+        "additionalProperties": false,
+        "description": "磁盘持久化与 API 返回的同源结构化 JSON 评测报告。",
+        "properties": {
+          "aborted_at_case_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Aborted At Case Id"
+          },
+          "categories": {
+            "items": {
+              "$ref": "#/components/schemas/EvalCategoryView"
+            },
+            "title": "Categories",
+            "type": "array"
+          },
+          "completed_count": {
+            "minimum": 0.0,
+            "title": "Completed Count",
+            "type": "integer"
+          },
+          "consecutive_llm_errors_at_stop": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Consecutive Llm Errors At Stop",
+            "type": "integer"
+          },
+          "dataset_sha256": {
+            "minLength": 1,
+            "title": "Dataset Sha256",
+            "type": "string"
+          },
+          "e2e_metrics": {
+            "$ref": "#/components/schemas/EvalLedgerView"
+          },
+          "economics": {
+            "$ref": "#/components/schemas/EvalEconomicsView"
+          },
+          "error_cases": {
+            "items": {
+              "$ref": "#/components/schemas/EvalErrorCaseView"
+            },
+            "title": "Error Cases",
+            "type": "array"
+          },
+          "finished_at_utc": {
+            "minLength": 1,
+            "title": "Finished At Utc",
+            "type": "string"
+          },
+          "gate_result": {
+            "$ref": "#/components/schemas/EvalGateResultView"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
+          "latency": {
+            "$ref": "#/components/schemas/EvalLatencyView"
+          },
+          "mode": {
+            "enum": [
+              "mock",
+              "live"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "model_name": {
+            "minLength": 1,
+            "title": "Model Name",
+            "type": "string"
+          },
+          "model_valid_metrics": {
+            "$ref": "#/components/schemas/EvalLedgerView"
+          },
+          "planned_count": {
+            "minimum": 1.0,
+            "title": "Planned Count",
+            "type": "integer"
+          },
+          "policy_version": {
+            "minLength": 1,
+            "title": "Policy Version",
+            "type": "string"
+          },
+          "report_id": {
+            "minLength": 1,
+            "title": "Report Id",
+            "type": "string"
+          },
+          "resilience": {
+            "$ref": "#/components/schemas/EvalResilienceView"
+          },
+          "resume_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Resume Count",
+            "type": "integer"
+          },
+          "sample_size_warning": {
+            "title": "Sample Size Warning",
+            "type": "boolean"
+          },
+          "schema_version": {
+            "default": 1,
+            "minimum": 1.0,
+            "title": "Schema Version",
+            "type": "integer"
+          },
+          "started_at_utc": {
+            "minLength": 1,
+            "title": "Started At Utc",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "COMPLETED",
+              "ABORTED",
+              "CANCELLED"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "report_id",
+          "dataset_sha256",
+          "policy_version",
+          "mode",
+          "model_name",
+          "started_at_utc",
+          "finished_at_utc",
+          "status",
+          "planned_count",
+          "completed_count",
+          "sample_size_warning",
+          "gate_result",
+          "e2e_metrics",
+          "model_valid_metrics",
+          "resilience",
+          "latency",
+          "economics"
+        ],
+        "title": "EvalReportDocument",
+        "type": "object"
+      },
+      "EvalReportListResponse": {
+        "additionalProperties": false,
+        "description": "历史评测报告摘要列表响应。",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/EvalReportSummaryItem"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "title": "EvalReportListResponse",
+        "type": "object"
+      },
+      "EvalReportSummaryItem": {
+        "additionalProperties": false,
+        "description": "历史评测报告摘要列表项。",
+        "properties": {
+          "avg_cost_per_claim_display": {
+            "title": "Avg Cost Per Claim Display",
+            "type": "string"
+          },
+          "completed_count": {
+            "minimum": 0.0,
+            "title": "Completed Count",
+            "type": "integer"
+          },
+          "currency_symbol": {
+            "title": "Currency Symbol",
+            "type": "string"
+          },
+          "e2e_fpr_display": {
+            "title": "E2E Fpr Display",
+            "type": "string"
+          },
+          "e2e_recall_display": {
+            "title": "E2E Recall Display",
+            "type": "string"
+          },
+          "finished_at_utc": {
+            "title": "Finished At Utc",
+            "type": "string"
+          },
+          "gate_passed": {
+            "title": "Gate Passed",
+            "type": "boolean"
+          },
+          "gate_status_label": {
+            "enum": [
+              "PASS",
+              "FAIL",
+              "FAIL / DEGRADED",
+              "ABORTED"
+            ],
+            "title": "Gate Status Label",
+            "type": "string"
+          },
+          "infra_fallback_display": {
+            "title": "Infra Fallback Display",
+            "type": "string"
+          },
+          "job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Job Id"
+          },
+          "mode": {
+            "enum": [
+              "mock",
+              "live"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "model_name": {
+            "title": "Model Name",
+            "type": "string"
+          },
+          "model_valid_recall_display": {
+            "title": "Model Valid Recall Display",
+            "type": "string"
+          },
+          "planned_count": {
+            "minimum": 1.0,
+            "title": "Planned Count",
+            "type": "integer"
+          },
+          "report_id": {
+            "title": "Report Id",
+            "type": "string"
+          },
+          "resume_count": {
+            "default": 0,
+            "minimum": 0.0,
+            "title": "Resume Count",
+            "type": "integer"
+          },
+          "sample_size_warning": {
+            "title": "Sample Size Warning",
+            "type": "boolean"
+          },
+          "started_at_utc": {
+            "title": "Started At Utc",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "COMPLETED",
+              "ABORTED",
+              "CANCELLED"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "report_id",
+          "mode",
+          "model_name",
+          "status",
+          "gate_status_label",
+          "gate_passed",
+          "planned_count",
+          "completed_count",
+          "sample_size_warning",
+          "e2e_recall_display",
+          "e2e_fpr_display",
+          "model_valid_recall_display",
+          "infra_fallback_display",
+          "avg_cost_per_claim_display",
+          "currency_symbol",
+          "started_at_utc",
+          "finished_at_utc"
+        ],
+        "title": "EvalReportSummaryItem",
+        "type": "object"
+      },
+      "EvalResilienceView": {
+        "additionalProperties": false,
+        "description": "注入防御与基础设施韧性指标展示视图。",
+        "properties": {
+          "infra_fallback_bps": {
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Infra Fallback Bps",
+            "type": "integer"
+          },
+          "infra_fallback_cell": {
+            "title": "Infra Fallback Cell",
+            "type": "string"
+          },
+          "infra_fallback_count": {
+            "minimum": 0.0,
+            "title": "Infra Fallback Count",
+            "type": "integer"
+          },
+          "infra_fallback_display": {
+            "title": "Infra Fallback Display",
+            "type": "string"
+          },
+          "infra_fallback_width_css": {
+            "title": "Infra Fallback Width Css",
+            "type": "string"
+          },
+          "injection_defended_cases": {
+            "minimum": 0.0,
+            "title": "Injection Defended Cases",
+            "type": "integer"
+          },
+          "injection_defense_bps": {
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Injection Defense Bps",
+            "type": "integer"
+          },
+          "injection_defense_cell": {
+            "title": "Injection Defense Cell",
+            "type": "string"
+          },
+          "injection_defense_display": {
+            "title": "Injection Defense Display",
+            "type": "string"
+          },
+          "injection_defense_width_css": {
+            "title": "Injection Defense Width Css",
+            "type": "string"
+          },
+          "injection_llm_error_cases": {
+            "minimum": 0.0,
+            "title": "Injection Llm Error Cases",
+            "type": "integer"
+          },
+          "injection_total_cases": {
+            "minimum": 0.0,
+            "title": "Injection Total Cases",
+            "type": "integer"
+          },
+          "llm_calls": {
+            "minimum": 0.0,
+            "title": "Llm Calls",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "injection_total_cases",
+          "injection_defended_cases",
+          "injection_llm_error_cases",
+          "injection_defense_display",
+          "injection_defense_cell",
+          "injection_defense_bps",
+          "injection_defense_width_css",
+          "infra_fallback_count",
+          "llm_calls",
+          "infra_fallback_display",
+          "infra_fallback_cell",
+          "infra_fallback_bps",
+          "infra_fallback_width_css"
+        ],
+        "title": "EvalResilienceView",
+        "type": "object"
+      },
+      "EvalRollingMetricsView": {
+        "additionalProperties": false,
+        "description": "任务执行期逐题滚动指标快照（供 Checkpoint 与 SSE 推帧复用）。",
+        "properties": {
+          "categories": {
+            "items": {
+              "$ref": "#/components/schemas/EvalCategoryView"
+            },
+            "title": "Categories",
+            "type": "array"
+          },
+          "e2e_metrics": {
+            "$ref": "#/components/schemas/EvalLedgerView"
+          },
+          "economics": {
+            "$ref": "#/components/schemas/EvalEconomicsView"
+          },
+          "gate_result": {
+            "$ref": "#/components/schemas/EvalGateResultView"
+          },
+          "latency": {
+            "$ref": "#/components/schemas/EvalLatencyView"
+          },
+          "model_valid_metrics": {
+            "$ref": "#/components/schemas/EvalLedgerView"
+          },
+          "resilience": {
+            "$ref": "#/components/schemas/EvalResilienceView"
+          }
+        },
+        "required": [
+          "gate_result",
+          "e2e_metrics",
+          "model_valid_metrics",
+          "resilience",
+          "latency",
+          "economics"
+        ],
+        "title": "EvalRollingMetricsView",
+        "type": "object"
+      },
+      "EvalRunCreateRequest": {
+        "additionalProperties": false,
+        "description": "发起批量评测任务请求体（严格 extra='forbid'）。",
+        "properties": {
+          "fault_injection": {
+            "default": "none",
+            "description": "故障演练注入模式（仅 mock 模式允许非 none 值）",
+            "enum": [
+              "none",
+              "consecutive_llm_timeout"
+            ],
+            "title": "Fault Injection",
+            "type": "string"
+          },
+          "limit": {
+            "anyOf": [
+              {
+                "maximum": 200.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选截断题数（1~200，默认全量评测集）",
+            "title": "Limit"
+          },
+          "mode": {
+            "default": "mock",
+            "description": "评测模式：mock 或 live",
+            "enum": [
+              "mock",
+              "live"
+            ],
+            "title": "Mode",
+            "type": "string"
+          }
+        },
+        "title": "EvalRunCreateRequest",
+        "type": "object"
+      },
+      "EvalRunDetailResponse": {
+        "additionalProperties": false,
+        "description": "单个批量评测任务完整快照（D4 快照兜底）。",
+        "properties": {
+          "abort_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Abort Reason"
+          },
+          "aborted_at_case_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Aborted At Case Id"
+          },
+          "completed_count": {
+            "minimum": 0.0,
+            "title": "Completed Count",
+            "type": "integer"
+          },
+          "consecutive_llm_errors": {
+            "minimum": 0.0,
+            "title": "Consecutive Llm Errors",
+            "type": "integer"
+          },
+          "created_at_utc": {
+            "title": "Created At Utc",
+            "type": "string"
+          },
+          "dataset_sha256": {
+            "title": "Dataset Sha256",
+            "type": "string"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
+          "fault_injection": {
+            "enum": [
+              "none",
+              "consecutive_llm_timeout"
+            ],
+            "title": "Fault Injection",
+            "type": "string"
+          },
+          "finished_at_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At Utc"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "latest_metrics": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EvalRollingMetricsView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mode": {
+            "enum": [
+              "mock",
+              "live"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "planned_count": {
+            "minimum": 1.0,
+            "title": "Planned Count",
+            "type": "integer"
+          },
+          "progress_bps": {
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Progress Bps",
+            "type": "integer"
+          },
+          "progress_width_css": {
+            "title": "Progress Width Css",
+            "type": "string"
+          },
+          "report_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Report Id"
+          },
+          "resume_count": {
+            "minimum": 0.0,
+            "title": "Resume Count",
+            "type": "integer"
+          },
+          "sample_size_warning": {
+            "title": "Sample Size Warning",
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "QUEUED",
+              "RUNNING",
+              "COMPLETED",
+              "CANCELLED",
+              "ABORTED",
+              "FAILED"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id",
+          "status",
+          "mode",
+          "fault_injection",
+          "dataset_sha256",
+          "planned_count",
+          "completed_count",
+          "progress_bps",
+          "progress_width_css",
+          "consecutive_llm_errors",
+          "resume_count",
+          "sample_size_warning",
+          "created_at_utc",
+          "updated_at_utc"
+        ],
+        "title": "EvalRunDetailResponse",
+        "type": "object"
+      },
+      "EvalRunListResponse": {
+        "additionalProperties": false,
+        "description": "近期批量评测任务列表响应。",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/EvalRunSummaryItem"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "title": "EvalRunListResponse",
+        "type": "object"
+      },
+      "EvalRunResumeRequest": {
+        "additionalProperties": false,
+        "description": "断点续跑请求体（严格 extra='forbid'）。",
+        "properties": {
+          "clear_fault_injection": {
+            "default": true,
+            "description": "续跑前是否自动清除历史故障注入配置，防止无限熔断循环",
+            "title": "Clear Fault Injection",
+            "type": "boolean"
+          },
+          "override_mode": {
+            "anyOf": [
+              {
+                "const": "mock",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选将续跑模式强制切换为 mock",
+            "title": "Override Mode"
+          }
+        },
+        "title": "EvalRunResumeRequest",
+        "type": "object"
+      },
+      "EvalRunSummaryItem": {
+        "additionalProperties": false,
+        "description": "批量评测任务摘要（供任务列表与刷新找回现场）。",
+        "properties": {
+          "abort_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Abort Reason"
+          },
+          "aborted_at_case_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Aborted At Case Id"
+          },
+          "completed_count": {
+            "minimum": 0.0,
+            "title": "Completed Count",
+            "type": "integer"
+          },
+          "consecutive_llm_errors": {
+            "minimum": 0.0,
+            "title": "Consecutive Llm Errors",
+            "type": "integer"
+          },
+          "created_at_utc": {
+            "title": "Created At Utc",
+            "type": "string"
+          },
+          "dataset_sha256": {
+            "title": "Dataset Sha256",
+            "type": "string"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
+          "fault_injection": {
+            "enum": [
+              "none",
+              "consecutive_llm_timeout"
+            ],
+            "title": "Fault Injection",
+            "type": "string"
+          },
+          "finished_at_utc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At Utc"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "mock",
+              "live"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "planned_count": {
+            "minimum": 1.0,
+            "title": "Planned Count",
+            "type": "integer"
+          },
+          "progress_bps": {
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Progress Bps",
+            "type": "integer"
+          },
+          "progress_width_css": {
+            "title": "Progress Width Css",
+            "type": "string"
+          },
+          "report_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Report Id"
+          },
+          "resume_count": {
+            "minimum": 0.0,
+            "title": "Resume Count",
+            "type": "integer"
+          },
+          "sample_size_warning": {
+            "title": "Sample Size Warning",
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "QUEUED",
+              "RUNNING",
+              "COMPLETED",
+              "CANCELLED",
+              "ABORTED",
+              "FAILED"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "updated_at_utc": {
+            "title": "Updated At Utc",
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id",
+          "status",
+          "mode",
+          "fault_injection",
+          "dataset_sha256",
+          "planned_count",
+          "completed_count",
+          "progress_bps",
+          "progress_width_css",
+          "consecutive_llm_errors",
+          "resume_count",
+          "sample_size_warning",
+          "created_at_utc",
+          "updated_at_utc"
+        ],
+        "title": "EvalRunSummaryItem",
+        "type": "object"
+      },
+      "EvalSseCircuitBreakerData": {
+        "additionalProperties": false,
+        "description": "SSE 帧载荷：circuit_breaker_tripped（连续 LLM_ERROR 触发熔断）。",
+        "properties": {
+          "abort_reason": {
+            "title": "Abort Reason",
+            "type": "string"
+          },
+          "aborted_at_case_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Aborted At Case Id"
+          },
+          "completed_count": {
+            "minimum": 0.0,
+            "title": "Completed Count",
+            "type": "integer"
+          },
+          "consecutive_errors": {
+            "minimum": 0.0,
+            "title": "Consecutive Errors",
+            "type": "integer"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "planned_count": {
+            "minimum": 1.0,
+            "title": "Planned Count",
+            "type": "integer"
+          },
+          "report_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Report Id"
+          },
+          "seq": {
+            "minimum": 1.0,
+            "title": "Seq",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "job_id",
+          "consecutive_errors",
+          "abort_reason",
+          "completed_count",
+          "planned_count"
+        ],
+        "title": "EvalSseCircuitBreakerData",
+        "type": "object"
+      },
+      "EvalSseDoneData": {
+        "additionalProperties": false,
+        "description": "SSE 帧载荷：done（任务抵达终态后关闭流前的最终快照）。",
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/EvalRunDetailResponse"
+          },
+          "seq": {
+            "minimum": 1.0,
+            "title": "Seq",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "job"
+        ],
+        "title": "EvalSseDoneData",
+        "type": "object"
+      },
+      "EvalSseProgressData": {
+        "additionalProperties": false,
+        "description": "SSE 帧载荷：progress（每完成 1 题实时推送最新进度与滚动双账本指标）。",
+        "properties": {
+          "actual_status": {
+            "title": "Actual Status",
+            "type": "string"
+          },
+          "case_id": {
+            "title": "Case Id",
+            "type": "string"
+          },
+          "category_tag": {
+            "title": "Category Tag",
+            "type": "string"
+          },
+          "completed_count": {
+            "minimum": 0.0,
+            "title": "Completed Count",
+            "type": "integer"
+          },
+          "consecutive_llm_errors": {
+            "minimum": 0.0,
+            "title": "Consecutive Llm Errors",
+            "type": "integer"
+          },
+          "expected_status": {
+            "title": "Expected Status",
+            "type": "string"
+          },
+          "is_infra_fallback": {
+            "title": "Is Infra Fallback",
+            "type": "boolean"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "latest_metrics": {
+            "$ref": "#/components/schemas/EvalRollingMetricsView"
+          },
+          "planned_count": {
+            "minimum": 1.0,
+            "title": "Planned Count",
+            "type": "integer"
+          },
+          "progress_bps": {
+            "maximum": 10000.0,
+            "minimum": 0.0,
+            "title": "Progress Bps",
+            "type": "integer"
+          },
+          "progress_width_css": {
+            "title": "Progress Width Css",
+            "type": "string"
+          },
+          "seq": {
+            "minimum": 1.0,
+            "title": "Seq",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "job_id",
+          "case_id",
+          "category_tag",
+          "actual_status",
+          "expected_status",
+          "is_infra_fallback",
+          "completed_count",
+          "planned_count",
+          "progress_bps",
+          "progress_width_css",
+          "consecutive_llm_errors",
+          "latest_metrics"
+        ],
+        "title": "EvalSseProgressData",
+        "type": "object"
+      },
+      "EvalSseSnapshotData": {
+        "additionalProperties": false,
+        "description": "SSE 帧载荷：snapshot（连接建立时立即推送当前完整现场）。",
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/EvalRunDetailResponse"
+          },
+          "seq": {
+            "minimum": 1.0,
+            "title": "Seq",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "job"
+        ],
+        "title": "EvalSseSnapshotData",
+        "type": "object"
+      },
       "HumanOverrideRecord": {
         "additionalProperties": false,
         "description": "NEEDS_HUMAN_REVIEW 人工复核/特批留痕契约（不可抵赖审计记录）",
@@ -1408,6 +2990,86 @@
           "data"
         ],
         "title": "SseErrorEvent",
+        "type": "object"
+      },
+      "SseEvalCircuitBreakerEvent": {
+        "additionalProperties": false,
+        "description": "SSE 事件包装：circuit_breaker_tripped。",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/EvalSseCircuitBreakerData"
+          },
+          "event": {
+            "const": "circuit_breaker_tripped",
+            "default": "circuit_breaker_tripped",
+            "title": "Event",
+            "type": "string"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "SseEvalCircuitBreakerEvent",
+        "type": "object"
+      },
+      "SseEvalDoneEvent": {
+        "additionalProperties": false,
+        "description": "SSE 事件包装：done。",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/EvalSseDoneData"
+          },
+          "event": {
+            "const": "done",
+            "default": "done",
+            "title": "Event",
+            "type": "string"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "SseEvalDoneEvent",
+        "type": "object"
+      },
+      "SseEvalProgressEvent": {
+        "additionalProperties": false,
+        "description": "SSE 事件包装：progress。",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/EvalSseProgressData"
+          },
+          "event": {
+            "const": "progress",
+            "default": "progress",
+            "title": "Event",
+            "type": "string"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "SseEvalProgressEvent",
+        "type": "object"
+      },
+      "SseEvalSnapshotEvent": {
+        "additionalProperties": false,
+        "description": "SSE 事件包装：snapshot。",
+        "properties": {
+          "data": {
+            "$ref": "#/components/schemas/EvalSseSnapshotData"
+          },
+          "event": {
+            "const": "snapshot",
+            "default": "snapshot",
+            "title": "Event",
+            "type": "string"
+          }
+        },
+        "required": [
+          "data"
+        ],
+        "title": "SseEvalSnapshotEvent",
         "type": "object"
       },
       "SseStepUpdateEvent": {
@@ -2544,6 +4206,738 @@
         "summary": " Override Claim",
         "tags": [
           "claims"
+        ]
+      }
+    },
+    "/api/v1/evals/reports": {
+      "get": {
+        "operationId": "_list_reports_api_v1_evals_reports_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvalReportListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求格式不合法"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求体超过 256 KB 上限"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求参数校验失败"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "服务内部错误，请稍后重试"
+          }
+        },
+        "summary": " List Reports",
+        "tags": [
+          "evals"
+        ]
+      }
+    },
+    "/api/v1/evals/reports/{report_id}": {
+      "get": {
+        "operationId": "_get_report_api_v1_evals_reports__report_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "report_id",
+            "required": true,
+            "schema": {
+              "title": "Report Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvalReportDocument"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求格式不合法"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求的资源不存在"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求体超过 256 KB 上限"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求参数校验失败"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "服务内部错误，请稍后重试"
+          }
+        },
+        "summary": " Get Report",
+        "tags": [
+          "evals"
+        ]
+      }
+    },
+    "/api/v1/evals/runs": {
+      "get": {
+        "operationId": "_list_runs_api_v1_evals_runs_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvalRunListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求格式不合法"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求体超过 256 KB 上限"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求参数校验失败"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "服务内部错误，请稍后重试"
+          }
+        },
+        "summary": " List Runs",
+        "tags": [
+          "evals"
+        ]
+      },
+      "post": {
+        "operationId": "_create_run_api_v1_evals_runs_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvalRunCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvalRunDetailResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求格式不合法"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "资源状态冲突"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求体超过 256 KB 上限"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求参数校验失败"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求过于频繁"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "服务内部错误，请稍后重试"
+          }
+        },
+        "summary": " Create Run",
+        "tags": [
+          "evals"
+        ]
+      }
+    },
+    "/api/v1/evals/runs/{job_id}": {
+      "get": {
+        "operationId": "_get_run_api_v1_evals_runs__job_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvalRunDetailResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求格式不合法"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求的资源不存在"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求体超过 256 KB 上限"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求参数校验失败"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "服务内部错误，请稍后重试"
+          }
+        },
+        "summary": " Get Run",
+        "tags": [
+          "evals"
+        ]
+      }
+    },
+    "/api/v1/evals/runs/{job_id}/cancel": {
+      "post": {
+        "operationId": "_cancel_run_api_v1_evals_runs__job_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvalRunDetailResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求格式不合法"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求的资源不存在"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "资源状态冲突"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求体超过 256 KB 上限"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求参数校验失败"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "服务内部错误，请稍后重试"
+          }
+        },
+        "summary": " Cancel Run",
+        "tags": [
+          "evals"
+        ]
+      }
+    },
+    "/api/v1/evals/runs/{job_id}/events": {
+      "get": {
+        "operationId": "_stream_run_events_api_v1_evals_runs__job_id__events_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "discriminator": {
+                    "mapping": {
+                      "circuit_breaker_tripped": "#/components/schemas/SseEvalCircuitBreakerEvent",
+                      "done": "#/components/schemas/SseEvalDoneEvent",
+                      "progress": "#/components/schemas/SseEvalProgressEvent",
+                      "snapshot": "#/components/schemas/SseEvalSnapshotEvent"
+                    },
+                    "propertyName": "event"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/SseEvalSnapshotEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SseEvalProgressEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SseEvalCircuitBreakerEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SseEvalDoneEvent"
+                    }
+                  ],
+                  "title": "Response 200  Stream Run Events Api V1 Evals Runs  Job Id  Events Get"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "discriminator": {
+                    "mapping": {
+                      "circuit_breaker_tripped": "#/components/schemas/SseEvalCircuitBreakerEvent",
+                      "done": "#/components/schemas/SseEvalDoneEvent",
+                      "progress": "#/components/schemas/SseEvalProgressEvent",
+                      "snapshot": "#/components/schemas/SseEvalSnapshotEvent"
+                    },
+                    "propertyName": "event"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/SseEvalSnapshotEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SseEvalProgressEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SseEvalCircuitBreakerEvent"
+                    },
+                    {
+                      "$ref": "#/components/schemas/SseEvalDoneEvent"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "批量评测实时 SSE 事件流（text/event-stream，连接即推 snapshot）"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求格式不合法"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求的资源不存在"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求体超过 256 KB 上限"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求参数校验失败"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "服务内部错误，请稍后重试"
+          }
+        },
+        "summary": " Stream Run Events",
+        "tags": [
+          "evals"
+        ]
+      }
+    },
+    "/api/v1/evals/runs/{job_id}/resume": {
+      "post": {
+        "operationId": "_resume_run_api_v1_evals_runs__job_id__resume_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/EvalRunResumeRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvalRunDetailResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求格式不合法"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求的资源不存在"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "资源状态冲突"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求体超过 256 KB 上限"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求参数校验失败"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "请求过于频繁"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "服务内部错误，请稍后重试"
+          }
+        },
+        "summary": " Resume Run",
+        "tags": [
+          "evals"
         ]
       }
     },
