@@ -9,8 +9,10 @@ PR #9 波次 A 确定性后端测试（零 time.sleep）：
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
+import sqlite3
 import sys
 import threading
 from datetime import UTC, datetime
@@ -20,6 +22,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -29,9 +32,17 @@ from auditguard.agent import DEFAULT_POLICY_PATH
 from auditguard.schemas import Alert, AuditExecutionTrace, AuditResult, LLMUsage
 from auditguard.web.app import create_app
 from auditguard.web.audit_service import LiveApiKeyNotConfiguredError
-from auditguard.web.eval_schemas import EvalReportDocument
+from auditguard.web.eval_schemas import EvalReportDocument, EvalRunSummaryItem
 from auditguard.web.eval_service import EvalJobManager
-from auditguard.web.store import WorkbenchStore
+from auditguard.web.store import (
+    _CREATE_CLAIM_SNAPSHOTS,
+    _CREATE_CLAIMS,
+    _CREATE_EVENTS,
+    _CREATE_IDEMPOTENCY,
+    _CREATE_META,
+    BatchJobStateConflictError,
+    WorkbenchStore,
+)
 from evals.run_eval import (
     DEFAULT_DATASET_PATH,
     INFRA_LLM_ERROR_REF,
@@ -632,3 +643,345 @@ def test_full_40_case_eval_never_pollutes_main_audit_ledger(
         ).json()
         assert after_lines == before_lines
         assert after_claims["total"] == before_claims["total"] == 1
+
+
+# ──────────────────────────────────────────────
+# 5. PR #9 独立红队审查 P0 / P1 / P2 回归防线
+# ──────────────────────────────────────────────
+
+
+def test_p0_1_v2_to_v3_in_place_migration_preserves_snapshots_and_idempotency(
+    tmp_path: Path,
+) -> None:
+    """P0-1 回归：v2 数据库原位迁移至 v3 严禁 DROP 既有核心业务表，历史快照与幂等记录 100% 无损。"""
+    db_path = tmp_path / "legacy_v2.db"
+    log_path = tmp_path / "audit.jsonl"
+
+    # 手工构造真实 SCHEMA_VERSION = "2" 的旧版 SQLite 数据库（不含 batch_jobs 表）
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(_CREATE_META)
+        conn.execute(_CREATE_CLAIMS)
+        conn.execute(_CREATE_EVENTS)
+        conn.execute(_CREATE_CLAIM_SNAPSHOTS)
+        conn.execute(_CREATE_IDEMPOTENCY)
+        conn.execute("INSERT INTO meta(key, value) VALUES ('schema_version', '2')")
+        conn.execute(
+            "INSERT INTO claim_snapshots("
+            "claim_id, raw_claim_json, amount, merchant, reason, category, city, "
+            "claim_date, nights, employee_level, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "EXP-V2-001",
+                '{"claim_id":"EXP-V2-001","amount":"388.50"}',
+                "388.50",
+                "历史商户A",
+                "出差工作餐",
+                "meal",
+                "北京",
+                "2026-03-01",
+                None,
+                "staff",
+                "2026-03-01T10:00:00.000000+00:00",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO idempotency_keys("
+            "idempotency_key, endpoint, request_sha256, status, status_code, "
+            "response_json, created_at_utc"
+            ") VALUES (?, ?, ?, 'COMPLETED', 200, ?, ?)",
+            (
+                "idem-v2-key-01",
+                "POST /api/v1/claims/audit",
+                "b" * 64,
+                '{"claim_id":"EXP-V2-001","status":"AUTO_PASS"}',
+                "2026-03-01T10:00:00.000000+00:00",
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # 初始化新版 WorkbenchStore：应触发原位 v2 -> v3 增量迁移
+    store = WorkbenchStore(db_path=db_path, log_path=log_path)
+    assert store.list_batch_jobs() == ()
+
+    verify_conn = sqlite3.connect(str(db_path))
+    verify_conn.row_factory = sqlite3.Row
+    try:
+        ver_row = verify_conn.execute(
+            "SELECT value FROM meta WHERE key = 'schema_version'"
+        ).fetchone()
+        assert ver_row is not None
+        assert ver_row["value"] == "3"
+
+        tables = {
+            row["name"]
+            for row in verify_conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        assert "batch_jobs" in tables
+
+        snap_row = verify_conn.execute(
+            "SELECT * FROM claim_snapshots WHERE claim_id = 'EXP-V2-001'"
+        ).fetchone()
+        assert snap_row is not None
+        assert snap_row["amount"] == "388.50"
+        assert snap_row["merchant"] == "历史商户A"
+
+        idem_row = verify_conn.execute(
+            "SELECT * FROM idempotency_keys WHERE idempotency_key = 'idem-v2-key-01'"
+        ).fetchone()
+        assert idem_row is not None
+        assert idem_row["status"] == "COMPLETED"
+        assert idem_row["status_code"] == 200
+    finally:
+        verify_conn.close()
+
+
+def test_p1_1_sse_bounded_queue_preserves_terminal_frames_when_full(
+    eval_app_factory,
+) -> None:
+    """P1-1 回归：SSE 订阅队列有界（maxsize=256），队满时广播终态帧不抛异常且终态帧必达。"""
+    app = eval_app_factory()
+    manager: EvalJobManager = app.state.eval_job_manager
+    store: WorkbenchStore = app.state.store
+
+    record = store.create_batch_job(
+        job_id="evaljob_sse_bounded_01",
+        mode="mock",
+        fault_injection="none",
+        dataset_sha256="c" * 64,
+        planned_count=300,
+    )
+
+    async def _run_check() -> None:
+        loop = asyncio.get_running_loop()
+        sub = manager.subscribe(record.job_id, loop)
+        try:
+            assert sub.subscriber.queue.maxsize == 256
+            # 填满 256 条进度帧 + 额外溢出进度帧
+            for idx in range(1, 270):
+                manager._broadcast(
+                    record.job_id,
+                    idx + 1,
+                    "progress",
+                    json.dumps({"seq": idx + 1}),
+                )
+            # 再广播终态帧（circuit_breaker_tripped 与 done）
+            manager._broadcast(
+                record.job_id,
+                500,
+                "circuit_breaker_tripped",
+                json.dumps({"seq": 500}),
+            )
+            manager._broadcast(
+                record.job_id,
+                501,
+                "done",
+                json.dumps({"seq": 501}),
+            )
+            # 冲刷 event loop 回调队列
+            await asyncio.sleep(0)
+
+            assert sub.subscriber.queue.qsize() <= 256
+            drained: list[tuple[int, str, str]] = []
+            while not sub.subscriber.queue.empty():
+                drained.append(sub.subscriber.queue.get_nowait())
+            events = [name for _, name, _ in drained]
+            assert "circuit_breaker_tripped" in events
+            assert events[-1] == "done"
+        finally:
+            manager.unsubscribe(record.job_id, sub.subscriber)
+
+    asyncio.run(_run_check())
+
+
+def test_p1_2_live_quota_is_not_leaked_on_409_conflict_or_start_failure(
+    eval_app_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-2 回归：Live 模式触发 409 JOB_ALREADY_RUNNING 或建单失败后，小时配额零泄漏。"""
+    monkeypatch.setenv("AUDITGUARD_WEB_LIVE_HOURLY_QUOTA", "50")
+    app = eval_app_factory()
+    app.state.live_llm_factory = app.state.mock_llm_factory
+    manager: EvalJobManager = app.state.eval_job_manager
+    quota_gate = app.state.live_quota_gate
+
+    reached_case_1 = threading.Event()
+    release_gate = threading.Event()
+
+    def _observer(_case_id: str, completed_count: int) -> None:
+        if completed_count == 1:
+            reached_case_1.set()
+            assert release_gate.wait(timeout=10.0)
+
+    manager.case_observer = _observer
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        r1 = client.post("/api/v1/evals/runs", json={"mode": "mock", "limit": 4})
+        assert r1.status_code == 202
+        job_id = r1.json()["job_id"]
+        assert reached_case_1.wait(timeout=10.0)
+
+        before_quota = quota_gate.remaining_quota()
+        assert before_quota == 50
+
+        # 运行中发起 Live 批量评测 -> 409，配额不得被泄漏扣减
+        dup_live = client.post(
+            "/api/v1/evals/runs", json={"mode": "live", "limit": 10}
+        )
+        assert dup_live.status_code == 409
+        assert dup_live.json()["error"]["code"] == "JOB_ALREADY_RUNNING"
+        assert quota_gate.remaining_quota() == before_quota
+
+        client.post(f"/api/v1/evals/runs/{job_id}/cancel")
+        release_gate.set()
+        assert manager.wait_for_idle(timeout_seconds=10.0)
+
+        # 模拟 create_batch_job 在预扣配额后抛出状态冲突异常 -> 必须完整退回配额并返回 409
+        original_create = app.state.store.create_batch_job
+
+        def _failing_create(*args: Any, **kwargs: Any) -> Any:
+            raise BatchJobStateConflictError("simulated db conflict after quota reserve")
+
+        monkeypatch.setattr(app.state.store, "create_batch_job", _failing_create)
+        conflict_resp = client.post(
+            "/api/v1/evals/runs", json={"mode": "live", "limit": 12}
+        )
+        assert conflict_resp.status_code == 409
+        assert conflict_resp.json()["error"]["code"] == "INVALID_JOB_STATE"
+        assert quota_gate.remaining_quota() == before_quota
+        monkeypatch.setattr(app.state.store, "create_batch_job", original_create)
+
+
+def test_p1_3_start_run_and_concurrent_cancel_race_never_500_or_leaves_ghost_thread(
+    eval_app_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1-3 回归：start_run 与并发 cancel_run 在启动窗口交错时不抛 500、不留幽灵线程。"""
+    app = eval_app_factory()
+    manager: EvalJobManager = app.state.eval_job_manager
+    store: WorkbenchStore = app.state.store
+    original_transition = store.transition_batch_job_status
+    cancel_triggered = False
+
+    def _race_transition(*args: Any, **kwargs: Any) -> Any:
+        nonlocal cancel_triggered
+        result = original_transition(*args, **kwargs)
+        if not cancel_triggered and kwargs.get("new_status") == "RUNNING":
+            cancel_triggered = True
+            # 在 start_run 刚写完 RUNNING、尚未启动工作线程前并发调用 cancel_run
+            manager.cancel_run(kwargs["job_id"])
+        return result
+
+    monkeypatch.setattr(store, "transition_batch_job_status", _race_transition)
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        resp = client.post("/api/v1/evals/runs", json={"mode": "mock", "limit": 5})
+        assert resp.status_code == 202
+        data = resp.json()
+        assert data["status"] == "CANCELLED"
+        assert manager.wait_for_idle(timeout_seconds=5.0)
+        assert manager._active_job_id is None
+        assert manager._active_thread is None
+
+
+def test_p2_1_resume_resets_completed_count_to_valid_non_error_cases(
+    eval_app_factory,
+) -> None:
+    """P2-1 回归：熔断后断点续跑，初始 completed_count 重置为剔除 LLM_ERROR 后的有效已完成题数。"""
+    app = eval_app_factory()
+    manager: EvalJobManager = app.state.eval_job_manager
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        r1 = client.post(
+            "/api/v1/evals/runs",
+            json={
+                "mode": "mock",
+                "limit": 6,
+                "fault_injection": "consecutive_llm_timeout",
+            },
+        )
+        assert r1.status_code == 202
+        job_id = r1.json()["job_id"]
+        assert manager.wait_for_idle(timeout_seconds=10.0)
+
+        aborted = client.get(f"/api/v1/evals/runs/{job_id}").json()
+        assert aborted["status"] == "ABORTED"
+        assert aborted["completed_count"] == 3
+
+        # 3 题均为 LLM_ERROR，续跑时有效已完成题数应重置为 0
+        reached_first = threading.Event()
+        release_first = threading.Event()
+
+        def _observer(_case_id: str, completed_count: int) -> None:
+            if completed_count == 1:
+                reached_first.set()
+                assert release_first.wait(timeout=10.0)
+
+        manager.case_observer = _observer
+        resume_resp = client.post(f"/api/v1/evals/runs/{job_id}/resume")
+        assert resume_resp.status_code == 202
+        assert resume_resp.json()["completed_count"] == 0
+        assert resume_resp.json()["resume_count"] == 1
+
+        assert reached_first.wait(timeout=10.0)
+        release_first.set()
+        assert manager.wait_for_idle(timeout_seconds=10.0)
+
+
+def test_p2_2_seq_counters_bounded_and_preserves_active_job(
+    eval_app_factory,
+) -> None:
+    """P2-2 回归：EvalJobManager._seq_counters 有界淘汰最旧非活跃 job_id，绝不淘汰活跃任务。"""
+    app = eval_app_factory()
+    manager: EvalJobManager = app.state.eval_job_manager
+    manager._active_job_id = "evaljob_pinned_active"
+    try:
+        assert manager._next_seq("evaljob_pinned_active") == 1
+        for i in range(300):
+            manager._next_seq(f"evaljob_hist_{i:04d}")
+        assert len(manager._seq_counters) <= 256
+        assert "evaljob_pinned_active" in manager._seq_counters
+    finally:
+        manager._active_job_id = None
+
+
+def test_p2_3_width_css_pattern_rejects_malformed_values() -> None:
+    """P2-3 回归：所有 *_width_css 字段严格拒绝非法 CSS 宽度注入或越界百分比。"""
+    valid_payload: dict[str, Any] = {
+        "job_id": "evaljob_css_01",
+        "status": "RUNNING",
+        "mode": "mock",
+        "fault_injection": "none",
+        "dataset_sha256": "d" * 64,
+        "planned_count": 40,
+        "completed_count": 20,
+        "progress_bps": 5000,
+        "progress_width_css": "50.00%",
+        "consecutive_llm_errors": 0,
+        "resume_count": 0,
+        "sample_size_warning": True,
+        "created_at_utc": "2026-12-10T00:00:00Z",
+        "updated_at_utc": "2026-12-10T00:00:01Z",
+    }
+    for ok_css in ("0%", "0.00%", "50%", "50.5%", "99.99%", "100%", "100.00%"):
+        item = EvalRunSummaryItem.model_validate(
+            {**valid_payload, "progress_width_css": ok_css}
+        )
+        assert item.progress_width_css == ok_css
+
+    for bad_css in (
+        "101%",
+        "100.01%",
+        "-5%",
+        "50.123%",
+        "50px",
+        "NaN%",
+        "50%; background:url(javascript:alert(1))",
+        "",
+    ):
+        with pytest.raises(ValidationError):
+            EvalRunSummaryItem.model_validate(
+                {**valid_payload, "progress_width_css": bad_css}
+            )

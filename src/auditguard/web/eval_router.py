@@ -189,6 +189,13 @@ def create_eval_router(
                 details={"active_job_id": exc.active_job_id},
                 retryable=True,
             ) from None
+        except BatchJobStateConflictError:
+            raise _raise_api_error(
+                409,
+                "INVALID_JOB_STATE",
+                "当前批量评测任务状态冲突，无法启动新任务",
+                retryable=True,
+            ) from None
 
     @router.get(
         "/runs/{job_id}",

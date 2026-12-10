@@ -63,6 +63,8 @@ function EvalsDashboardWorkspace() {
   const streamRunIdRef = useRef(0);
   const abortControllerRef = useRef<AbortController | null>(null);
   const initializedRef = useRef(false);
+  const liveJobRef = useRef<EvalRunDetailResponse | null>(null);
+  liveJobRef.current = liveJob;
 
   const reportsQuery = useEvalReports(client);
   const runsQuery = useEvalRuns({ limit: 20 }, client);
@@ -71,6 +73,9 @@ function EvalsDashboardWorkspace() {
     client,
   );
   const runSnapshotQuery = useEvalRun(activeJobId ?? undefined, client, {
+    enabled:
+      Boolean(activeJobId) &&
+      (snapshotFallbackActive || (viewingLiveRun && !sseConnected)),
     refetchInterval: snapshotFallbackActive ? 1500 : false,
   });
 
@@ -258,15 +263,35 @@ function EvalsDashboardWorkspace() {
     if (!snap || snap.job_id !== activeJobId) {
       return;
     }
+    const currentLive = liveJobRef.current;
+    if (
+      currentLive &&
+      currentLive.job_id === snap.job_id &&
+      snap.resume_count < currentLive.resume_count
+    ) {
+      return;
+    }
+
     setLiveJob((prev) => {
-      if (
-        prev &&
-        prev.job_id === snap.job_id &&
-        isActiveJobStatus(prev.status) &&
-        isActiveJobStatus(snap.status) &&
-        prev.completed_count > snap.completed_count
-      ) {
-        return prev;
+      if (prev && prev.job_id === snap.job_id) {
+        if (snap.resume_count < prev.resume_count) {
+          return prev;
+        }
+        if (snap.resume_count === prev.resume_count) {
+          if (
+            !isActiveJobStatus(prev.status) &&
+            isActiveJobStatus(snap.status)
+          ) {
+            return prev;
+          }
+          if (
+            isActiveJobStatus(prev.status) &&
+            isActiveJobStatus(snap.status) &&
+            prev.completed_count > snap.completed_count
+          ) {
+            return prev;
+          }
+        }
       }
       return snap;
     });
@@ -651,6 +676,7 @@ function EvalsDashboardWorkspace() {
             circuitBreakerTripped={displayedCircuitBreakerTripped}
             abortedAtCaseId={displayedAbortedAtCaseId}
             abortReason={displayedAbortReason}
+            errorMessage={liveJob?.error_message ?? null}
             completedCount={displayedCompletedCount}
             plannedCount={displayedPlannedCount}
             sampleSizeWarning={displayedSampleSizeWarning}

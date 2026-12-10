@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -577,28 +578,38 @@ describe("Evals Dashboard (PR #9 Wave B)", () => {
     await screen.findByTestId("drilldown-row-CASE-FN-1");
 
     // Filter FN
-    fireEvent.click(screen.getByTestId("drilldown-filter-FN"));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("drilldown-filter-FN"));
+    });
     expect(screen.getByTestId("drilldown-row-CASE-FN-1")).toBeInTheDocument();
     expect(screen.queryByTestId("drilldown-row-CASE-FP-1")).toBeNull();
     expect(screen.queryByTestId("drilldown-row-CASE-CIT-1")).toBeNull();
 
     // Expand FN detail
-    fireEvent.click(screen.getByTestId("drilldown-row-CASE-FN-1"));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("drilldown-row-CASE-FN-1"));
+    });
     expect(screen.getByTestId("drilldown-detail-CASE-FN-1")).toHaveTextContent(
       "POL-3.1",
     );
 
     // Filter FP
-    fireEvent.click(screen.getByTestId("drilldown-filter-FP"));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("drilldown-filter-FP"));
+    });
     expect(screen.getByTestId("drilldown-row-CASE-FP-1")).toBeInTheDocument();
     expect(screen.queryByTestId("drilldown-row-CASE-FN-1")).toBeNull();
 
     // Filter MISSING_CITATION
-    fireEvent.click(screen.getByTestId("drilldown-filter-MISSING_CITATION"));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("drilldown-filter-MISSING_CITATION"));
+    });
     expect(screen.getByTestId("drilldown-row-CASE-CIT-1")).toBeInTheDocument();
 
     // Filter UNEXECUTED (5 planned - 3 completed = 2)
-    fireEvent.click(screen.getByTestId("drilldown-filter-UNEXECUTED"));
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("drilldown-filter-UNEXECUTED"));
+    });
     expect(screen.getAllByTestId("unexecuted-badge")).toHaveLength(2);
   });
 
@@ -677,18 +688,168 @@ describe("Evals Dashboard (PR #9 Wave B)", () => {
     expect(capturedSignal?.aborted).toBe(true);
 
     // Deliver a late circuit_breaker_tripped frame from the stale stream -> must be ignored!
-    capturedHandlers?.onCircuitBreaker?.({
-      seq: 99,
-      job_id: "evaljob_active_pollute",
-      aborted_at_case_id: "STALE-CASE",
-      consecutive_errors: 3,
-      abort_reason: "STALE_EVENT",
-      completed_count: 3,
-      planned_count: 40,
-      report_id: null,
+    await act(async () => {
+      capturedHandlers?.onCircuitBreaker?.({
+        seq: 99,
+        job_id: "evaljob_active_pollute",
+        aborted_at_case_id: "STALE-CASE",
+        consecutive_errors: 3,
+        abort_reason: "STALE_EVENT",
+        completed_count: 3,
+        planned_count: 40,
+        report_id: null,
+      });
     });
 
     expect(screen.queryByTestId("circuit-breaker-banner")).toBeNull();
+  });
+
+  it("P1-4: ignores stale ABORTED snapshot (resume_count=0) after job resumed to RUNNING (resume_count=1)", async () => {
+    let resolveStaleSnapshot: ((val: EvalRunDetailResponse) => void) | null =
+      null;
+    const staleSnapshotPromise = new Promise<EvalRunDetailResponse>(
+      (resolve) => {
+        resolveStaleSnapshot = resolve;
+      },
+    );
+
+    const abortedRun = makeRunDetail({
+      job_id: "evaljob_resume_mono",
+      status: "ABORTED",
+      completed_count: 3,
+      planned_count: 10,
+      resume_count: 0,
+      aborted_at_case_id: "BC-03",
+      abort_reason: "CIRCUIT_BREAKER_TRIPPED",
+    });
+
+    const resumedRun = makeRunDetail({
+      job_id: "evaljob_resume_mono",
+      status: "RUNNING",
+      completed_count: 0,
+      planned_count: 10,
+      resume_count: 1,
+      aborted_at_case_id: null,
+      abort_reason: null,
+    });
+
+    const client = createEvalsStubClient({
+      getEvalRuns: vi.fn(async () => ({ items: [abortedRun] })),
+      getEvalRun: vi.fn(() => staleSnapshotPromise),
+      resumeEvalRun: vi.fn(async () => resumedRun),
+      streamEvalRunEvents: vi.fn(
+        async () => new Promise<EvalRunDetailResponse | null>(() => {}),
+      ),
+    });
+
+    renderEvalsPage(client);
+
+    // Wait for initial aborted run to trigger getEvalRun (in flight)
+    await waitFor(() => {
+      expect(client.getEvalRun).toHaveBeenCalledWith(
+        "evaljob_resume_mono",
+        expect.anything(),
+      );
+    });
+
+    // Resolve initial snapshot first so resume button renders, then switch to resumed state
+    await act(async () => {
+      resolveStaleSnapshot?.(abortedRun);
+    });
+
+    await screen.findByTestId("resume-clear-fault-btn");
+
+    // Prepare a second slow stale snapshot (resume_count=0, ABORTED) for fallback polling
+    let resolveLateStale: ((val: EvalRunDetailResponse) => void) | null = null;
+    (client.getEvalRun as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      () =>
+        new Promise<EvalRunDetailResponse>((resolve) => {
+          resolveLateStale = resolve;
+        }),
+    );
+
+    let rejectStream: ((err: Error) => void) | null = null;
+    (
+      client.streamEvalRunEvents as ReturnType<typeof vi.fn>
+    ).mockImplementationOnce(
+      () =>
+        new Promise<EvalRunDetailResponse | null>((_resolve, reject) => {
+          rejectStream = reject;
+        }),
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("resume-clear-fault-btn"));
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("eval-gate-badge")).toHaveAttribute(
+        "data-gate-status",
+        "RUNNING",
+      );
+    });
+
+    // Trigger SSE drop to activate snapshotFallbackActive -> fires getEvalRun returning stale resume_count=0
+    await act(async () => {
+      rejectStream?.(new Error("transient sse drop"));
+    });
+
+    await waitFor(() => {
+      expect(resolveLateStale).not.toBeNull();
+    });
+
+    await act(async () => {
+      resolveLateStale?.(abortedRun);
+    });
+
+    // State MUST stay RUNNING (resume_count=1) and NOT regress to ABORTED (resume_count=0)
+    expect(screen.getByTestId("eval-gate-badge")).toHaveAttribute(
+      "data-gate-status",
+      "RUNNING",
+    );
+    expect(screen.queryByTestId("circuit-breaker-banner")).toBeNull();
+  });
+
+  it("P2-4: renders FAILED job sanitized error_message in plain text", async () => {
+    const failedRun = makeRunDetail({
+      job_id: "evaljob_failed_01",
+      status: "FAILED",
+      completed_count: 2,
+      planned_count: 10,
+      error_message:
+        "评测任务异常终止: RuntimeError\u0000<script>alert(1)</script>",
+      latest_metrics: makeRollingMetrics(),
+    });
+
+    const client = createEvalsStubClient({
+      getEvalRuns: vi.fn(async () => ({ items: [] })),
+      startEvalRun: vi.fn(async () => failedRun),
+      streamEvalRunEvents: vi.fn(async (_jobId, handlers) => {
+        handlers.onSnapshot?.({ seq: 1, job: failedRun });
+        handlers.onDone?.({ seq: 2, job: failedRun });
+        return failedRun;
+      }),
+    });
+
+    renderEvalsPage(client);
+    await screen.findByTestId("evals-empty-state");
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("empty-start-mock-btn"));
+    });
+
+    const failedBanner = await screen.findByTestId("eval-failed-banner");
+    expect(failedBanner).toBeInTheDocument();
+    expect(screen.getByTestId("eval-gate-badge")).toHaveAttribute(
+      "data-gate-status",
+      "FAILED",
+    );
+    const msgEl = screen.getByTestId("eval-failed-message");
+    expect(msgEl).toHaveTextContent(
+      "评测任务异常终止: RuntimeError‹U+0000›<script>alert(1)</script>",
+    );
+    // Ensure plain-text rendering (no injected <script> element)
+    expect(failedBanner.querySelector("script")).toBeNull();
   });
 });
 

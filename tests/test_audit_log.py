@@ -11,7 +11,9 @@ AuditGuard JSONL 审计留痕与人工特批模块单元测试
 
 from __future__ import annotations
 
+import gc
 import json
+import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, timezone
@@ -22,6 +24,7 @@ import pytest
 from pydantic import ValidationError
 
 from auditguard.audit_log import (
+    _PATH_LOCKS,
     AuditDecisionLogEntry,
     AuditLogger,
     BackdatedOverrideTimestampError,
@@ -667,3 +670,23 @@ class TestProcessLevelPathLockConcurrency:
         override_count = sum(1 for e in entries if e.event_type == "HUMAN_OVERRIDE")
         assert decision_count == 8 + decision_workers
         assert override_count == override_workers
+
+    def test_p2_2_temp_path_locks_reclaimed_after_gc(self, tmp_path: Path) -> None:
+        """P2-2 回归：临时 eval_*.jsonl 日志器释放 + gc.collect() 后，_PATH_LOCKS 自动回收。"""
+        temp_log = tmp_path / "eval_ephemeral_gc.jsonl"
+        key = os.path.normcase(str(temp_log.resolve()))
+
+        logger_a = AuditLogger(temp_log)
+        logger_b = AuditLogger(temp_log)
+        assert logger_a._lock is logger_b._lock
+        assert key in _PATH_LOCKS
+
+        del logger_a
+        gc.collect()
+        # 只要仍有存活实例，锁必须继续共享保留
+        assert key in _PATH_LOCKS
+
+        del logger_b
+        gc.collect()
+        # 全部实例释放后，WeakValueDictionary 自动回收
+        assert key not in _PATH_LOCKS

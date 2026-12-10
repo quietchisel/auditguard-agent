@@ -21,6 +21,7 @@ export interface EvalGateAndAlertBannerProps {
   circuitBreakerTripped: boolean;
   abortedAtCaseId: string | null;
   abortReason: string | null;
+  errorMessage?: string | null;
   completedCount: number;
   plannedCount: number;
   sampleSizeWarning: boolean;
@@ -78,6 +79,7 @@ export function EvalGateAndAlertBanner({
   circuitBreakerTripped,
   abortedAtCaseId,
   abortReason,
+  errorMessage,
   completedCount,
   plannedCount,
   sampleSizeWarning,
@@ -298,6 +300,32 @@ export function EvalGateAndAlertBanner({
               <Play className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>切换 Mock 从断点续跑</span>
             </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Failed Job Error Banner */}
+      {gateStatus === "FAILED" && errorMessage ? (
+        <div
+          role="alert"
+          data-testid="eval-failed-banner"
+          className="flex items-start gap-2.5 rounded-lg border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-950"
+        >
+          <XOctagon
+            className="mt-0.5 h-4 w-4 shrink-0 text-red-700"
+            strokeWidth={2}
+            aria-hidden="true"
+          />
+          <div className="min-w-0 space-y-0.5">
+            <div className="font-semibold text-red-900">
+              批量评测任务异常终止
+            </div>
+            <p
+              data-testid="eval-failed-message"
+              className="text-red-900 break-words"
+            >
+              {sanitizeDisplay(errorMessage)}
+            </p>
           </div>
         </div>
       ) : null}

@@ -284,12 +284,12 @@ export function useEvalRuns(
 export function useEvalRun(
   jobId: string | undefined,
   client: AuditGuardApiClient = apiClient,
-  options?: { refetchInterval?: number | false },
+  options?: { enabled?: boolean; refetchInterval?: number | false },
 ): UseQueryResult<EvalRunDetailResponse> {
   return useQuery({
     queryKey: queryKeys.evalRun(jobId ?? ""),
     queryFn: ({ signal }) => client.getEvalRun(jobId ?? "", signal),
-    enabled: Boolean(jobId),
+    enabled: options?.enabled ?? Boolean(jobId),
     refetchInterval: options?.refetchInterval ?? false,
     refetchIntervalInBackground: false,
     retry: (failureCount, error) => defaultQueryRetry(failureCount, error),

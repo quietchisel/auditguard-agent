@@ -252,10 +252,15 @@ class LiveQuotaGate:
 
     def try_consume_batch(
         self, count: int, *, limit: int | None = None
-    ) -> bool:
-        """原子预检并扣减批量 Live 调用配额；剩余不足时零扣减并返回 ``False``。"""
+    ) -> list[float] | None:
+        """
+        原子预检并扣减批量 Live 调用配额：
+        - 剩余不足时零扣减并返回 ``None``；
+        - 成功时返回本次追加的精确时间戳列表（``count <= 0`` 返回空列表 ``[]``），
+          供下游启动失败时调用 ``refund_batch`` 精确退回。
+        """
         if count <= 0:
-            return True
+            return []
         effective_limit = (
             resolve_web_live_hourly_quota() if limit is None else limit
         )
@@ -265,9 +270,24 @@ class LiveQuotaGate:
             while self._timestamps and self._timestamps[0] <= cutoff:
                 self._timestamps.popleft()
             if len(self._timestamps) + count > effective_limit:
-                return False
-            self._timestamps.extend(now for _ in range(count))
-            return True
+                return None
+            reserved = [now] * count
+            self._timestamps.extend(reserved)
+            return reserved
+
+    def refund_batch(self, reserved_timestamps: Sequence[float]) -> int:
+        """在锁内精确退回此前 ``try_consume_batch`` 预扣的时间戳记录，不误伤其他请求。"""
+        if not reserved_timestamps:
+            return 0
+        refunded = 0
+        with self._lock:
+            for ts in reserved_timestamps:
+                try:
+                    self._timestamps.remove(ts)
+                    refunded += 1
+                except ValueError:
+                    continue
+        return refunded
 
     def get_semaphore(self) -> asyncio.Semaphore:
         """返回绑定到当前事件循环的并发闸（支持测试多事件循环隔离）。"""

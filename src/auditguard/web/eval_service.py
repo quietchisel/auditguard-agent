@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
@@ -52,6 +53,7 @@ from auditguard.web.eval_schemas import (
 from auditguard.web.store import (
     BatchJobRecord,
     BatchJobStateConflictError,
+    JobAlreadyRunningError,
     WorkbenchStore,
 )
 
@@ -75,6 +77,11 @@ _TERMINAL_STATUSES: frozenset[BatchJobStatus] = frozenset(
     {"COMPLETED", "CANCELLED", "ABORTED", "FAILED"}
 )
 _MAX_CONSECUTIVE_LLM_ERRORS = 3
+_SSE_SUBSCRIBER_QUEUE_MAXSIZE = 256
+_SSE_TERMINAL_EVENTS: frozenset[str] = frozenset(
+    {"circuit_breaker_tripped", "done", "error"}
+)
+_MAX_SEQ_COUNTERS = 256
 
 
 class InvalidReportIdError(ValueError):
@@ -276,6 +283,60 @@ def _deserialize_checkpoint(
     return results
 
 
+def _enqueue_sse_frame(
+    queue: asyncio.Queue[tuple[int, str, str]],
+    frame: tuple[int, str, str],
+) -> None:
+    """
+    在订阅者事件循环线程安全入队 SSE 帧（处理有界队列 QueueFull）：
+    - 普通 progress 帧：队满时优先淘汰最旧的非终态帧再入队，若仍满则安全丢弃该条过时进度帧；
+    - 终态帧（circuit_breaker_tripped / done / error）：队满时淘汰最旧的非终态帧腾出槽位，
+      确保终态帧必达，杜绝慢消费者 OOM 或丢终态挂死。
+    """
+    _, event_name, _ = frame
+    try:
+        queue.put_nowait(frame)
+        return
+    except asyncio.QueueFull:
+        pass
+
+    preserved: list[tuple[int, str, str]] = []
+    evicted_non_terminal = False
+    while not queue.empty():
+        try:
+            old = queue.get_nowait()
+        except asyncio.QueueEmpty:
+            break
+        if not evicted_non_terminal and old[1] not in _SSE_TERMINAL_EVENTS:
+            evicted_non_terminal = True
+            continue
+        preserved.append(old)
+
+    for item in preserved:
+        try:
+            queue.put_nowait(item)
+        except asyncio.QueueFull:
+            break
+
+    if event_name not in _SSE_TERMINAL_EVENTS:
+        if evicted_non_terminal:
+            try:
+                queue.put_nowait(frame)
+            except asyncio.QueueFull:
+                pass
+        return
+
+    try:
+        queue.put_nowait(frame)
+    except asyncio.QueueFull:
+        # 极端情况：队列全部被历史终态帧占满时，淘汰最旧一帧确保最新终态帧必达
+        try:
+            queue.get_nowait()
+            queue.put_nowait(frame)
+        except (asyncio.QueueEmpty, asyncio.QueueFull):
+            pass
+
+
 @dataclass
 class _SseSubscriber:
     """单个 SSE 客户端订阅句柄。"""
@@ -326,7 +387,7 @@ class EvalJobManager:
         self._active_thread: threading.Thread | None = None
         self._active_cancel_event: threading.Event | None = None
         self._subscribers: dict[str, list[_SseSubscriber]] = {}
-        self._seq_counters: dict[str, int] = {}
+        self._seq_counters: OrderedDict[str, int] = OrderedDict()
 
     # ──────────────────────────────────────────
     # 报告只读查询（含路径穿越防线与损坏容错）
@@ -398,16 +459,26 @@ class EvalJobManager:
     # 发起、取消、续跑批量评测任务
     # ──────────────────────────────────────────
 
-    def _build_live_client_and_check_quota(self, required_cases: int) -> LLMClient:
+    def _clear_active_slot(self, job_id: str) -> None:
+        with self._coord_lock:
+            if self._active_job_id == job_id:
+                self._active_job_id = None
+                self._active_thread = None
+                self._active_cancel_event = None
+
+    def _build_live_client_and_check_quota(
+        self, required_cases: int
+    ) -> tuple[LLMClient, list[float]]:
         if self._live_llm_factory is not None:
             client = self._live_llm_factory()
         else:
             client = OpenAICompatibleClient(build_web_live_openai_config())
-        if not self._live_quota_gate.try_consume_batch(required_cases):
+        reserved = self._live_quota_gate.try_consume_batch(required_cases)
+        if reserved is None:
             raise LiveQuotaExceededError(
                 "Live 模式剩余小时配额不足以执行本次批量评测"
             )
-        return client
+        return client, reserved
 
     def start_run(
         self,
@@ -428,34 +499,53 @@ class EvalJobManager:
             min(limit, len(all_cases)) if limit is not None else len(all_cases)
         )
 
-        llm_client: LLMClient
-        if mode == "live":
-            llm_client = self._build_live_client_and_check_quota(planned_count)
-        else:
-            llm_client = self._mock_llm_factory()
-
         job_id = f"evaljob_{uuid.uuid4().hex[:16]}"
-        self._store.create_batch_job(
-            job_id=job_id,
-            mode=mode,
-            fault_injection=fault_injection,
-            dataset_sha256=dataset_sha256,
-            planned_count=planned_count,
-        )
+        cancel_event = threading.Event()
+        # 在落库前先行在 _coord_lock 下登记活跃槽位与 cancel_event，关闭与并发 cancel_run 的竞态窗口
+        with self._coord_lock:
+            if self._active_job_id is not None:
+                raise JobAlreadyRunningError(self._active_job_id)
+            self._active_job_id = job_id
+            self._active_thread = None
+            self._active_cancel_event = cancel_event
 
-        # 立即原子翻转为 RUNNING 并启动后台工作线程
-        running_record = self._store.transition_batch_job_status(
-            job_id=job_id,
-            expected_statuses=("QUEUED",),
-            new_status="RUNNING",
-        )
-        self._launch_worker(
-            record=running_record,
-            llm_client=llm_client,
-            completed_results=(),
-            initial_traces={},
-        )
-        return _record_to_detail(running_record)
+        reserved_quota: list[float] = []
+        try:
+            llm_client: LLMClient
+            if mode == "live":
+                llm_client, reserved_quota = (
+                    self._build_live_client_and_check_quota(planned_count)
+                )
+            else:
+                llm_client = self._mock_llm_factory()
+
+            self._store.create_batch_job(
+                job_id=job_id,
+                mode=mode,
+                fault_injection=fault_injection,
+                dataset_sha256=dataset_sha256,
+                planned_count=planned_count,
+            )
+
+            # 立即原子翻转为 RUNNING 并启动后台工作线程
+            running_record = self._store.transition_batch_job_status(
+                job_id=job_id,
+                expected_statuses=("QUEUED",),
+                new_status="RUNNING",
+            )
+            final_record = self._launch_worker(
+                record=running_record,
+                llm_client=llm_client,
+                completed_results=(),
+                initial_traces={},
+                cancel_event=cancel_event,
+            )
+            return _record_to_detail(final_record)
+        except BaseException:
+            self._clear_active_slot(job_id)
+            if reserved_quota:
+                self._live_quota_gate.refund_batch(reserved_quota)
+            raise
 
     def cancel_run(self, job_id: str) -> EvalRunDetailResponse:
         record = self._store.get_batch_job(job_id)
@@ -528,29 +618,65 @@ class EvalJobManager:
         ]
         remaining_count = max(0, record.planned_count - len(valid_completed))
 
-        llm_client: LLMClient
-        if new_mode == "live":
-            llm_client = self._build_live_client_and_check_quota(remaining_count)
-        else:
-            llm_client = self._mock_llm_factory()
+        cancel_event = threading.Event()
+        with self._coord_lock:
+            if self._active_job_id is not None:
+                raise JobAlreadyRunningError(self._active_job_id)
+            self._active_job_id = job_id
+            self._active_thread = None
+            self._active_cancel_event = cancel_event
 
-        resumed_record = self._store.resume_batch_job_atomic(
-            job_id=job_id,
-            new_mode=new_mode,
-            new_fault_injection=new_fault,
-        )
-        initial_traces = dict(valid_completed)
-        self._launch_worker(
-            record=resumed_record,
-            llm_client=llm_client,
-            completed_results=valid_completed,
-            initial_traces=initial_traces,
-        )
-        return _record_to_detail(resumed_record)
+        reserved_quota: list[float] = []
+        try:
+            llm_client: LLMClient
+            if new_mode == "live":
+                llm_client, reserved_quota = (
+                    self._build_live_client_and_check_quota(remaining_count)
+                )
+            else:
+                llm_client = self._mock_llm_factory()
+
+            resumed_record = self._store.resume_batch_job_atomic(
+                job_id=job_id,
+                new_mode=new_mode,
+                new_fault_injection=new_fault,
+                completed_count=len(valid_completed),
+            )
+            initial_traces = dict(valid_completed)
+            final_record = self._launch_worker(
+                record=resumed_record,
+                llm_client=llm_client,
+                completed_results=valid_completed,
+                initial_traces=initial_traces,
+                cancel_event=cancel_event,
+            )
+            return _record_to_detail(final_record)
+        except BaseException:
+            self._clear_active_slot(job_id)
+            if reserved_quota:
+                self._live_quota_gate.refund_batch(reserved_quota)
+            raise
 
     # ──────────────────────────────────────────
     # 后台工作线程与优雅退出
     # ──────────────────────────────────────────
+
+    def _cancel_before_worker_start(self, record: BatchJobRecord) -> BatchJobRecord:
+        try:
+            cancelled = self._store.transition_batch_job_status(
+                job_id=record.job_id,
+                expected_statuses=("QUEUED", "RUNNING"),
+                new_status="CANCELLED",
+                abort_reason="USER_CANCELLED",
+                finished=True,
+            )
+        except BatchJobStateConflictError:
+            latest = self._store.get_batch_job(record.job_id)
+            cancelled = latest if latest is not None else record
+        finally:
+            self._clear_active_slot(record.job_id)
+        self._broadcast_done(record.job_id, _record_to_detail(cancelled))
+        return cancelled
 
     def _launch_worker(
         self,
@@ -559,8 +685,11 @@ class EvalJobManager:
         llm_client: LLMClient,
         completed_results: Sequence[tuple[str, AuditExecutionTrace]],
         initial_traces: dict[str, AuditExecutionTrace],
-    ) -> None:
-        cancel_event = threading.Event()
+        cancel_event: threading.Event,
+    ) -> BatchJobRecord:
+        if cancel_event.is_set():
+            return self._cancel_before_worker_start(record)
+
         worker = threading.Thread(
             target=self._run_worker,
             name=f"eval-worker-{record.job_id}",
@@ -574,10 +703,19 @@ class EvalJobManager:
             daemon=True,
         )
         with self._coord_lock:
-            self._active_job_id = record.job_id
-            self._active_thread = worker
-            self._active_cancel_event = cancel_event
+            if cancel_event.is_set():
+                should_cancel = True
+            else:
+                should_cancel = False
+                self._active_job_id = record.job_id
+                self._active_thread = worker
+                self._active_cancel_event = cancel_event
+
+        if should_cancel:
+            return self._cancel_before_worker_start(record)
+
         worker.start()
+        return record
 
     def _run_worker(
         self,
@@ -643,6 +781,17 @@ class EvalJobManager:
                 self.case_observer(case_id, snapshot.completed_count)
 
         try:
+            if cancel_event.is_set():
+                final_record = self._store.transition_batch_job_status(
+                    job_id=job_id,
+                    expected_statuses=("QUEUED", "RUNNING"),
+                    new_status="CANCELLED",
+                    abort_reason="USER_CANCELLED",
+                    finished=True,
+                )
+                self._broadcast_done(job_id, _record_to_detail(final_record))
+                return
+
             with tempfile.TemporaryDirectory(
                 prefix=f"auditguard_eval_{job_id}_"
             ) as isolated_logs_dir:
@@ -763,21 +912,39 @@ class EvalJobManager:
     # SSE 订阅与广播（单调递增 seq + 快照防快跑竞态）
     # ──────────────────────────────────────────
 
+    def _bump_seq_unlocked(self, job_id: str) -> int:
+        seq = self._seq_counters.get(job_id, 0) + 1
+        self._seq_counters[job_id] = seq
+        self._seq_counters.move_to_end(job_id)
+        while len(self._seq_counters) > _MAX_SEQ_COUNTERS:
+            evicted = False
+            for candidate_id in list(self._seq_counters.keys()):
+                if (
+                    candidate_id != self._active_job_id
+                    and candidate_id != job_id
+                    and candidate_id not in self._subscribers
+                ):
+                    self._seq_counters.pop(candidate_id, None)
+                    evicted = True
+                    break
+            if not evicted:
+                break
+        return seq
+
     def _next_seq(self, job_id: str) -> int:
         with self._coord_lock:
-            seq = self._seq_counters.get(job_id, 0) + 1
-            self._seq_counters[job_id] = seq
-            return seq
+            return self._bump_seq_unlocked(job_id)
 
     def _broadcast(
         self, job_id: str, seq: int, event_name: str, data_json: str
     ) -> None:
         with self._coord_lock:
             subs = list(self._subscribers.get(job_id, ()))
+        frame = (seq, event_name, data_json)
         for sub in subs:
             try:
                 sub.loop.call_soon_threadsafe(
-                    sub.queue.put_nowait, (seq, event_name, data_json)
+                    _enqueue_sse_frame, sub.queue, frame
                 )
             except RuntimeError:
                 continue
@@ -814,11 +981,12 @@ class EvalJobManager:
         注册 SSE 订阅并捕获初始快照：
         先挂订阅队列再读 DB 快照，确保连接瞬间不会遗漏快照与首帧之间的任何事件。
         """
-        sub = _SseSubscriber(loop=loop, queue=asyncio.Queue())
+        sub = _SseSubscriber(
+            loop=loop, queue=asyncio.Queue(maxsize=_SSE_SUBSCRIBER_QUEUE_MAXSIZE)
+        )
         with self._coord_lock:
             self._subscribers.setdefault(job_id, []).append(sub)
-            snapshot_seq = self._seq_counters.get(job_id, 0) + 1
-            self._seq_counters[job_id] = snapshot_seq
+            snapshot_seq = self._bump_seq_unlocked(job_id)
 
         record = self._store.get_batch_job(job_id)
         if record is None:

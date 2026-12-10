@@ -52,16 +52,16 @@ __all__ = [
 ]
 
 SCHEMA_VERSION = "3"
-_REQUIRED_TABLES = frozenset(
+_V2_BASE_TABLES = frozenset(
     {
         "meta",
         "claims_projection",
         "audit_events",
         "claim_snapshots",
         "idempotency_keys",
-        "batch_jobs",
     }
 )
+_REQUIRED_TABLES = _V2_BASE_TABLES | frozenset({"batch_jobs"})
 _WAL_RETRY_BUDGET_SECONDS = 5.0
 
 RULE_ORDER: tuple[str, ...] = ("RULE_0", "RULE_A", "RULE_B", "RULE_C")
@@ -157,7 +157,7 @@ CREATE TABLE idempotency_keys (
 """
 
 _CREATE_BATCH_JOBS = """
-CREATE TABLE batch_jobs (
+CREATE TABLE IF NOT EXISTS batch_jobs (
     job_id TEXT PRIMARY KEY,
     status TEXT NOT NULL,
     mode TEXT NOT NULL,
@@ -180,6 +180,11 @@ CREATE TABLE batch_jobs (
 )
 """
 
+_CREATE_BATCH_JOBS_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_batch_jobs_status_created "
+    "ON batch_jobs(status, created_at_utc DESC)"
+)
+
 _CREATE_INDEXES: tuple[str, ...] = (
     "CREATE INDEX idx_claims_status ON claims_projection(effective_status)",
     "CREATE INDEX idx_claims_employee ON claims_projection(employee_id)",
@@ -188,7 +193,7 @@ _CREATE_INDEXES: tuple[str, ...] = (
     "CREATE INDEX idx_events_claim ON audit_events(claim_id, seq)",
     "CREATE INDEX idx_events_type ON audit_events(event_type)",
     "CREATE INDEX idx_events_logged ON audit_events(logged_at)",
-    "CREATE INDEX idx_batch_jobs_status_created ON batch_jobs(status, created_at_utc DESC)",
+    _CREATE_BATCH_JOBS_INDEX,
 )
 
 
@@ -415,24 +420,50 @@ class WorkbenchStore:
         conn.execute("BEGIN IMMEDIATE")
         try:
             if not self._schema_is_current(conn):
-                conn.execute("DROP TABLE IF EXISTS claims_projection")
-                conn.execute("DROP TABLE IF EXISTS audit_events")
-                conn.execute("DROP TABLE IF EXISTS claim_snapshots")
-                conn.execute("DROP TABLE IF EXISTS idempotency_keys")
-                conn.execute("DROP TABLE IF EXISTS batch_jobs")
-                conn.execute("DROP TABLE IF EXISTS meta")
-                conn.execute(_CREATE_META)
-                conn.execute(_CREATE_CLAIMS)
-                conn.execute(_CREATE_EVENTS)
-                conn.execute(_CREATE_CLAIM_SNAPSHOTS)
-                conn.execute(_CREATE_IDEMPOTENCY)
-                conn.execute(_CREATE_BATCH_JOBS)
-                for statement in _CREATE_INDEXES:
-                    conn.execute(statement)
-                conn.execute(
-                    "INSERT INTO meta(key, value) VALUES ('schema_version', ?)",
-                    (SCHEMA_VERSION,),
+                existing_tables = {
+                    item["name"]
+                    for item in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    )
+                }
+                version_row = (
+                    conn.execute(
+                        "SELECT value FROM meta WHERE key = 'schema_version'"
+                    ).fetchone()
+                    if "meta" in existing_tables
+                    else None
                 )
+                if (
+                    version_row is not None
+                    and version_row["value"] == "2"
+                    and _V2_BASE_TABLES <= existing_tables
+                ):
+                    # v2 -> v3 原位增量迁移：严禁 DROP 既有核心业务表，仅补充 batch_jobs 与版本升级
+                    conn.execute(_CREATE_BATCH_JOBS)
+                    conn.execute(_CREATE_BATCH_JOBS_INDEX)
+                    conn.execute(
+                        "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                        (SCHEMA_VERSION,),
+                    )
+                else:
+                    conn.execute("DROP TABLE IF EXISTS claims_projection")
+                    conn.execute("DROP TABLE IF EXISTS audit_events")
+                    conn.execute("DROP TABLE IF EXISTS claim_snapshots")
+                    conn.execute("DROP TABLE IF EXISTS idempotency_keys")
+                    conn.execute("DROP TABLE IF EXISTS batch_jobs")
+                    conn.execute("DROP TABLE IF EXISTS meta")
+                    conn.execute(_CREATE_META)
+                    conn.execute(_CREATE_CLAIMS)
+                    conn.execute(_CREATE_EVENTS)
+                    conn.execute(_CREATE_CLAIM_SNAPSHOTS)
+                    conn.execute(_CREATE_IDEMPOTENCY)
+                    conn.execute(_CREATE_BATCH_JOBS)
+                    for statement in _CREATE_INDEXES:
+                        conn.execute(statement)
+                    conn.execute(
+                        "INSERT INTO meta(key, value) VALUES ('schema_version', ?)",
+                        (SCHEMA_VERSION,),
+                    )
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")
@@ -1331,10 +1362,12 @@ class WorkbenchStore:
         job_id: str,
         new_mode: Literal["mock", "live"],
         new_fault_injection: FaultInjectionMode,
+        completed_count: int | None = None,
     ) -> BatchJobRecord:
         """
         原子断点续跑：同一事务内校验无其他活跃任务（单活约束）且目标任务处于
-        ``ABORTED``/``CANCELLED``，原位翻转为 ``RUNNING``、重置连错计数并 ``resume_count += 1``。
+        ``ABORTED``/``CANCELLED``，原位翻转为 ``RUNNING``、重置连错计数、
+        同步有效已完成题数并 ``resume_count += 1``。
         """
         now_iso = _utc_iso(datetime.now(UTC))
         with self._lock:
@@ -1350,15 +1383,28 @@ class WorkbenchStore:
                     if active is not None:
                         raise JobAlreadyRunningError(str(active["job_id"]))
 
+                    set_clauses = [
+                        "status = 'RUNNING'",
+                        "mode = ?",
+                        "fault_injection = ?",
+                        "consecutive_llm_errors = 0",
+                        "aborted_at_case_id = NULL",
+                        "abort_reason = NULL",
+                        "error_message = NULL",
+                        "finished_at_utc = NULL",
+                        "resume_count = resume_count + 1",
+                        "updated_at_utc = ?",
+                    ]
+                    params: list[Any] = [new_mode, new_fault_injection, now_iso]
+                    if completed_count is not None:
+                        set_clauses.append("completed_count = ?")
+                        params.append(completed_count)
+                    params.append(job_id)
+
                     cursor = conn.execute(
-                        "UPDATE batch_jobs SET "
-                        "status = 'RUNNING', mode = ?, fault_injection = ?, "
-                        "consecutive_llm_errors = 0, aborted_at_case_id = NULL, "
-                        "abort_reason = NULL, error_message = NULL, "
-                        "finished_at_utc = NULL, resume_count = resume_count + 1, "
-                        "updated_at_utc = ? "
+                        f"UPDATE batch_jobs SET {', '.join(set_clauses)} "
                         "WHERE job_id = ? AND status IN ('ABORTED', 'CANCELLED')",
-                        (new_mode, new_fault_injection, now_iso, job_id),
+                        params,
                     )
                     if cursor.rowcount != 1:
                         raise BatchJobStateConflictError(

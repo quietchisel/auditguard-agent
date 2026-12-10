@@ -50,6 +50,8 @@ __all__ = [
 ]
 
 _FROZEN_CONFIG = ConfigDict(extra="forbid", frozen=True)
+_PERCENT_WIDTH_CSS_PATTERN = r"^(100(\.00)?|[0-9]{1,2}(\.[0-9]{1,2})?)%$"
+PercentWidthCss = Annotated[str, Field(pattern=_PERCENT_WIDTH_CSS_PATTERN)]
 
 BatchJobStatus = Literal[
     "QUEUED",
@@ -88,24 +90,24 @@ class EvalLedgerView(BaseModel):
     recall_display: str
     recall_cell: str
     recall_bps: int = Field(..., ge=0, le=10_000)
-    recall_width_css: str
+    recall_width_css: PercentWidthCss
 
     fpr_display: str
     fpr_cell: str
     fpr_bps: int = Field(..., ge=0, le=10_000)
-    fpr_width_css: str
+    fpr_width_css: PercentWidthCss
 
     status_accuracy_display: str
     status_accuracy_cell: str
     status_accuracy_bps: int = Field(..., ge=0, le=10_000)
-    status_accuracy_width_css: str
+    status_accuracy_width_css: PercentWidthCss
 
     citation_eligible_cases: int = Field(..., ge=0)
     citation_hit_cases: int = Field(..., ge=0)
     citation_accuracy_display: str
     citation_accuracy_cell: str
     citation_accuracy_bps: int = Field(..., ge=0, le=10_000)
-    citation_accuracy_width_css: str
+    citation_accuracy_width_css: PercentWidthCss
 
 
 class EvalResilienceView(BaseModel):
@@ -119,14 +121,14 @@ class EvalResilienceView(BaseModel):
     injection_defense_display: str
     injection_defense_cell: str
     injection_defense_bps: int = Field(..., ge=0, le=10_000)
-    injection_defense_width_css: str
+    injection_defense_width_css: PercentWidthCss
 
     infra_fallback_count: int = Field(..., ge=0)
     llm_calls: int = Field(..., ge=0)
     infra_fallback_display: str
     infra_fallback_cell: str
     infra_fallback_bps: int = Field(..., ge=0, le=10_000)
-    infra_fallback_width_css: str
+    infra_fallback_width_css: PercentWidthCss
 
 
 class EvalCategoryView(BaseModel):
@@ -140,10 +142,10 @@ class EvalCategoryView(BaseModel):
     full_correct: int = Field(..., ge=0)
     status_accuracy_display: str
     status_accuracy_bps: int = Field(..., ge=0, le=10_000)
-    status_accuracy_width_css: str
+    status_accuracy_width_css: PercentWidthCss
     full_accuracy_display: str
     full_accuracy_bps: int = Field(..., ge=0, le=10_000)
-    full_accuracy_width_css: str
+    full_accuracy_width_css: PercentWidthCss
 
 
 class EvalLatencyView(BaseModel):
@@ -172,14 +174,14 @@ class EvalEconomicsView(BaseModel):
 
     overall_cache_hit_rate_display: str
     overall_cache_hit_rate_bps: int = Field(..., ge=0, le=10_000)
-    overall_cache_hit_rate_width_css: str
+    overall_cache_hit_rate_width_css: PercentWidthCss
 
     steady_state_cache_hit_rate_display: str
     steady_state_cache_hit_rate_bps: int = Field(..., ge=0, le=10_000)
-    steady_state_cache_hit_rate_width_css: str
+    steady_state_cache_hit_rate_width_css: PercentWidthCss
 
     cache_miss_rate_bps: int = Field(..., ge=0, le=10_000)
-    cache_miss_rate_width_css: str
+    cache_miss_rate_width_css: PercentWidthCss
 
     currency_symbol: str
     estimated_total_cost_display: str
@@ -189,7 +191,7 @@ class EvalEconomicsView(BaseModel):
     avg_cost_per_claim_display: str
     cache_cost_savings_pct_display: str
     cache_cost_savings_bps: int = Field(..., ge=0, le=10_000)
-    cache_cost_savings_width_css: str
+    cache_cost_savings_width_css: PercentWidthCss
 
     pricing_cache_hit_per_million: str
     pricing_cache_miss_per_million: str
@@ -370,7 +372,7 @@ class EvalRunSummaryItem(BaseModel):
     planned_count: int = Field(..., ge=1)
     completed_count: int = Field(..., ge=0)
     progress_bps: int = Field(..., ge=0, le=10_000)
-    progress_width_css: str
+    progress_width_css: PercentWidthCss
     consecutive_llm_errors: int = Field(..., ge=0)
     aborted_at_case_id: str | None = None
     abort_reason: str | None = None
@@ -426,7 +428,7 @@ class EvalSseProgressData(BaseModel):
     completed_count: int = Field(..., ge=0)
     planned_count: int = Field(..., ge=1)
     progress_bps: int = Field(..., ge=0, le=10_000)
-    progress_width_css: str
+    progress_width_css: PercentWidthCss
     consecutive_llm_errors: int = Field(..., ge=0)
     latest_metrics: EvalRollingMetricsView
 
