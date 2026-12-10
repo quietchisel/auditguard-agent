@@ -348,6 +348,9 @@ class AuditEventItem(BaseModel):
     decision: str | None = None
     policy_version: str | None = None
     alerts: tuple[AlertView, ...] = ()
+    override_reason: str | None = None
+    original_policy_refs: list[str] = Field(default_factory=list)
+    claim_reason: str | None = None
     llm_called: bool | None = None
     steps_executed: int | None = None
     latency_ms: float | None = None
@@ -365,6 +368,7 @@ class AuditLogListResponse(BaseModel):
     total: int = Field(..., ge=0)
     page: int = Field(..., ge=1)
     page_size: int = Field(..., ge=1, le=100)
+    corrupted_line_count: int = Field(default=0, ge=0)
 
 
 class RelatedClaimDetail(BaseModel):

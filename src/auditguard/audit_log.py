@@ -14,6 +14,8 @@ import json
 import os
 import threading
 import weakref
+from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
@@ -39,6 +41,7 @@ __all__ = [
     "InvalidOverrideReasonError",
     "OverrideAlreadyExistsError",
     "SelfApprovalForbiddenError",
+    "SnapshotReadStats",
 ]
 
 
@@ -64,6 +67,13 @@ class InvalidOverrideReasonError(ValueError):
 
 class BackdatedOverrideTimestampError(ValueError):
     """守卫 ②：审批时间早于系统初审时间，禁止倒签（映射 422 BACKDATED_OVERRIDE_TIMESTAMP）。"""
+
+@dataclass
+class SnapshotReadStats:
+    """快照流式扫描统计（由调用方传入并在迭代完成后读取）。"""
+
+    corrupted_line_count: int = 0
+
 
 AuditLogRecord = Annotated[
     AuditDecisionLogEntry | HumanOverrideRecord,
@@ -138,16 +148,17 @@ class AuditLogger:
         with self._lock:
             self._append_model_unlocked(record)
 
-    def _read_entries_unlocked(
+    def _read_entries_with_stats_unlocked(
         self,
         *,
         claim_id: str | None = None,
         ignore_corrupted: bool = True,
-    ) -> list[AuditDecisionLogEntry | HumanOverrideRecord]:
+    ) -> tuple[list[AuditDecisionLogEntry | HumanOverrideRecord], int]:
         if not self._log_path.exists():
-            return []
+            return [], 0
 
         entries: list[AuditDecisionLogEntry | HumanOverrideRecord] = []
+        corrupted_line_count = 0
         with self._log_path.open(mode="rb") as fh:
             for idx, raw_bytes in enumerate(fh):
                 try:
@@ -159,10 +170,23 @@ class AuditLogger:
                 except (UnicodeDecodeError, ValidationError, ValueError):
                     if not ignore_corrupted:
                         raise
+                    corrupted_line_count += 1
                     continue
 
                 if claim_id is None or entry.claim_id == claim_id:
                     entries.append(entry)
+        return entries, corrupted_line_count
+
+    def _read_entries_unlocked(
+        self,
+        *,
+        claim_id: str | None = None,
+        ignore_corrupted: bool = True,
+    ) -> list[AuditDecisionLogEntry | HumanOverrideRecord]:
+        entries, _ = self._read_entries_with_stats_unlocked(
+            claim_id=claim_id,
+            ignore_corrupted=ignore_corrupted,
+        )
         return entries
 
     def log_decision(
@@ -305,3 +329,74 @@ class AuditLogger:
                 claim_id=claim_id,
                 ignore_corrupted=ignore_corrupted,
             )
+
+    def read_entries_with_stats(
+        self,
+        *,
+        claim_id: str | None = None,
+        ignore_corrupted: bool = True,
+    ) -> tuple[list[AuditDecisionLogEntry | HumanOverrideRecord], int]:
+        """
+        按时间顺序读取并校验 JSONL 审计日志条目，同时返回隔离的坏行计数 ``corrupted_line_count``。
+        """
+        with self._lock:
+            return self._read_entries_with_stats_unlocked(
+                claim_id=claim_id,
+                ignore_corrupted=ignore_corrupted,
+            )
+
+    def get_snapshot_size(self) -> int:
+        """
+        在写锁内微秒级探测账本状态并返回当前字节大小（供零写锁流式读取确定边界）：
+        - 文件不存在返回 ``0``；
+        - 目录、权限拒绝或不可读 I/O 错误直接抛出异常，绝不静默吞错。
+        """
+        with self._lock:
+            if not self._log_path.exists():
+                return 0
+            if self._log_path.is_dir():
+                raise IsADirectoryError(
+                    f"审计日志路径是目录而非文件: {self._log_path}"
+                )
+            with self._log_path.open(mode="rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                return fh.tell()
+
+    def iter_snapshot_lines(self, snapshot_size: int) -> Iterator[bytes]:
+        """
+        不持有 ``self._lock``，以独立只读二进制句柄严格扫描 ``[0..snapshot_size]`` 区间，
+        保持 O(1) 行内存且避免读取并发追加的尾部半截行。
+        """
+        if snapshot_size <= 0:
+            return
+        remaining = snapshot_size
+        with self._log_path.open(mode="rb") as fh:
+            while remaining > 0:
+                raw_line = fh.readline(remaining)
+                if not raw_line:
+                    break
+                remaining -= len(raw_line)
+                yield raw_line
+
+    def iter_snapshot_entries(
+        self,
+        snapshot_size: int,
+        *,
+        stats: SnapshotReadStats | None = None,
+    ) -> Iterator[AuditDecisionLogEntry | HumanOverrideRecord]:
+        """
+        不持有 ``self._lock``，流式解析 ``[0..snapshot_size]`` 区间内的有效审计事件；
+        按与 ``read_entries_with_stats`` 完全一致的口径逐行隔离坏行并累计 ``corrupted_line_count``。
+        """
+        for idx, raw_bytes in enumerate(self.iter_snapshot_lines(snapshot_size)):
+            try:
+                encoding = "utf-8-sig" if idx == 0 else "utf-8"
+                stripped = raw_bytes.decode(encoding).strip()
+                if not stripped:
+                    continue
+                entry = _AUDIT_LOG_ADAPTER.validate_json(stripped)
+            except (UnicodeDecodeError, ValidationError, ValueError):
+                if stats is not None:
+                    stats.corrupted_line_count += 1
+                continue
+            yield entry

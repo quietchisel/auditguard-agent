@@ -713,7 +713,7 @@ def test_p0_1_v2_to_v3_in_place_migration_preserves_snapshots_and_idempotency(
             "SELECT value FROM meta WHERE key = 'schema_version'"
         ).fetchone()
         assert ver_row is not None
-        assert ver_row["value"] == "3"
+        assert ver_row["value"] == "4"
 
         tables = {
             row["name"]

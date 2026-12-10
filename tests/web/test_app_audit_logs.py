@@ -13,6 +13,7 @@ def test_empty_audit_log(client: TestClient) -> None:
         "total": 0,
         "page": 1,
         "page_size": 20,
+        "corrupted_line_count": 0,
     }
 
 

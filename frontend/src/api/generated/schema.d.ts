@@ -21,6 +21,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/audit-logs/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export Audit Logs
+         * @description 零写锁流式安全导出审计日志（CSV / JSONL）：
+         *     - 发响应头前完成参数/格式校验（422 VALIDATION_ERROR）、账本可读性探测
+         *       （503 AUDIT_LOG_READ_ERROR）与行数上限预检（422 EXPORT_LIMIT_EXCEEDED）；
+         *     - 流式输出期间绝不持有 AuditLogger._lock。
+         */
+        get: operations["_export_audit_logs_api_v1_audit_logs_export_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/claims": {
         parameters: {
             query?: never;
@@ -339,6 +362,8 @@ export interface components {
             approver_id?: string | null;
             /** Claim Id */
             claim_id: string;
+            /** Claim Reason */
+            claim_reason?: string | null;
             /** Decided At */
             decided_at?: string | null;
             /** Decision */
@@ -361,6 +386,10 @@ export interface components {
              * Format: date-time
              */
             logged_at: string;
+            /** Original Policy Refs */
+            original_policy_refs?: string[];
+            /** Override Reason */
+            override_reason?: string | null;
             /** Policy Version */
             policy_version?: string | null;
             /** Processed At */
@@ -377,6 +406,11 @@ export interface components {
          * @description 审计事件分页列表。
          */
         AuditLogListResponse: {
+            /**
+             * Corrupted Line Count
+             * @default 0
+             */
+            corrupted_line_count: number;
             /**
              * Items
              * @default []
@@ -1735,6 +1769,7 @@ export interface operations {
                 claim_id?: string | null;
                 employee_id?: string | null;
                 approver_id?: string | null;
+                policy_ref?: string | null;
                 from?: string | null;
                 to?: string | null;
                 page?: number;
@@ -1784,6 +1819,81 @@ export interface operations {
             };
             /** @description 服务内部错误，请稍后重试 */
             500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    _export_audit_logs_api_v1_audit_logs_export_get: {
+        parameters: {
+            query?: {
+                format?: "csv" | "jsonl";
+                event_type?: ("AUDIT_DECISION" | "HUMAN_OVERRIDE") | null;
+                claim_id?: string | null;
+                employee_id?: string | null;
+                approver_id?: string | null;
+                policy_ref?: string | null;
+                from?: string | null;
+                to?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 零写锁流式审计日志导出（text/csv; charset=utf-8 或 application/x-ndjson; charset=utf-8），响应头携带 X-AuditGuard-Export-Rows 与 X-AuditGuard-Corrupted-Lines */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/x-ndjson; charset=utf-8": string;
+                    "text/csv; charset=utf-8": string;
+                };
+            };
+            /** @description 请求格式不合法 */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 请求体超过 256 KB 上限 */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 参数/导出格式校验失败（VALIDATION_ERROR）或导出结果超过上限（EXPORT_LIMIT_EXCEEDED） */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 服务内部错误，请稍后重试 */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description 审计账本不可读（AUDIT_LOG_READ_ERROR） */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };

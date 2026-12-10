@@ -10,12 +10,17 @@ AuditGuard M2 只读 BFF CLI 入口（``python -m auditguard.web``）
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import sqlite3
 import sys
 from pathlib import Path
 
+from auditguard.agent import DEFAULT_AUDIT_LOG_PATH
 from auditguard.web.app import LOOPBACK_HOSTS, create_app
+from auditguard.web.store import WorkbenchStore
 
-__all__ = ["LOOPBACK_HOSTS", "build_parser", "main"]
+__all__ = ["LOOPBACK_HOSTS", "build_parser", "build_rebuild_parser", "main"]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -50,9 +55,76 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def build_rebuild_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m auditguard.web rebuild-index",
+        description="从 audit.jsonl 原位重建 SQLite 投影索引（保留不可重建业务表）。",
+    )
+    parser.add_argument("--log-path", default=None, help="audit.jsonl 路径")
+    parser.add_argument("--db-path", default=None, help="SQLite 读索引路径")
+    return parser
+
+
+def _resolve_cli_path(
+    explicit: str | None, env_name: str, default: Path
+) -> Path:
+    if explicit is not None:
+        return Path(explicit).expanduser()
+    env_value = (os.getenv(env_name) or "").strip()
+    if env_value:
+        return Path(env_value).expanduser()
+    return default
+
+
+def _run_rebuild_index(argv: list[str]) -> int:
+    args = build_rebuild_parser().parse_args(argv)
+    resolved_log = _resolve_cli_path(
+        args.log_path, "AUDITGUARD_AUDIT_LOG_PATH", DEFAULT_AUDIT_LOG_PATH
+    )
+    resolved_db = (
+        Path(args.db_path).expanduser()
+        if args.db_path is not None
+        else _resolve_cli_path(
+            None,
+            "AUDITGUARD_WORKBENCH_DB_PATH",
+            resolved_log.parent / "workbench.db",
+        )
+    )
+    if os.path.normcase(str(resolved_db.resolve())) == os.path.normcase(
+        str(resolved_log.resolve())
+    ):
+        print(
+            "重建失败：db_path 与 log_path 不能指向同一文件",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        store = WorkbenchStore(db_path=resolved_db, log_path=resolved_log)
+        stats = store.rebuild_index_only()
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        print(f"索引重建失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+    summary = {
+        "valid_events": stats.valid_events,
+        "deduped_events": stats.deduped_events,
+        "corrupted_lines": stats.corrupted_lines,
+        "projected_claims": stats.projected_claims,
+        "log_path": stats.log_path,
+        "db_path": stats.db_path,
+    }
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
-    """解析参数并启动 uvicorn；安全约束违规时返回非零退出码。"""
-    args = build_parser().parse_args(argv)
+    """解析参数并启动 uvicorn 或执行 rebuild-index 子命令；安全约束违规或失败时返回非零退出码。"""
+    effective_argv = sys.argv[1:] if argv is None else list(argv)
+    if effective_argv and effective_argv[0] == "rebuild-index":
+        return _run_rebuild_index(effective_argv[1:])
+
+    args = build_parser().parse_args(effective_argv)
 
     if args.auth_mode == "demo_unauthenticated":
         if args.host not in LOOPBACK_HOSTS:
