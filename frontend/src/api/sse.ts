@@ -3,6 +3,11 @@ import {
   type ClaimAuditRequest,
   type ClaimAuditResponse,
   type ErrorResponse,
+  type EvalRunDetailResponse,
+  type EvalSseCircuitBreakerData,
+  type EvalSseDoneData,
+  type EvalSseProgressData,
+  type EvalSseSnapshotData,
   isApiError,
   parseBackendErrorResponse,
   type StepTimingItem,
@@ -457,4 +462,267 @@ export async function streamClaimAudit(
   }
 
   return completedResult;
+}
+
+export interface EvalRunStreamHandlers {
+  onSnapshot?: (data: EvalSseSnapshotData) => void;
+  onProgress?: (data: EvalSseProgressData) => void;
+  onCircuitBreaker?: (data: EvalSseCircuitBreakerData) => void;
+  onDone?: (data: EvalSseDoneData) => void;
+  onError?: (error: ApiError) => void;
+}
+
+export interface EvalRunStreamOptions {
+  baseUrl?: string;
+  fetch?: typeof globalThis.fetch;
+  signal?: AbortSignal;
+}
+
+const EVAL_TERMINAL_STATUSES = new Set<EvalRunDetailResponse["status"]>([
+  "COMPLETED",
+  "CANCELLED",
+  "ABORTED",
+  "FAILED",
+]);
+
+function extractMonotonicSeq(payload: unknown): number | null {
+  if (!isRecord(payload)) {
+    return null;
+  }
+  return typeof payload.seq === "number" ? payload.seq : null;
+}
+
+/**
+ * Native Fetch-SSE client for `GET /api/v1/evals/runs/{job_id}/events`.
+ *
+ * - Reuses UTF-8 streaming TextDecoder & CRLF/LF SSE frame parser.
+ * - Handles `snapshot`, `progress`, `circuit_breaker_tripped`, `done`, `error`,
+ *   and comment heartbeat frames (`: ping`).
+ * - Strictly enforces monotonic `lastSeq` deduplication to drop duplicate or
+ *   out-of-order frames.
+ * - Red Line 9: always cancels unread reader before releasing lock in `finally`.
+ */
+export async function streamEvalRunEvents(
+  jobId: string,
+  handlers: EvalRunStreamHandlers = {},
+  options: EvalRunStreamOptions = {},
+): Promise<EvalRunDetailResponse | null> {
+  const fetchImpl = options.fetch ?? globalThis.fetch;
+  const baseUrl = options.baseUrl ?? "";
+  const url = `${baseUrl}/api/v1/evals/runs/${encodeURIComponent(jobId)}/events`;
+  const signal = options.signal;
+
+  if (signal?.aborted) {
+    throw createAbortError(signal.reason);
+  }
+
+  let response: Response;
+  try {
+    response = await fetchImpl(url, {
+      method: "GET",
+      headers: {
+        Accept: "text/event-stream",
+      },
+      signal,
+    });
+  } catch (err) {
+    if (signal?.aborted || isStreamAbortError(err)) {
+      throw createAbortError(signal?.reason ?? err);
+    }
+    throw new ApiError({
+      kind: "network",
+      status: null,
+      code: "BFF_UNREACHABLE",
+      message: "无法连接到 BFF 评测事件流，请确认本地后端已启动",
+      requestId: null,
+      details: {},
+      retryable: true,
+      cause: err,
+    });
+  }
+
+  if (!response.ok) {
+    let errorBody: unknown = null;
+    try {
+      errorBody = await response.json();
+    } catch {
+      errorBody = null;
+    }
+    throw parseBackendErrorResponse(response.status, errorBody);
+  }
+
+  if (!response.body) {
+    throw new ApiError({
+      kind: "network",
+      status: response.status,
+      code: "SSE_STREAM_UNAVAILABLE",
+      message: "浏览器响应流不可用，已切换快照兜底",
+      requestId: null,
+      details: {},
+      retryable: true,
+    });
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+
+  let buffer = "";
+  let lastSeq = 0;
+  let terminalJob: EvalRunDetailResponse | null = null;
+  let receivedDone = false;
+  let streamError: ApiError | null = null;
+
+  const dispatchFrame = (rawFrame: string): void => {
+    const parsed = parseSseFrame(rawFrame);
+    if (!parsed) {
+      return;
+    }
+
+    let jsonPayload: unknown;
+    try {
+      jsonPayload = JSON.parse(parsed.data);
+    } catch (err) {
+      throw new ApiError({
+        kind: "http",
+        status: response.status,
+        code: "SSE_INVALID_JSON",
+        message: "服务端推送的评测 SSE 帧格式损坏",
+        requestId: null,
+        details: { event: parsed.event },
+        retryable: true,
+        cause: err,
+      });
+    }
+
+    if (parsed.event === "error") {
+      const errorResp = jsonPayload as ErrorResponse;
+      const apiErr = parseBackendErrorResponse(503, errorResp);
+      streamError = apiErr;
+      handlers.onError?.(apiErr);
+      return;
+    }
+
+    const seq = extractMonotonicSeq(jsonPayload);
+    if (seq !== null) {
+      if (seq <= lastSeq) {
+        return;
+      }
+      lastSeq = seq;
+    }
+
+    if (parsed.event === "snapshot") {
+      const payload = jsonPayload as EvalSseSnapshotData;
+      if (EVAL_TERMINAL_STATUSES.has(payload.job.status)) {
+        terminalJob = payload.job;
+      }
+      handlers.onSnapshot?.(payload);
+      return;
+    }
+
+    if (parsed.event === "progress") {
+      const payload = jsonPayload as EvalSseProgressData;
+      handlers.onProgress?.(payload);
+      return;
+    }
+
+    if (parsed.event === "circuit_breaker_tripped") {
+      const payload = jsonPayload as EvalSseCircuitBreakerData;
+      handlers.onCircuitBreaker?.(payload);
+      return;
+    }
+
+    if (parsed.event === "done") {
+      const payload = jsonPayload as EvalSseDoneData;
+      receivedDone = true;
+      terminalJob = payload.job;
+      handlers.onDone?.(payload);
+    }
+  };
+
+  const drainBuffer = (flushRemainder: boolean): void => {
+    let match = FRAME_SEPARATOR_RE.exec(buffer);
+    while (match !== null) {
+      const rawFrame = buffer.slice(0, match.index);
+      buffer = buffer.slice(match.index + match[0].length);
+      dispatchFrame(rawFrame);
+      if (streamError !== null || receivedDone) {
+        return;
+      }
+      match = FRAME_SEPARATOR_RE.exec(buffer);
+    }
+
+    if (flushRemainder && buffer.trim().length > 0) {
+      const remaining = buffer;
+      buffer = "";
+      dispatchFrame(remaining);
+    }
+  };
+
+  let streamDone = false;
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        streamDone = true;
+        buffer += decoder.decode();
+        drainBuffer(true);
+        break;
+      }
+      if (value) {
+        buffer += decoder.decode(value, { stream: true });
+        drainBuffer(false);
+        if (streamError !== null || receivedDone) {
+          break;
+        }
+      }
+    }
+  } catch (err) {
+    if (signal?.aborted || isStreamAbortError(err)) {
+      throw createAbortError(signal?.reason ?? err);
+    }
+    if (isApiError(err)) {
+      throw err;
+    }
+    throw new ApiError({
+      kind: "network",
+      status: null,
+      code: "SSE_STREAM_READ_ERROR",
+      message: "评测实时事件流连接中断，请使用快照兜底同步最新状态",
+      requestId: null,
+      details: {},
+      retryable: true,
+      cause: err,
+    });
+  } finally {
+    if (!streamDone) {
+      await reader.cancel().catch(() => {});
+    }
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore release errors on already-closed readers
+    }
+  }
+
+  if (streamError !== null) {
+    throw streamError;
+  }
+
+  if (!receivedDone && terminalJob === null) {
+    if (signal?.aborted) {
+      throw createAbortError(signal.reason);
+    }
+    throw new ApiError({
+      kind: "network",
+      status: null,
+      code: "SSE_STREAM_EOF",
+      message: "评测实时事件流提前结束，将回退至任务快照接口同步",
+      requestId: null,
+      details: {},
+      retryable: true,
+    });
+  }
+
+  return terminalJob;
 }

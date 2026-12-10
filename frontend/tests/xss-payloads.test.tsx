@@ -113,6 +113,24 @@ function createMockClauseClient(payload: string): AuditGuardApiClient {
     auditClaimStream: async () => {
       throw new Error("not used");
     },
+    getEvalReports: async () => ({ items: [] }),
+    getEvalReport: async () => {
+      throw new Error("not used");
+    },
+    getEvalRuns: async () => ({ items: [] }),
+    getEvalRun: async () => {
+      throw new Error("not used");
+    },
+    startEvalRun: async () => {
+      throw new Error("not used");
+    },
+    cancelEvalRun: async () => {
+      throw new Error("not used");
+    },
+    resumeEvalRun: async () => {
+      throw new Error("not used");
+    },
+    streamEvalRunEvents: async () => null,
   };
 }
 
