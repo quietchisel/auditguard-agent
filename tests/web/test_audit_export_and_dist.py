@@ -30,6 +30,7 @@ from auditguard.web.audit_export_service import (
     sanitize_csv_cell,
     stream_audit_export,
 )
+from auditguard.web.file_lock import SingleInstanceLock
 from auditguard.web.store import (
     _CREATE_BATCH_JOBS,
     _CREATE_CLAIM_SNAPSHOTS,
@@ -856,3 +857,228 @@ def test_single_port_dist_hosting_boundaries_and_api_only_fallback(
     with TestClient(api_only_app, base_url="http://127.0.0.1:8000") as api_client:
         assert api_client.get("/api/v1/system/status").status_code == 200
         assert api_client.get("/").status_code == 404
+
+
+# ──────────────────────────────────────────────
+# 7. PR #10 红队审查 P1/P2 回归测试
+# ──────────────────────────────────────────────
+
+
+def test_rebuild_index_cli_rejects_when_lock_held_and_preserves_running_batch_jobs(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P1-1 回归：持锁冲突返回退出码 1 且不触库；离线重建绝不改写 RUNNING 的 batch_jobs。"""
+    log_path = tmp_path / "audit.jsonl"
+    db_path = tmp_path / "workbench.db"
+    _append_entries(
+        log_path,
+        [_decision_entry("EXP-LOCK-01", event_id="evt-lock-1", policy_refs=("POL-1.1",))],
+    )
+
+    store = WorkbenchStore(db_path=db_path, log_path=log_path)
+    store.create_batch_job(
+        job_id="job-running-keep",
+        mode="mock",
+        fault_injection="none",
+        dataset_sha256="d" * 64,
+        planned_count=10,
+    )
+    setup_conn = sqlite3.connect(str(db_path))
+    try:
+        setup_conn.execute(
+            "UPDATE batch_jobs SET status = 'RUNNING' WHERE job_id = 'job-running-keep'"
+        )
+        setup_conn.commit()
+    finally:
+        setup_conn.close()
+    # 确认初始状态为 RUNNING
+    job_before = store.get_batch_job("job-running-keep")
+    assert job_before is not None
+    assert job_before.status == "RUNNING"
+
+    # (a) 预先持锁：rebuild-index 必须返回 1 并向 stderr 输出冲突提示，且不触碰 DB
+    lock_path = log_path.parent / ".workbench.lock"
+    with SingleInstanceLock(lock_path):
+        exit_locked = cli_main(
+            ["rebuild-index", "--log-path", str(log_path), "--db-path", str(db_path)]
+        )
+        assert exit_locked == 1
+        err_output = capsys.readouterr().err
+        assert "单实例锁" in err_output or "正在运行" in err_output
+
+    # (b) 释放锁后执行离线 rebuild-index：重建成功且 RUNNING 状态未被 recover_zombie_batch_jobs 改写
+    exit_ok = cli_main(
+        ["rebuild-index", "--log-path", str(log_path), "--db-path", str(db_path)]
+    )
+    assert exit_ok == 0
+    _ = capsys.readouterr()
+
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        row = conn.execute(
+            "SELECT status FROM batch_jobs WHERE job_id = 'job-running-keep'"
+        ).fetchone()
+        assert row is not None
+        assert row["status"] == "RUNNING"
+    finally:
+        conn.close()
+
+
+def test_audit_logs_and_export_normalize_empty_string_filters_consistently(
+    tmp_path: Path,
+) -> None:
+    """P1-2 回归：?claim_id=&policy_ref= 在 /audit-logs 与 /audit-logs/export 语义 100% 一致。"""
+    log_path = tmp_path / "audit.jsonl"
+    db_path = tmp_path / "workbench.db"
+    _append_entries(
+        log_path,
+        [
+            _decision_entry("EXP-EMPTY-1", event_id="evt-emp-1", policy_refs=("POL-1.1",)),
+            _override_entry(
+                "EXP-EMPTY-1",
+                event_id="evt-emp-2",
+                original_policy_refs=("POL-1.1",),
+            ),
+        ],
+    )
+
+    app = create_app(
+        log_path=log_path,
+        db_path=db_path,
+        dist_dir=tmp_path / "no_dist",
+        enable_file_lock=False,
+    )
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        list_resp = client.get("/api/v1/audit-logs?claim_id=&policy_ref=")
+        assert list_resp.status_code == 200
+        list_total = list_resp.json()["total"]
+        assert list_total == 2
+
+        export_resp = client.get(
+            "/api/v1/audit-logs/export?format=jsonl&claim_id=&policy_ref="
+        )
+        assert export_resp.status_code == 200
+        export_rows = int(export_resp.headers["x-auditguard-export-rows"])
+        lines = [line for line in export_resp.text.splitlines() if line.strip()]
+        assert export_rows == list_total == len(lines) == 2
+
+
+def test_v3_to_v4_migration_refreshes_corrupted_line_count_from_nonempty_log(
+    tmp_path: Path,
+) -> None:
+    """P1-3 回归：含 2 条损坏行的 audit.jsonl + 已同步指纹的 v3 DB 升级 v4 后，坏行计数与导出一致且不可重建表无损。"""
+    log_path = tmp_path / "audit.jsonl"
+    db_path = tmp_path / "workbench.db"
+
+    dec = _decision_entry(
+        "EXP-MIG-01", event_id="evt-mig-dec-1", policy_refs=("POL-1.1", "POL-3.1")
+    )
+    ovr = _override_entry(
+        "EXP-MIG-01", event_id="evt-mig-ovr-1", original_policy_refs=("POL-1.1",)
+    )
+    _append_entries(log_path, [dec, ovr])
+    with log_path.open("ab") as fh:
+        fh.write(b"{corrupted-json-1\n")
+        fh.write(b"\xff\xfe bad-utf8-2\n")
+
+    _seed_legacy_db(db_path, schema_version="3")
+    # 写入与当前 audit.jsonl 完全一致的旧版 source_fingerprint（模拟已同步过的 v3 库）
+    stat = log_path.stat()
+    fingerprint = f"{log_path.resolve()}|{stat.st_size}|{stat.st_mtime_ns}"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES ('source_fingerprint', ?)",
+            (fingerprint,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    app = create_app(
+        log_path=log_path,
+        db_path=db_path,
+        dist_dir=tmp_path / "no_dist",
+        enable_file_lock=False,
+    )
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        list_resp = client.get("/api/v1/audit-logs")
+        assert list_resp.status_code == 200
+        assert list_resp.json()["corrupted_line_count"] == 2
+        assert list_resp.json()["total"] == 2
+
+        export_resp = client.get("/api/v1/audit-logs/export", params={"format": "jsonl"})
+        assert export_resp.status_code == 200
+        assert export_resp.headers["x-auditguard-corrupted-lines"] == "2"
+
+    # 验证不可重建表 100% 无损
+    verify_conn = sqlite3.connect(str(db_path))
+    verify_conn.row_factory = sqlite3.Row
+    try:
+        snap = verify_conn.execute(
+            "SELECT amount, reason FROM claim_snapshots WHERE claim_id = 'EXP-MIG-01'"
+        ).fetchone()
+        assert snap is not None
+        assert snap["amount"] == "512.00"
+        assert snap["reason"] == "客户接待餐费"
+
+        idem = verify_conn.execute(
+            "SELECT status FROM idempotency_keys WHERE idempotency_key = 'idem-legacy-key'"
+        ).fetchone()
+        assert idem is not None
+        assert idem["status"] == "COMPLETED"
+
+        job = verify_conn.execute(
+            "SELECT report_id FROM batch_jobs WHERE job_id = 'job-v3-keep'"
+        ).fetchone()
+        assert job is not None
+        assert job["report_id"] == "rep-01"
+    finally:
+        verify_conn.close()
+
+
+def test_assets_traversal_never_immutable_and_jsonl_export_skips_snapshot_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-1 & P2-2 回归：/assets/%2e%2e/index.html 绝不返回 immutable；format=jsonl 不调用 get_claim_export_meta。"""
+    dist_dir = tmp_path / "dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_text(
+        "<!doctype html><html><body>SPA_INDEX_OK</body></html>",
+        encoding="utf-8",
+    )
+    (assets_dir / "app.js").write_text("console.log('ok');", encoding="utf-8")
+
+    log_path = tmp_path / "audit.jsonl"
+    _append_entries(
+        log_path,
+        [_decision_entry("EXP-P2-1", event_id="evt-p2-1", policy_refs=("POL-1.1",))],
+    )
+
+    app = create_app(
+        log_path=log_path,
+        db_path=tmp_path / "wb_p2.db",
+        dist_dir=dist_dir,
+        enable_file_lock=False,
+    )
+
+    def _forbid_snapshot_load() -> dict[str, tuple[str | None, str | None]]:
+        raise AssertionError("JSONL export must not call get_claim_export_meta")
+
+    monkeypatch.setattr(app.state.store, "get_claim_export_meta", _forbid_snapshot_load)
+
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        # P2-1: /assets/%2e%2e/index.html 绝不贴 immutable 缓存头
+        resp = client.get("/assets/%2e%2e/index.html")
+        assert resp.status_code in (200, 404)
+        cache_control = resp.headers.get("cache-control", "")
+        assert "immutable" not in cache_control.lower()
+        if resp.status_code == 200:
+            assert cache_control == "no-cache"
+
+        # P2-2: format=jsonl 导出绝不触发 get_claim_export_meta
+        jsonl_resp = client.get("/api/v1/audit-logs/export", params={"format": "jsonl"})
+        assert jsonl_resp.status_code == 200
+        assert jsonl_resp.headers["x-auditguard-export-rows"] == "1"

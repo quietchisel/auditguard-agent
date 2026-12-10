@@ -348,11 +348,17 @@ class _ClaimAggregate:
 class WorkbenchStore:
     """JSONL → SQLite WAL 只读投影，线程安全、可确定性重建。"""
 
-    def __init__(self, *, db_path: Path | str, log_path: Path | str) -> None:
+    def __init__(
+        self,
+        *,
+        db_path: Path | str,
+        log_path: Path | str,
+        recover_zombies: bool = True,
+    ) -> None:
         self._db_path = Path(db_path)
         self._log_path = Path(log_path)
         self._lock = threading.RLock()
-        if self._db_path.exists():
+        if recover_zombies and self._db_path.exists():
             try:
                 self.recover_zombie_batch_jobs()
             except sqlite3.DatabaseError:
@@ -561,6 +567,18 @@ class WorkbenchStore:
                         "INSERT OR IGNORE INTO meta(key, value) "
                         "VALUES ('corrupted_line_count', '0')"
                     )
+                    has_nonempty_log = False
+                    try:
+                        has_nonempty_log = (
+                            self._log_path.is_file()
+                            and self._log_path.stat().st_size > 0
+                        )
+                    except OSError:
+                        has_nonempty_log = False
+                    if has_nonempty_log:
+                        conn.execute(
+                            "DELETE FROM meta WHERE key = 'source_fingerprint'"
+                        )
                     conn.execute(
                         "UPDATE meta SET value = ? WHERE key = 'schema_version'",
                         (SCHEMA_VERSION,),

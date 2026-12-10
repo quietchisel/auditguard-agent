@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router";
 import type { AuditExportFormat } from "../api/client.ts";
 import { useAuditLogs } from "../api/queries.ts";
@@ -34,6 +34,14 @@ function AuditTrailWorkbenchContent() {
   const [exportSuccess, setExportSuccess] =
     useState<ExportSuccessFeedback | null>(null);
   const [exportError, setExportError] = useState<unknown>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
+    };
+  }, []);
 
   const urlState = useMemo(
     () => parseAuditTrailSearchParams(searchParams),
@@ -71,13 +79,22 @@ function AuditTrailWorkbenchContent() {
       if (exportingFormat !== null) {
         return;
       }
+      exportAbortRef.current?.abort();
+      const controller = new AbortController();
+      exportAbortRef.current = controller;
+
       setExportingFormat(format);
       setExportSuccess(null);
       setExportError(null);
 
       try {
         const exportParams = buildAuditLogsExportParams(urlState, format);
-        const result = await client.exportAuditLogs(exportParams);
+        const result = await client.exportAuditLogs(exportParams, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) {
+          return;
+        }
         triggerBlobDownload(result.blob, result.filename);
         setExportSuccess({
           filename: result.filename,
@@ -86,9 +103,20 @@ function AuditTrailWorkbenchContent() {
           corruptedLines: result.corruptedLines,
         });
       } catch (err) {
+        const isAbortError =
+          controller.signal.aborted ||
+          (err instanceof Error && err.name === "AbortError");
+        if (isAbortError) {
+          return;
+        }
         setExportError(err);
       } finally {
-        setExportingFormat(null);
+        if (exportAbortRef.current === controller) {
+          exportAbortRef.current = null;
+        }
+        if (!controller.signal.aborted) {
+          setExportingFormat(null);
+        }
       }
     },
     [client, exportingFormat, urlState],

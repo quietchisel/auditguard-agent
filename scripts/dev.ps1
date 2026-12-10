@@ -9,7 +9,7 @@
 
 .EXAMPLE
     .\scripts\dev.ps1 -Build
-    .\scripts\dev.ps1 -Build -BuildOnly
+    .\scripts\dev.ps1 -BuildOnly
     .\scripts\dev.ps1 -Port 8080
 #>
 
@@ -29,7 +29,7 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 $VenvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
 $FrontendDir = Join-Path $RepoRoot "frontend"
 
-if ($Build) {
+if ($Build -or $BuildOnly) {
     Write-Host "[AuditGuard] Building frontend production bundle (frontend/dist)..." -ForegroundColor Cyan
     Push-Location $RepoRoot
     try {

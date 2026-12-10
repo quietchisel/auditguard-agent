@@ -1829,6 +1829,10 @@ def _list_audit_logs(
     page: Annotated[int, Query(ge=1, le=1_000_000)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> AuditLogListResponse:
+    claim_id = claim_id or None
+    employee_id = employee_id or None
+    approver_id = approver_id or None
+    policy_ref = policy_ref or None
     _validate_aware_time_bounds(from_time, to_time)
 
     store: WorkbenchStore = request.app.state.store
@@ -1870,6 +1874,10 @@ def _export_audit_logs(
       （503 AUDIT_LOG_READ_ERROR）与行数上限预检（422 EXPORT_LIMIT_EXCEEDED）；
     - 流式输出期间绝不持有 AuditLogger._lock。
     """
+    claim_id = claim_id or None
+    employee_id = employee_id or None
+    approver_id = approver_id or None
+    policy_ref = policy_ref or None
     _validate_aware_time_bounds(from_time, to_time)
 
     flt = AuditLogFilter(
@@ -1909,7 +1917,9 @@ def _export_audit_logs(
         ) from None
 
     store: WorkbenchStore = request.app.state.store
-    claim_export_meta = store.get_claim_export_meta()
+    claim_export_meta = (
+        store.get_claim_export_meta() if export_format == "csv" else {}
+    )
     return StreamingResponse(
         stream_audit_export(
             log_path=log_path,
@@ -2278,7 +2288,7 @@ def _register_spa_dist_routes(app: FastAPI, dist_dir: Path) -> None:
             if candidate.is_file():
                 cache_control = (
                     "public, max-age=31536000, immutable"
-                    if rel.startswith("assets/")
+                    if candidate.relative_to(dist_root).parts[:1] == ("assets",)
                     else "no-cache"
                 )
                 return FileResponse(

@@ -18,6 +18,7 @@ import {
   parseAuditTrailSearchParams,
   serializeAuditTrailSearchParams,
   sortTimelineEvents,
+  triggerBlobDownload,
 } from "../src/components/audit-trail/auditTrailUtils.ts";
 import { WorkbenchProvider } from "../src/context/WorkbenchContext.tsx";
 import { AuditTrailPage } from "../src/pages/AuditTrailPage.tsx";
@@ -304,6 +305,38 @@ describe("auditTrailUtils & export client separation", () => {
     expect(calledUrl).toContain("format=csv");
     expect(calledUrl).not.toContain("event_type=ALL");
   });
+
+  it("defers URL.revokeObjectURL by 1000ms after anchor.click() in triggerBlobDownload", () => {
+    vi.useFakeTimers();
+    try {
+      const createObjectURLSpy = vi
+        .spyOn(URL, "createObjectURL")
+        .mockReturnValue("blob:http://localhost/deferred-csv");
+      const revokeObjectURLSpy = vi
+        .spyOn(URL, "revokeObjectURL")
+        .mockImplementation(() => {});
+      const anchorClickSpy = vi
+        .spyOn(HTMLAnchorElement.prototype, "click")
+        .mockImplementation(() => {});
+
+      triggerBlobDownload(new Blob(["a,b\r\n1,2\r\n"]), "report.csv");
+
+      expect(createObjectURLSpy).toHaveBeenCalledTimes(1);
+      expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+      expect(revokeObjectURLSpy).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(999);
+      expect(revokeObjectURLSpy).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(1);
+      expect(revokeObjectURLSpy).toHaveBeenCalledTimes(1);
+      expect(revokeObjectURLSpy).toHaveBeenCalledWith(
+        "blob:http://localhost/deferred-csv",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("AuditTrailPage integration", () => {
@@ -427,19 +460,71 @@ describe("AuditTrailPage integration", () => {
     });
   });
 
-  it("downloads Blob and revokes object URL in finally on export success", async () => {
+  it("downloads Blob and schedules deferred object URL revocation on export success", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const createObjectURLSpy = vi
+        .spyOn(URL, "createObjectURL")
+        .mockReturnValue("blob:http://localhost/mock-csv");
+      const revokeObjectURLSpy = vi
+        .spyOn(URL, "revokeObjectURL")
+        .mockImplementation(() => {});
+      const anchorClickSpy = vi
+        .spyOn(HTMLAnchorElement.prototype, "click")
+        .mockImplementation(() => {});
+
+      const client = createMockClient();
+      renderAuditTrailPage(client);
+
+      await waitFor(() => {
+        expect(screen.getByTestId("export-csv-btn")).toBeEnabled();
+      });
+
+      fireEvent.click(screen.getByTestId("export-csv-btn"));
+
+      await waitFor(() => {
+        expect(screen.getByTestId("export-success-banner")).toBeInTheDocument();
+      });
+
+      expect(createObjectURLSpy).toHaveBeenCalledTimes(1);
+      expect(anchorClickSpy).toHaveBeenCalledTimes(1);
+      expect(revokeObjectURLSpy).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(1000);
+      expect(revokeObjectURLSpy).toHaveBeenCalledWith(
+        "blob:http://localhost/mock-csv",
+      );
+      expect(screen.getByTestId("export-success-banner")).toHaveTextContent(
+        "共 2 条事件",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("aborts in-flight export and never triggers download when unmounted", async () => {
     const createObjectURLSpy = vi
       .spyOn(URL, "createObjectURL")
-      .mockReturnValue("blob:http://localhost/mock-csv");
-    const revokeObjectURLSpy = vi
-      .spyOn(URL, "revokeObjectURL")
-      .mockImplementation(() => {});
-    const anchorClickSpy = vi
-      .spyOn(HTMLAnchorElement.prototype, "click")
-      .mockImplementation(() => {});
+      .mockReturnValue("blob:should-not-download");
 
-    const client = createMockClient();
-    renderAuditTrailPage(client);
+    let capturedSignal: AbortSignal | undefined;
+    let resolvePendingExport:
+      | ((
+          value: Awaited<ReturnType<AuditGuardApiClient["exportAuditLogs"]>>,
+        ) => void)
+      | undefined;
+
+    const exportMock = vi.fn<AuditGuardApiClient["exportAuditLogs"]>(
+      (_params, exportOptions) => {
+        capturedSignal = exportOptions?.signal;
+        return new Promise((resolve) => {
+          resolvePendingExport = resolve;
+        });
+      },
+    );
+
+    const client = createMockClient({ exportAuditLogs: exportMock });
+    const { unmount } = renderAuditTrailPage(client);
 
     await waitFor(() => {
       expect(screen.getByTestId("export-csv-btn")).toBeEnabled();
@@ -448,17 +533,25 @@ describe("AuditTrailPage integration", () => {
     fireEvent.click(screen.getByTestId("export-csv-btn"));
 
     await waitFor(() => {
-      expect(screen.getByTestId("export-success-banner")).toBeInTheDocument();
+      expect(exportMock).toHaveBeenCalledTimes(1);
     });
+    expect(capturedSignal).toBeDefined();
+    expect(capturedSignal?.aborted).toBe(false);
 
-    expect(createObjectURLSpy).toHaveBeenCalledTimes(1);
-    expect(anchorClickSpy).toHaveBeenCalledTimes(1);
-    expect(revokeObjectURLSpy).toHaveBeenCalledWith(
-      "blob:http://localhost/mock-csv",
-    );
-    expect(screen.getByTestId("export-success-banner")).toHaveTextContent(
-      "共 2 条事件",
-    );
+    unmount();
+    expect(capturedSignal?.aborted).toBe(true);
+
+    resolvePendingExport?.({
+      blob: new Blob(["late"]),
+      filename: "late.csv",
+      format: "csv",
+      exportedRows: 1,
+      corruptedLines: 0,
+      contentType: "text/csv; charset=utf-8",
+    });
+    await Promise.resolve();
+
+    expect(createObjectURLSpy).not.toHaveBeenCalled();
   });
 
   it("shows sanitized error banner and NEVER triggers download on 422 EXPORT_LIMIT_EXCEEDED or 503 AUDIT_LOG_READ_ERROR", async () => {

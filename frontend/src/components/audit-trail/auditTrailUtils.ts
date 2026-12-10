@@ -289,12 +289,14 @@ export function sortTimelineEvents(
 }
 
 /**
- * Triggers a browser file download from a Blob and reliably revokes
- * the object URL in `finally` to prevent memory leaks.
+ * Triggers a browser file download from a Blob and defers revoking the
+ * object URL so the browser downloader can open large Blobs reliably.
+ * If an error occurs before clicking, the object URL is revoked immediately.
  */
 export function triggerBlobDownload(blob: Blob, filename: string): void {
   const objectUrl = URL.createObjectURL(blob);
   let anchor: HTMLAnchorElement | null = null;
+  let clicked = false;
   try {
     anchor = document.createElement("a");
     anchor.href = objectUrl;
@@ -303,10 +305,18 @@ export function triggerBlobDownload(blob: Blob, filename: string): void {
     anchor.style.display = "none";
     document.body.appendChild(anchor);
     anchor.click();
+    clicked = true;
+    window.setTimeout(() => {
+      URL.revokeObjectURL(objectUrl);
+    }, 1000);
+  } catch (err) {
+    if (!clicked) {
+      URL.revokeObjectURL(objectUrl);
+    }
+    throw err;
   } finally {
     if (anchor?.parentNode) {
       anchor.parentNode.removeChild(anchor);
     }
-    URL.revokeObjectURL(objectUrl);
   }
 }

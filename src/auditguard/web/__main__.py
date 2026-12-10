@@ -18,6 +18,7 @@ from pathlib import Path
 
 from auditguard.agent import DEFAULT_AUDIT_LOG_PATH
 from auditguard.web.app import LOOPBACK_HOSTS, create_app
+from auditguard.web.file_lock import LockAlreadyHeldError, SingleInstanceLock
 from auditguard.web.store import WorkbenchStore
 
 __all__ = ["LOOPBACK_HOSTS", "build_parser", "build_rebuild_parser", "main"]
@@ -99,12 +100,32 @@ def _run_rebuild_index(argv: list[str]) -> int:
         )
         return 2
 
+    lock = SingleInstanceLock(resolved_log.parent / ".workbench.lock")
     try:
-        store = WorkbenchStore(db_path=resolved_db, log_path=resolved_log)
+        lock.acquire()
+    except LockAlreadyHeldError:
+        print(
+            "索引重建失败：工作台单实例锁已被占用，Web 服务或其他重建进程正在运行，"
+            "请先停止后再执行索引重建",
+            file=sys.stderr,
+        )
+        return 1
+    except OSError as exc:
+        print(f"索引重建失败：{type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        store = WorkbenchStore(
+            db_path=resolved_db,
+            log_path=resolved_log,
+            recover_zombies=False,
+        )
         stats = store.rebuild_index_only()
     except (OSError, sqlite3.Error, ValueError) as exc:
         print(f"索引重建失败：{type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
+    finally:
+        lock.release()
 
     summary = {
         "valid_events": stats.valid_events,
