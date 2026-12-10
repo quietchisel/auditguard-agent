@@ -79,13 +79,45 @@ export type ErrorResponse = components["schemas"]["ErrorResponse"];
 
 export type ClaimsQueryParams =
   paths["/api/v1/claims"]["get"]["parameters"]["query"];
+export type AuditLogsQueryParams =
+  paths["/api/v1/audit-logs"]["get"]["parameters"]["query"];
+export type AuditLogsExportQueryParams =
+  paths["/api/v1/audit-logs/export"]["get"]["parameters"]["query"];
 export type EvalRunsQueryParams =
   paths["/api/v1/evals/runs"]["get"]["parameters"]["query"];
+
+export type AuditExportFormat = "csv" | "jsonl";
+
+export interface AuditLogsExportParams {
+  format: AuditExportFormat;
+  event_type?: "AUDIT_DECISION" | "HUMAN_OVERRIDE" | "ALL" | null;
+  claim_id?: string | null;
+  employee_id?: string | null;
+  approver_id?: string | null;
+  policy_ref?: string | null;
+  from?: string | null;
+  to?: string | null;
+}
+
+export interface AuditLogsExportResult {
+  blob: Blob;
+  filename: string;
+  format: AuditExportFormat;
+  exportedRows: number | null;
+  corruptedLines: number | null;
+  contentType: string;
+}
+
+export interface AuditLogsExportOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
 
 export type ApiErrorKind = "network" | "timeout" | "http";
 
 export const DEFAULT_READ_TIMEOUT_MS = 10_000;
 export const AUDIT_SUBMIT_TIMEOUT_MS = 36_000;
+export const AUDIT_EXPORT_TIMEOUT_MS = 60_000;
 
 export interface AuditClaimOptions {
   idempotencyKey?: string;
@@ -412,6 +444,14 @@ export interface AuditGuardApiClient {
     payload: ClaimOverrideRequest,
     options: OverrideClaimOptions,
   ) => Promise<ClaimOverrideResponse>;
+  getAuditLogs: (
+    query?: AuditLogsQueryParams,
+    signal?: AbortSignal,
+  ) => Promise<AuditLogListResponse>;
+  exportAuditLogs: (
+    params: AuditLogsExportParams,
+    options?: AuditLogsExportOptions,
+  ) => Promise<AuditLogsExportResult>;
   auditClaim: (
     body: ClaimAuditRequest,
     options?: AuditClaimOptions,
@@ -451,6 +491,69 @@ export interface AuditGuardApiClient {
     handlers?: EvalRunStreamHandlers,
     options?: EvalRunStreamClientOptions,
   ) => Promise<EvalRunDetailResponse | null>;
+}
+
+function parseNonNegativeHeaderInt(value: string | null): number | null {
+  if (!value) {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const parsed = parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+/**
+ * Extracts a safe ASCII filename from Content-Disposition header,
+ * falling back to `auditguard_audit_logs.{format}`.
+ */
+export function parseExportFilename(
+  contentDisposition: string | null,
+  format: AuditExportFormat,
+): string {
+  const fallback = `auditguard_audit_logs.${format}`;
+  if (!contentDisposition) {
+    return fallback;
+  }
+  const quotedMatch = /filename="([^"]+)"/i.exec(contentDisposition);
+  const unquotedMatch = /filename=([^;\s]+)/i.exec(contentDisposition);
+  const rawName = (quotedMatch?.[1] ?? unquotedMatch?.[1] ?? "").trim();
+  if (!rawName) {
+    return fallback;
+  }
+  // Keep strictly safe ASCII filename characters (no path separators or control chars)
+  const safeName = rawName.replace(/[^A-Za-z0-9._-]/g, "");
+  if (!safeName || safeName.startsWith(".")) {
+    return fallback;
+  }
+  return safeName;
+}
+
+function buildAuditExportQueryString(params: AuditLogsExportParams): string {
+  const search = new URLSearchParams();
+  search.set("format", params.format);
+  if (
+    params.event_type === "AUDIT_DECISION" ||
+    params.event_type === "HUMAN_OVERRIDE"
+  ) {
+    search.set("event_type", params.event_type);
+  }
+  const optionalPairs: ReadonlyArray<[string, string | null | undefined]> = [
+    ["claim_id", params.claim_id],
+    ["employee_id", params.employee_id],
+    ["approver_id", params.approver_id],
+    ["policy_ref", params.policy_ref],
+    ["from", params.from],
+    ["to", params.to],
+  ];
+  for (const [key, val] of optionalPairs) {
+    if (typeof val === "string" && val.trim().length > 0) {
+      search.set(key, val.trim());
+    }
+  }
+  return search.toString();
 }
 
 export function createApiClient(
@@ -574,6 +677,97 @@ export function createApiClient(
         overrideOptions.signal,
         overrideOptions.timeoutMs ?? defaultTimeoutMs,
       ),
+    getAuditLogs: (query?: AuditLogsQueryParams, signal?: AbortSignal) => {
+      const normalizedQuery: AuditLogsQueryParams = query
+        ? {
+            ...query,
+            event_type:
+              query.event_type === "AUDIT_DECISION" ||
+              query.event_type === "HUMAN_OVERRIDE"
+                ? query.event_type
+                : undefined,
+          }
+        : undefined;
+      return executeRequest(
+        (readSignal) =>
+          raw.GET("/api/v1/audit-logs", {
+            params: { query: normalizedQuery },
+            signal: readSignal,
+          }),
+        signal,
+      );
+    },
+    exportAuditLogs: async (
+      params: AuditLogsExportParams,
+      exportOptions?: AuditLogsExportOptions,
+    ): Promise<AuditLogsExportResult> => {
+      const fetchImpl = options.fetch ?? globalThis.fetch;
+      const baseUrl = (options.baseUrl ?? "").replace(/\/+$/, "");
+      const qs = buildAuditExportQueryString(params);
+      const url = `${baseUrl}/api/v1/audit-logs/export?${qs}`;
+      const { signal, didTimeout } = buildReadSignal(
+        exportOptions?.signal,
+        exportOptions?.timeoutMs ?? AUDIT_EXPORT_TIMEOUT_MS,
+      );
+
+      try {
+        const response = await fetchImpl(url, {
+          method: "GET",
+          headers: {
+            Accept:
+              params.format === "csv"
+                ? "text/csv, application/json"
+                : "application/x-ndjson, application/json",
+          },
+          signal,
+        });
+
+        // [Redline 6] Strictly separate non-2xx ErrorResponse JSON from binary Blob download
+        if (!response.ok) {
+          let errorBody: unknown = null;
+          try {
+            const text = await response.text();
+            if (text.trim().length > 0) {
+              errorBody = JSON.parse(text) as unknown;
+            }
+          } catch {
+            errorBody = null;
+          }
+          throw parseBackendErrorResponse(response.status, errorBody);
+        }
+
+        const blob = await response.blob();
+        const filename = parseExportFilename(
+          response.headers.get("content-disposition"),
+          params.format,
+        );
+        const exportedRows = parseNonNegativeHeaderInt(
+          response.headers.get("x-auditguard-export-rows"),
+        );
+        const corruptedLines = parseNonNegativeHeaderInt(
+          response.headers.get("x-auditguard-corrupted-lines"),
+        );
+        const contentType =
+          response.headers.get("content-type") ??
+          (params.format === "csv"
+            ? "text/csv; charset=utf-8"
+            : "application/x-ndjson; charset=utf-8");
+
+        return {
+          blob,
+          filename,
+          format: params.format,
+          exportedRows,
+          corruptedLines,
+          contentType,
+        };
+      } catch (err) {
+        if (exportOptions?.signal?.aborted && !didTimeout()) {
+          throw err;
+        }
+        throw normalizeFetchException(err, didTimeout());
+      }
+    },
     auditClaim: (body: ClaimAuditRequest, auditOptions?: AuditClaimOptions) =>
       executeRequest(
         (reqSignal) =>

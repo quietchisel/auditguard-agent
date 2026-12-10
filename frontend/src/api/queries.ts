@@ -7,6 +7,8 @@ import {
 } from "@tanstack/react-query";
 import {
   type AuditGuardApiClient,
+  type AuditLogListResponse,
+  type AuditLogsQueryParams,
   apiClient,
   type ClaimAuditRequest,
   type ClaimAuditResponse,
@@ -42,8 +44,10 @@ export const queryKeys = {
     ["policies", version, "clauses", clauseRef] as const,
   claims: (params?: ClaimsQueryParams) => ["claims", params ?? {}] as const,
   claimDetail: (claimId: string) => ["claimDetail", claimId] as const,
-  auditLogs: (params?: Record<string, unknown>) =>
+  auditLogs: (params?: AuditLogsQueryParams) =>
     ["auditLogs", params ?? {}] as const,
+  claimAuditTimeline: (claimId: string) =>
+    ["auditLogs", "timeline", claimId] as const,
   evalReports: () => ["evals", "reports"] as const,
   evalReport: (reportId: string) => ["evals", "reports", reportId] as const,
   evalRuns: (params?: EvalRunsQueryParams) =>
@@ -245,6 +249,38 @@ export function useAuditClaim(
         void queryClient.invalidateQueries({ queryKey: ["claims"] });
       }
     },
+  });
+}
+
+export function useAuditLogs(
+  params?: AuditLogsQueryParams,
+  client: AuditGuardApiClient = apiClient,
+): UseQueryResult<AuditLogListResponse> {
+  return useQuery({
+    queryKey: queryKeys.auditLogs(params),
+    queryFn: ({ signal }) => client.getAuditLogs(params, signal),
+    retry: (failureCount, error) => defaultQueryRetry(failureCount, error),
+  });
+}
+
+export function useClaimAuditTimeline(
+  claimId: string | undefined,
+  client: AuditGuardApiClient = apiClient,
+): UseQueryResult<AuditLogListResponse> {
+  const normalizedClaimId = claimId?.trim() ?? "";
+  return useQuery({
+    queryKey: queryKeys.claimAuditTimeline(normalizedClaimId),
+    queryFn: ({ signal }) =>
+      client.getAuditLogs(
+        {
+          claim_id: normalizedClaimId,
+          page: 1,
+          page_size: 100,
+        },
+        signal,
+      ),
+    enabled: normalizedClaimId.length > 0,
+    retry: (failureCount, error) => defaultQueryRetry(failureCount, error),
   });
 }
 

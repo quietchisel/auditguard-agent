@@ -235,6 +235,16 @@ function createSandboxClient(
         override_reason: payload.override_reason,
       },
     })),
+    getAuditLogs: vi.fn(async () => ({
+      items: [],
+      page: 1,
+      page_size: 20,
+      total: 0,
+      corrupted_line_count: 0,
+    })),
+    exportAuditLogs: vi.fn(async () => {
+      throw new Error("not used");
+    }),
     auditClaim: defaultAuditClaim,
     auditClaimStream: defaultAuditClaimStream,
     getEvalReports: vi.fn(async () => ({ items: [] })),

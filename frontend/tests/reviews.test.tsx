@@ -319,6 +319,16 @@ function createReviewsClient(
         logged_at: "2026-03-16T08:00:01Z",
       },
     })),
+    getAuditLogs: vi.fn(async () => ({
+      items: [],
+      page: 1,
+      page_size: 20,
+      total: 0,
+      corrupted_line_count: 0,
+    })),
+    exportAuditLogs: vi.fn(async () => {
+      throw new Error("not used");
+    }),
     auditClaim: vi.fn(async () => {
       throw new Error("not used");
     }),

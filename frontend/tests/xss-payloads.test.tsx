@@ -2,7 +2,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ColumnDef } from "@tanstack/react-table";
 import { render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import { ApiError, type AuditGuardApiClient } from "../src/api/client.ts";
+import {
+  ApiError,
+  type AuditEventItem,
+  type AuditGuardApiClient,
+} from "../src/api/client.ts";
+import { AuditEventsTable } from "../src/components/audit-trail/AuditEventsTable.tsx";
+import { AuditTimelineDrawer } from "../src/components/audit-trail/AuditTimelineDrawer.tsx";
 import { DataTable } from "../src/components/DataTable.tsx";
 import { ErrorBanner } from "../src/components/ErrorBanner.tsx";
 import { PolicyChip } from "../src/components/PolicyChip.tsx";
@@ -75,7 +81,59 @@ function readPwnedFlag(): unknown {
   return (window as unknown as { __pwned?: unknown }).__pwned;
 }
 
+function buildAdversarialAuditEvents(payload: string): AuditEventItem[] {
+  return [
+    {
+      event_id: "evt-xss-t0",
+      event_type: "AUDIT_DECISION",
+      seq: 1,
+      logged_at: "2026-03-15T10:00:00Z",
+      processed_at: "2026-03-15T10:00:00Z",
+      claim_id: "CLM-XSS-001",
+      employee_id: payload,
+      approver_id: null,
+      status: "NEEDS_HUMAN_REVIEW",
+      decision: null,
+      policy_version: "policy_v1",
+      steps_executed: 3,
+      llm_called: false,
+      latency_ms: 12,
+      claim_reason: payload,
+      override_reason: null,
+      original_policy_refs: [],
+      alerts: [
+        {
+          rule_id: "RULE_A",
+          policy_ref: payload,
+          canonical_clause_id: null,
+          amount_diff: "500.00",
+          message: payload,
+          related_claim_ids: [],
+        },
+      ],
+    },
+    {
+      event_id: "evt-xss-t1",
+      event_type: "HUMAN_OVERRIDE",
+      seq: 2,
+      logged_at: "2026-03-15T10:05:00Z",
+      decided_at: "2026-03-15T10:04:59Z",
+      claim_id: "CLM-XSS-001",
+      employee_id: "EMP-101",
+      approver_id: payload,
+      status: "NEEDS_HUMAN_REVIEW",
+      decision: "APPROVE",
+      policy_version: "policy_v1",
+      claim_reason: null,
+      override_reason: payload,
+      original_policy_refs: [payload],
+      alerts: [],
+    },
+  ];
+}
+
 function createMockClauseClient(payload: string): AuditGuardApiClient {
+  const auditEvents = buildAdversarialAuditEvents(payload);
   return {
     raw: {} as AuditGuardApiClient["raw"],
     getSystemStatus: async () => {
@@ -105,6 +163,16 @@ function createMockClauseClient(payload: string): AuditGuardApiClient {
       throw new Error("not used");
     },
     overrideClaim: async () => {
+      throw new Error("not used");
+    },
+    getAuditLogs: async () => ({
+      items: auditEvents,
+      page: 1,
+      page_size: 100,
+      total: auditEvents.length,
+      corrupted_line_count: 0,
+    }),
+    exportAuditLogs: async () => {
       throw new Error("not used");
     },
     auditClaim: async () => {
@@ -185,6 +253,9 @@ describe.each(ADVERSARIAL_PAYLOADS)(
         defaultOptions: { queries: { retry: false } },
       });
 
+      const mockClient = createMockClauseClient(payload);
+      const auditEvents = buildAdversarialAuditEvents(payload);
+
       const { container } = render(
         <QueryClientProvider client={queryClient}>
           <div>
@@ -198,7 +269,24 @@ describe.each(ADVERSARIAL_PAYLOADS)(
               policyVersion="policy_v1"
               clauseRef="POL-3.1"
               onClose={() => {}}
-              client={createMockClauseClient(payload)}
+              client={mockClient}
+            />
+            <AuditEventsTable
+              items={auditEvents}
+              page={1}
+              pageSize={20}
+              total={auditEvents.length}
+              hasActiveFilters={false}
+              isPending={false}
+              validClauseIds={[]}
+              onInspectTimeline={() => {}}
+              onPageChange={() => {}}
+            />
+            <AuditTimelineDrawer
+              claimId="CLM-XSS-001"
+              onClose={() => {}}
+              validClauseIds={[]}
+              client={mockClient}
             />
           </div>
         </QueryClientProvider>,
@@ -207,6 +295,9 @@ describe.each(ADVERSARIAL_PAYLOADS)(
       await waitFor(() => {
         expect(
           container.querySelector('[data-testid="policy-drawer-body"]'),
+        ).not.toBeNull();
+        expect(
+          container.querySelector('[data-testid="timeline-events-list"]'),
         ).not.toBeNull();
       });
 
@@ -233,3 +324,60 @@ describe.each(ADVERSARIAL_PAYLOADS)(
     });
   },
 );
+
+describe("S7 100,000-character no-space overflow protection in Audit Trail", () => {
+  it("renders 100,000 continuous characters in AuditEventsTable and AuditTimelineDrawer without crashing and with break-all/min-w-0 guards", async () => {
+    const oversized = "A".repeat(100_000);
+    const mockClient = createMockClauseClient(oversized);
+    const auditEvents = buildAdversarialAuditEvents(oversized);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { container } = render(
+      <QueryClientProvider client={queryClient}>
+        <AuditEventsTable
+          items={auditEvents}
+          page={1}
+          pageSize={20}
+          total={auditEvents.length}
+          hasActiveFilters={false}
+          isPending={false}
+          validClauseIds={[]}
+          onInspectTimeline={() => {}}
+          onPageChange={() => {}}
+        />
+        <AuditTimelineDrawer
+          claimId="CLM-XSS-001"
+          onClose={() => {}}
+          validClauseIds={[]}
+          client={mockClient}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(
+        container.querySelector('[data-testid="timeline-override-reason"]'),
+      ).not.toBeNull();
+    });
+
+    const tableReasonCell = container.querySelector(
+      '[data-testid="event-reason-evt-xss-t0"]',
+    );
+    const drawerClaimReason = container.querySelector(
+      '[data-testid="timeline-claim-reason"]',
+    );
+    const drawerOverrideReason = container.querySelector(
+      '[data-testid="timeline-override-reason"]',
+    );
+
+    expect(tableReasonCell?.className).toContain("break-all");
+    expect(tableReasonCell?.className).toContain("min-w-0");
+    expect(drawerClaimReason?.className).toContain("break-all");
+    expect(drawerClaimReason?.className).toContain("min-w-0");
+    expect(drawerOverrideReason?.className).toContain("break-all");
+    expect(drawerOverrideReason?.className).toContain("min-w-0");
+    expect(drawerOverrideReason?.textContent?.length).toBe(100_000);
+  });
+});

@@ -322,6 +322,16 @@ function createEvalsStubClient(
     overrideClaim: vi.fn(async () => {
       throw new Error("not used");
     }),
+    getAuditLogs: vi.fn(async () => ({
+      items: [],
+      page: 1,
+      page_size: 20,
+      total: 0,
+      corrupted_line_count: 0,
+    })),
+    exportAuditLogs: vi.fn(async () => {
+      throw new Error("not used");
+    }),
     auditClaim: vi.fn(async () => {
       throw new Error("not used");
     }),
