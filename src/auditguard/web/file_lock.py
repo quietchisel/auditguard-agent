@@ -76,6 +76,8 @@ class SingleInstanceLock:
 
     @staticmethod
     def _lock_windows(handle: IO[bytes]) -> None:
+        if sys.platform != "win32":
+            raise RuntimeError("Windows file locking is only supported on win32")
         import msvcrt
 
         handle.seek(0, os.SEEK_END)
@@ -90,6 +92,8 @@ class SingleInstanceLock:
 
     @staticmethod
     def _unlock_windows(handle: IO[bytes]) -> None:
+        if sys.platform != "win32":
+            raise RuntimeError("Windows file locking is only supported on win32")
         import msvcrt
 
         handle.seek(0)
