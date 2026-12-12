@@ -20,7 +20,7 @@ import {
 } from "../components/audit-trail/auditTrailUtils.ts";
 import { ErrorBanner } from "../components/ErrorBanner.tsx";
 import { ErrorBoundary } from "../components/ErrorBoundary.tsx";
-import { useWorkbench } from "../context/WorkbenchContext.tsx";
+import { useViewMode, useWorkbench } from "../context/WorkbenchContext.tsx";
 
 function AuditTrailWorkbenchContent() {
   const { client, validClauseIds, openClause } = useWorkbench();
@@ -183,15 +183,18 @@ function AuditTrailWorkbenchContent() {
 }
 
 export function AuditTrailPage() {
+  const { isEngineering } = useViewMode();
+
   return (
     <div className="mx-auto max-w-[1600px] min-w-0 space-y-4">
       <div>
         <h1 className="text-lg font-semibold tracking-tight text-slate-900">
-          审计黑匣子 (Audit Trail Explorer)
+          {isEngineering ? "审计黑匣子 (Audit Trail Explorer)" : "审计黑匣子"}
         </h1>
         <p className="text-xs text-slate-500">
-          面向企业内审部的严格只读 Append-only 事件流检索、单据 T0 → T1
-          全生命周期串联追溯与防公式注入 CSV / JSONL 合规导出。
+          {isEngineering
+            ? "面向企业内审部的严格只读 Append-only 事件流检索、单据 T0 → T1 全生命周期串联追溯与防公式注入 CSV / JSONL 合规导出。"
+            : "全量不可篡改审批留痕检索与合规台账导出。"}
         </p>
       </div>
 

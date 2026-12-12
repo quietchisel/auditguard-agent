@@ -651,6 +651,9 @@ describe("Audit Sandbox v1 (PlaygroundPage)", () => {
     const client = createSandboxClient({ auditClaim });
     renderPlayground(client);
 
+    // Idempotency-Key display is an engineering-view diagnostic element
+    fireEvent.click(screen.getByTestId("view-mode-engineering"));
+
     const initialKey = screen.getByTestId(
       "current-idempotency-key",
     ).textContent;
@@ -787,6 +790,9 @@ describe("Audit Sandbox v1 (PlaygroundPage)", () => {
     const client = createSandboxClient({ auditClaimStream });
     renderPlayground(client);
 
+    // Idempotency-Key display is an engineering-view diagnostic element
+    fireEvent.click(screen.getByTestId("view-mode-engineering"));
+
     const initialKey = screen.getByTestId(
       "current-idempotency-key",
     ).textContent;
@@ -905,6 +911,9 @@ describe("Audit Sandbox v1 (PlaygroundPage)", () => {
     );
     const client = createSandboxClient({ auditClaim });
     renderPlayground(client);
+
+    // Latency diagnostic metric is an engineering-view element
+    fireEvent.click(screen.getByTestId("view-mode-engineering"));
 
     const categoryField = screen.getByLabelText(
       "费用类别 (category)",

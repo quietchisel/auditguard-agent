@@ -12,7 +12,7 @@ import {
   StatusBadge,
 } from "../components/StatusBadge.tsx";
 import { AuditSandboxSection } from "../components/sandbox/AuditSandboxSection.tsx";
-import { useWorkbench } from "../context/WorkbenchContext.tsx";
+import { useViewMode, useWorkbench } from "../context/WorkbenchContext.tsx";
 import { formatCurrency } from "../lib/money.ts";
 import { sanitizeDisplay } from "../lib/sanitizeDisplay.ts";
 
@@ -25,6 +25,7 @@ const ALL_STATUS_KINDS: readonly AuditStatusKind[] = [
 ];
 
 function SystemStatusThresholdsPanel() {
+  const { isEngineering } = useViewMode();
   const {
     systemStatus,
     systemStatusLoading,
@@ -95,20 +96,25 @@ function SystemStatusThresholdsPanel() {
             BFF 运行状态与风险分级自动放行阈值
           </h2>
         </div>
-        <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
-          <span className="font-mono-ag rounded border border-slate-200 bg-slate-50 px-2 py-0.5 tabular-nums">
-            有界步数 ≤ {systemStatus.max_audit_steps}
-          </span>
-          <span className="font-mono-ag rounded border border-slate-200 bg-slate-50 px-2 py-0.5 tabular-nums">
-            置信度阈值 {systemStatus.confidence_threshold.toFixed(2)}
-          </span>
-          <span className="font-mono-ag rounded border border-slate-200 bg-slate-50 px-2 py-0.5">
-            模型 {sanitizeDisplay(systemStatus.configured_live_model)}
-          </span>
-          <span className="font-mono-ag rounded border border-amber-200 bg-amber-50 px-2 py-0.5 text-amber-800">
-            auth_mode: {sanitizeDisplay(systemStatus.auth_mode)}
-          </span>
-        </div>
+        {isEngineering ? (
+          <div
+            data-testid="playground-engineering-config"
+            className="flex flex-wrap items-center gap-2 text-xs text-slate-600"
+          >
+            <span className="font-mono-ag rounded border border-slate-200 bg-slate-50 px-2 py-0.5 tabular-nums">
+              有界步数 ≤ {systemStatus.max_audit_steps}
+            </span>
+            <span className="font-mono-ag rounded border border-slate-200 bg-slate-50 px-2 py-0.5 tabular-nums">
+              置信度阈值 {systemStatus.confidence_threshold.toFixed(2)}
+            </span>
+            <span className="font-mono-ag rounded border border-slate-200 bg-slate-50 px-2 py-0.5">
+              模型 {sanitizeDisplay(systemStatus.configured_live_model)}
+            </span>
+            <span className="font-mono-ag rounded border border-amber-200 bg-amber-50 px-2 py-0.5 text-amber-800">
+              auth_mode: {sanitizeDisplay(systemStatus.auth_mode)}
+            </span>
+          </div>
+        ) : null}
       </div>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
@@ -121,9 +127,14 @@ function SystemStatusThresholdsPanel() {
             <div className="font-mono-ag mt-1 text-lg font-semibold text-slate-900 tabular-nums">
               {card.value}
             </div>
-            <div className="font-mono-ag mt-0.5 text-[11px] text-slate-400">
-              {card.keyName}
-            </div>
+            {isEngineering ? (
+              <div
+                data-testid={`threshold-key-${card.keyName}`}
+                className="font-mono-ag mt-0.5 text-[11px] text-slate-400"
+              >
+                {card.keyName}
+              </div>
+            ) : null}
           </div>
         ))}
       </div>
@@ -247,6 +258,7 @@ function PolicyCatalogPanel() {
 }
 
 function ReadonlyConnectivitySummaryPanel() {
+  const { isEngineering } = useViewMode();
   const { client } = useWorkbench();
   const presetsQuery = useSystemPresets(client);
   const claimsQuery = useClaims({ page: 1, page_size: 5 }, client);
@@ -263,7 +275,8 @@ function ReadonlyConnectivitySummaryPanel() {
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         <div className="rounded-md border border-slate-200 bg-[#F8FAFC] p-3 space-y-1">
           <div className="text-xs text-slate-500">
-            同源演示预设 (/api/v1/system/presets)
+            同源演示预设
+            {isEngineering ? " (/api/v1/system/presets)" : ""}
           </div>
           {presetsQuery.isError ? (
             <ErrorBanner
@@ -283,7 +296,8 @@ function ReadonlyConnectivitySummaryPanel() {
 
         <div className="rounded-md border border-slate-200 bg-[#F8FAFC] p-3 space-y-1">
           <div className="text-xs text-slate-500">
-            待审单据队列 (/api/v1/claims)
+            待审单据队列
+            {isEngineering ? " (/api/v1/claims)" : ""}
           </div>
           {claimsQuery.isError ? (
             <ErrorBanner

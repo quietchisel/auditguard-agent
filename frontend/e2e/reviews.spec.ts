@@ -165,6 +165,12 @@ test.describe("AuditGuard HITL Review Workbench E2E", () => {
         }),
       ]);
 
+      // Switch both browsers to engineering view to inspect ETag diagnostic badge
+      await Promise.all([
+        page1.getByTestId("view-mode-engineering").click(),
+        page2.getByTestId("view-mode-engineering").click(),
+      ]);
+
       const etag1 = (
         await page1.getByTestId("evidence-etag").textContent()
       )?.trim();
@@ -241,5 +247,103 @@ test.describe("AuditGuard HITL Review Workbench E2E", () => {
       await ctx1.close();
       await ctx2.close();
     }
+  });
+
+  test("E2E-6: progressive disclosure toggle persistence across reload and quick reason preset approval loop (1280x720)", async ({
+    page,
+    request,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => {
+      pageErrors.push(err.message);
+    });
+
+    await page.setViewportSize({ width: 1280, height: 720 });
+
+    const claimId = "CLM-E2E6-UX-001";
+    const seedRes = await request.post("/api/v1/claims/audit", {
+      headers: {
+        "Idempotency-Key": "e2e6-seed-ux-claim-001",
+      },
+      data: {
+        mode: "mock",
+        auto_attach_db_history: false,
+        raw_claim: {
+          claim_id: claimId,
+          employee_id: "EMP-606",
+          employee_level: "staff",
+          category: "业务招待",
+          city: "北京",
+          amount: "1499.00",
+          claim_date: "2026-03-16",
+          merchant: "北京国贸商贸行",
+          reason: "购买53度飞天茅台酒一瓶用于重要客户签约",
+        },
+      },
+    });
+    expect(seedRes.status()).toBe(200);
+
+    await page.goto(
+      `/reviews?effective_status=NEEDS_HUMAN_REVIEW&claimId=${claimId}`,
+    );
+    await expect(page.getByTestId("override-form")).toBeVisible({
+      timeout: 15_000,
+    });
+
+    // 1) Default business view: ETag, trace summary, and If-Match/Idem bar are unmounted from DOM
+    await expect(page.getByTestId("view-mode-business")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect(page.getByTestId("evidence-etag")).toHaveCount(0);
+    await expect(page.getByTestId("evidence-trace-summary")).toHaveCount(0);
+    await expect(page.getByTestId("decision-tech-meta")).toHaveCount(0);
+
+    // 2) Switch to engineering view: diagnostic nodes appear immediately
+    await page.getByTestId("view-mode-engineering").click();
+    await expect(page.getByTestId("view-mode-engineering")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect(page.getByTestId("evidence-etag")).toBeVisible();
+    await expect(page.getByTestId("evidence-trace-summary")).toBeVisible();
+    await expect(page.getByTestId("decision-tech-meta")).toBeVisible();
+
+    // 3) Reload page: engineering view persists via localStorage
+    await page.reload();
+    await expect(page.getByTestId("override-form")).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.getByTestId("view-mode-engineering")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await expect(page.getByTestId("evidence-etag")).toBeVisible();
+    await expect(page.getByTestId("decision-tech-meta")).toBeVisible();
+
+    // 4) Switch back to business view and complete approval using quick reason preset
+    await page.getByTestId("view-mode-business").click();
+    await expect(page.getByTestId("evidence-etag")).toHaveCount(0);
+    await expect(page.getByTestId("decision-tech-meta")).toHaveCount(0);
+
+    await page.getByTestId("reason-preset-0").click();
+    await expect(page.getByTestId("override-reason-input")).toHaveValue(
+      "已核验CFO书面特批邮件",
+    );
+
+    const overrideResponsePromise = page.waitForResponse(
+      (res) =>
+        res.url().includes(`/api/v1/claims/${claimId}/override`) &&
+        res.request().method() === "POST",
+    );
+    await page.getByTestId("submit-override-btn").click();
+    const overrideResponse = await overrideResponsePromise;
+    expect(overrideResponse.status()).toBe(200);
+
+    await expect(page.getByTestId("override-stamp")).toBeVisible();
+    await expect(page.getByTestId("stamp-override-reason")).toContainText(
+      "已核验CFO书面特批邮件",
+    );
+    expect(pageErrors).toEqual([]);
   });
 });

@@ -18,6 +18,7 @@ import {
 import {
   DEMO_PERSONAS,
   type DemoPersonaId,
+  useViewMode,
 } from "../../context/WorkbenchContext.tsx";
 import { cn } from "../../lib/cn.ts";
 import { sanitizeDisplay } from "../../lib/sanitizeDisplay.ts";
@@ -25,8 +26,12 @@ import { ErrorBanner } from "../ErrorBanner.tsx";
 import { PolicyChip } from "../PolicyChip.tsx";
 import { generateIdempotencyKey } from "../sandbox/sandboxUtils.ts";
 import {
+  appendReasonPreset,
   formatUtcTimestamp,
+  isPurePresetComposition,
   isSelfApproval,
+  OVERRIDE_REASON_PRESETS,
+  type OverrideDecisionAction,
   validateOverrideReason,
 } from "./reviewsUtils.ts";
 
@@ -58,8 +63,9 @@ export function ReviewDecisionPanel({
   onSubmitOverride,
   onSyncLatestDetail,
 }: ReviewDecisionPanelProps) {
+  const { isEngineering } = useViewMode();
   const [approverId, setApproverId] = useState<string>(personaId);
-  const [decision, setDecision] = useState<"APPROVE" | "REJECT">("APPROVE");
+  const [decision, setDecision] = useState<OverrideDecisionAction>("APPROVE");
   const [overrideReason, setOverrideReason] = useState<string>("");
   const [idempotencyKey, setIdempotencyKey] = useState<string>(() =>
     generateIdempotencyKey(),
@@ -125,6 +131,25 @@ export function ReviewDecisionPanel({
     trimmedApprover.length > 0 &&
     reasonCheck.valid &&
     conflict412Notice === null;
+
+  function handleReasonChange(nextReason: string): void {
+    setOverrideReason(nextReason);
+    setIdempotencyKey(generateIdempotencyKey());
+    setSubmitError(null);
+  }
+
+  function handleDecisionChange(nextDecision: OverrideDecisionAction): void {
+    if (nextDecision === decision) {
+      return;
+    }
+    const previousDecision = decision;
+    setDecision(nextDecision);
+    if (isPurePresetComposition(overrideReason, previousDecision)) {
+      setOverrideReason("");
+    }
+    setIdempotencyKey(generateIdempotencyKey());
+    setSubmitError(null);
+  }
 
   async function executeSubmit(keyToUse: string): Promise<void> {
     if (!detail || !isPendingReview) {
@@ -554,10 +579,7 @@ export function ReviewDecisionPanel({
                 type="button"
                 data-testid="decision-approve-btn"
                 aria-pressed={decision === "APPROVE"}
-                onClick={() => {
-                  setDecision("APPROVE");
-                  setIdempotencyKey(generateIdempotencyKey());
-                }}
+                onClick={() => handleDecisionChange("APPROVE")}
                 className={cn(
                   "flex cursor-pointer items-center justify-center gap-1.5 rounded-md border px-3 py-2 text-xs font-semibold transition-colors",
                   decision === "APPROVE"
@@ -572,10 +594,7 @@ export function ReviewDecisionPanel({
                 type="button"
                 data-testid="decision-reject-btn"
                 aria-pressed={decision === "REJECT"}
-                onClick={() => {
-                  setDecision("REJECT");
-                  setIdempotencyKey(generateIdempotencyKey());
-                }}
+                onClick={() => handleDecisionChange("REJECT")}
                 className={cn(
                   "flex cursor-pointer items-center justify-center gap-1.5 rounded-md border px-3 py-2 text-xs font-semibold transition-colors",
                   decision === "REJECT"
@@ -590,7 +609,7 @@ export function ReviewDecisionPanel({
           </fieldset>
 
           {/* Override Reason Input */}
-          <div className="space-y-1">
+          <div className="space-y-1.5">
             <div className="flex items-center justify-between text-xs">
               <label
                 htmlFor="hitl-override-reason"
@@ -598,20 +617,53 @@ export function ReviewDecisionPanel({
               >
                 终审理由（必填）
               </label>
-              <span className="font-mono-ag text-[10px] text-slate-500 tabular-nums">
+              <span
+                data-testid="override-reason-length"
+                className="font-mono-ag text-[10px] text-slate-500 tabular-nums"
+              >
                 有效字符 {reasonCheck.effectiveLength}
               </span>
+            </div>
+            <div
+              data-testid="reason-presets-group"
+              className="flex flex-wrap gap-1.5"
+            >
+              {OVERRIDE_REASON_PRESETS[decision].map((preset, index) => {
+                const isIncluded = overrideReason.includes(preset);
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    data-testid={`reason-preset-${index}`}
+                    onClick={() => {
+                      const { nextReason, changed } = appendReasonPreset(
+                        overrideReason,
+                        preset,
+                      );
+                      if (changed) {
+                        handleReasonChange(nextReason);
+                      }
+                    }}
+                    className={cn(
+                      "cursor-pointer rounded-full border px-2 py-0.5 text-[11px] transition-colors",
+                      isIncluded
+                        ? decision === "APPROVE"
+                          ? "border-indigo-300 bg-indigo-50 text-indigo-800"
+                          : "border-red-300 bg-red-50 text-red-800"
+                        : "border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900",
+                    )}
+                  >
+                    + {preset}
+                  </button>
+                );
+              })}
             </div>
             <textarea
               id="hitl-override-reason"
               data-testid="override-reason-input"
               rows={4}
               value={overrideReason}
-              onChange={(e) => {
-                setOverrideReason(e.target.value);
-                setIdempotencyKey(generateIdempotencyKey());
-                setSubmitError(null);
-              }}
+              onChange={(e) => handleReasonChange(e.target.value)}
               placeholder="请填写实质审批依据（至少 4 个非空白有效字符，不能为纯数字或纯标点）…"
               className="w-full rounded-md border border-slate-300 bg-white p-2.5 text-xs leading-relaxed text-slate-900 placeholder:text-slate-400 focus:border-[#1E3A8A] focus:outline-none"
             />
@@ -687,14 +739,19 @@ export function ReviewDecisionPanel({
             </span>
           </button>
 
-          <div className="font-mono-ag flex items-center justify-between text-[10px] text-slate-400">
-            <span className="truncate">
-              If-Match: {sanitizeDisplay(detail.etag)}
-            </span>
-            <span className="shrink-0 ml-2">
-              Idem: {idempotencyKey.slice(0, 8)}
-            </span>
-          </div>
+          {isEngineering ? (
+            <div
+              data-testid="decision-tech-meta"
+              className="font-mono-ag flex items-center justify-between text-[10px] text-slate-400"
+            >
+              <span className="truncate">
+                If-Match: {sanitizeDisplay(detail.etag)}
+              </span>
+              <span className="shrink-0 ml-2">
+                Idem: {idempotencyKey.slice(0, 8)}
+              </span>
+            </div>
+          ) : null}
         </form>
       )}
     </section>

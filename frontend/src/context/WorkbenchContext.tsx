@@ -18,6 +18,35 @@ import {
   useSystemStatus,
 } from "../api/queries.ts";
 
+export type ViewMode = "business" | "engineering";
+
+export const VIEW_MODE_STORAGE_KEY = "auditguard.view_mode";
+
+function readStoredViewMode(): ViewMode {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) {
+      return "business";
+    }
+    const raw = window.localStorage.getItem(VIEW_MODE_STORAGE_KEY);
+    if (raw === "business" || raw === "engineering") {
+      return raw;
+    }
+  } catch {
+    // Ignore storage access errors (private browsing, sandboxed iframe, etc.)
+  }
+  return "business";
+}
+
+function writeStoredViewMode(mode: ViewMode): void {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(VIEW_MODE_STORAGE_KEY, mode);
+    }
+  } catch {
+    // Ignore storage quota or access errors
+  }
+}
+
 export type DemoPersonaId = "FIN-AUDITOR-01" | "FIN-DIRECTOR-01" | "EMP-201";
 
 export interface DemoPersonaOption {
@@ -48,6 +77,8 @@ export interface WorkbenchContextValue {
   client: AuditGuardApiClient;
   personaId: DemoPersonaId;
   setPersonaId: (id: DemoPersonaId) => void;
+  viewMode: ViewMode;
+  setViewMode: (mode: ViewMode) => void;
   activeClauseRef: string | null;
   openClause: (clauseRef: string) => void;
   closeClause: () => void;
@@ -75,7 +106,16 @@ export function WorkbenchProvider({
   children,
 }: WorkbenchProviderProps) {
   const [personaId, setPersonaId] = useState<DemoPersonaId>("FIN-AUDITOR-01");
+  const [viewMode, setViewModeState] = useState<ViewMode>(() =>
+    readStoredViewMode(),
+  );
   const [activeClauseRef, setActiveClauseRef] = useState<string | null>(null);
+
+  const setViewMode = useCallback((mode: ViewMode) => {
+    const next: ViewMode = mode === "engineering" ? "engineering" : "business";
+    setViewModeState(next);
+    writeStoredViewMode(next);
+  }, []);
 
   const statusQuery = useSystemStatus(client);
   const policyVersion = statusQuery.data?.policy_version;
@@ -113,6 +153,8 @@ export function WorkbenchProvider({
       client,
       personaId,
       setPersonaId,
+      viewMode,
+      setViewMode,
       activeClauseRef,
       openClause,
       closeClause,
@@ -131,6 +173,8 @@ export function WorkbenchProvider({
     [
       client,
       personaId,
+      viewMode,
+      setViewMode,
       activeClauseRef,
       openClause,
       closeClause,
@@ -161,4 +205,26 @@ export function useWorkbench(): WorkbenchContextValue {
     throw new Error("useWorkbench must be used within WorkbenchProvider");
   }
   return ctx;
+}
+
+const FALLBACK_SET_VIEW_MODE = (_mode: ViewMode): void => {};
+
+export function useViewMode(): {
+  viewMode: ViewMode;
+  setViewMode: (mode: ViewMode) => void;
+  isEngineering: boolean;
+} {
+  const ctx = useContext(WorkbenchContext);
+  if (!ctx) {
+    return {
+      viewMode: "business",
+      setViewMode: FALLBACK_SET_VIEW_MODE,
+      isEngineering: false,
+    };
+  }
+  return {
+    viewMode: ctx.viewMode,
+    setViewMode: ctx.setViewMode,
+    isEngineering: ctx.viewMode === "engineering",
+  };
 }

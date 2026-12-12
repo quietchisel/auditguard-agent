@@ -9,6 +9,7 @@ import {
   Square,
   Trash2,
 } from "lucide-react";
+import { useViewMode } from "../../context/WorkbenchContext.tsx";
 import { cn } from "../../lib/cn.ts";
 import {
   type HistoricalClaimRow,
@@ -84,6 +85,7 @@ export function AuditInputPanel({
   onSubmit,
   onStop,
 }: AuditInputPanelProps) {
+  const { isEngineering } = useViewMode();
   const reasonLength = formState.reason.length;
   const reasonOverSoftLimit = reasonLength > REASON_SOFT_WARN_LENGTH;
   const submitDisabled =
@@ -631,23 +633,33 @@ export function AuditInputPanel({
         )}
       </fieldset>
 
-      {/* Footer: Idempotency key & Submit button */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-3">
-        <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
-          <KeyRound className="h-3.5 w-3.5 text-slate-400" strokeWidth={1.75} />
-          <span>Idempotency-Key:</span>
-          <code
-            data-testid="current-idempotency-key"
-            className="font-mono-ag rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-slate-700"
-          >
-            {idempotencyKey}
-          </code>
-          {reusingKeyForUnknownResult ? (
-            <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 font-medium text-amber-800">
-              下次提交将复用此 Key
-            </span>
-          ) : null}
-        </div>
+      {/* Footer: Idempotency key (engineering view only) & Submit button */}
+      <div
+        className={cn(
+          "flex flex-wrap items-center gap-3 border-t border-slate-200 pt-3",
+          isEngineering ? "justify-between" : "justify-end",
+        )}
+      >
+        {isEngineering ? (
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
+            <KeyRound
+              className="h-3.5 w-3.5 text-slate-400"
+              strokeWidth={1.75}
+            />
+            <span>Idempotency-Key:</span>
+            <code
+              data-testid="current-idempotency-key"
+              className="font-mono-ag rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-slate-700"
+            >
+              {idempotencyKey}
+            </code>
+            {reusingKeyForUnknownResult ? (
+              <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 font-medium text-amber-800">
+                下次提交将复用此 Key
+              </span>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="flex items-center gap-2">
           {isSubmitting && onStop ? (

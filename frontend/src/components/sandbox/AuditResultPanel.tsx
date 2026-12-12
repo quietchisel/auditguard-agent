@@ -15,6 +15,7 @@ import {
 import { useState } from "react";
 import { type ClaimAuditResponse, isApiError } from "../../api/client.ts";
 import type { PipelineStepView } from "../../api/sse.ts";
+import { useViewMode } from "../../context/WorkbenchContext.tsx";
 import { formatLatencyMs } from "../../lib/formatLatency.ts";
 import { formatCurrency } from "../../lib/money.ts";
 import { sanitizeDisplay } from "../../lib/sanitizeDisplay.ts";
@@ -82,6 +83,7 @@ export function AuditResultPanel({
   onSelectClause,
   onRetrySameKey,
 }: AuditResultPanelProps) {
+  const { isEngineering } = useViewMode();
   const [xrayExpanded, setXrayExpanded] = useState(false);
 
   const apiError = isApiError(error) ? error : null;
@@ -284,28 +286,32 @@ export function AuditResultPanel({
           <div className="rounded-md border border-slate-200 bg-[#F8FAFC] p-3 space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-3 text-xs text-slate-700">
-                <span className="inline-flex items-center gap-1">
-                  <span className="text-slate-500">执行步数</span>
-                  <strong
-                    data-testid="result-steps"
-                    className="font-mono-ag tabular-nums text-slate-900"
-                  >
-                    {result.trace.steps_executed} / 4
-                  </strong>
-                </span>
+                {isEngineering ? (
+                  <>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="text-slate-500">执行步数</span>
+                      <strong
+                        data-testid="result-steps"
+                        className="font-mono-ag tabular-nums text-slate-900"
+                      >
+                        {result.trace.steps_executed} / 4
+                      </strong>
+                    </span>
 
-                <span className="inline-flex items-center gap-1">
-                  <Clock
-                    className="h-3.5 w-3.5 text-slate-400"
-                    strokeWidth={1.75}
-                  />
-                  <strong
-                    data-testid="result-latency"
-                    className="font-mono-ag tabular-nums text-slate-900"
-                  >
-                    {formatLatencyMs(result.trace.latency_ms)}
-                  </strong>
-                </span>
+                    <span className="inline-flex items-center gap-1">
+                      <Clock
+                        className="h-3.5 w-3.5 text-slate-400"
+                        strokeWidth={1.75}
+                      />
+                      <strong
+                        data-testid="result-latency"
+                        className="font-mono-ag tabular-nums text-slate-900"
+                      >
+                        {formatLatencyMs(result.trace.latency_ms)}
+                      </strong>
+                    </span>
+                  </>
+                ) : null}
 
                 {formatSnapshotAmount(result.raw_claim_snapshot) !== null ? (
                   <span className="inline-flex items-center gap-1">
@@ -331,7 +337,7 @@ export function AuditResultPanel({
               ) : null}
             </div>
 
-            {result.trace.llm_usage ? (
+            {isEngineering && result.trace.llm_usage ? (
               <div
                 data-testid="llm-usage-metrics"
                 className="grid grid-cols-2 gap-2 border-t border-slate-200 pt-2 text-[11px] sm:grid-cols-4"

@@ -19,7 +19,7 @@ import {
   resolveClaimEmployeeId,
   serializeReviewsSearchParams,
 } from "../components/reviews/reviewsUtils.ts";
-import { useWorkbench } from "../context/WorkbenchContext.tsx";
+import { useViewMode, useWorkbench } from "../context/WorkbenchContext.tsx";
 
 function ReviewsWorkbenchContent() {
   const { client, personaId, validClauseIds, openClause } = useWorkbench();
@@ -220,15 +220,20 @@ function ReviewsWorkbenchContent() {
 }
 
 export function ReviewsPage() {
+  const { isEngineering } = useViewMode();
+
   return (
     <div className="mx-auto flex w-full max-w-[1600px] flex-col gap-4 xl:h-full xl:min-h-0 xl:overflow-hidden">
       <div className="shrink-0">
         <h1 className="text-lg font-semibold tracking-tight text-slate-900">
-          分屏复核工作台 (HITL Review Workbench)
+          {isEngineering
+            ? "分屏复核工作台 (HITL Review Workbench)"
+            : "分屏复核工作台"}
         </h1>
         <p className="text-xs text-slate-500">
-          三栏对照审查 AI 证据链、制度条款与 3 日拆单窗口，严格执行 SoD
-          职责分离、强 ETag 乐观锁与幂等终审留痕。
+          {isEngineering
+            ? "三栏对照审查 AI 证据链、制度条款与 3 日拆单窗口，严格执行 SoD 职责分离、强 ETag 乐观锁与幂等终审留痕。"
+            : "针对 AI 拦截单据核验制度条款并做出终审裁决。"}
         </p>
       </div>
 

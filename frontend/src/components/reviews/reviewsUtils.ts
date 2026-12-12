@@ -226,14 +226,14 @@ export function validateOverrideReason(
     return {
       valid: false,
       effectiveLength: compact.length,
-      message: "特批理由不能为纯数字，请填写实质审批依据",
+      message: "终审理由不能为纯数字，请填写实质审批依据",
     };
   }
   if (!HAS_LETTER_RE.test(compact)) {
     return {
       valid: false,
       effectiveLength: compact.length,
-      message: "特批理由不能为纯标点或符号，请填写实质审批依据",
+      message: "终审理由不能为纯标点或符号，请填写实质审批依据",
     };
   }
   return {
@@ -241,6 +241,62 @@ export function validateOverrideReason(
     effectiveLength: compact.length,
     message: null,
   };
+}
+
+export type OverrideDecisionAction = "APPROVE" | "REJECT";
+
+export const OVERRIDE_REASON_PRESETS: Record<
+  OverrideDecisionAction,
+  readonly string[]
+> = {
+  APPROVE: [
+    "已核验CFO书面特批邮件",
+    "已核验业务合同及实物台账",
+    "项目紧急驻场确需超标住宿",
+  ],
+  REJECT: [
+    "单据要素缺失或格式不合规",
+    "涉禁报烟酒或休闲娱乐消费",
+    "商户业态与报销事由明显背离",
+  ],
+};
+
+/**
+ * Appends a preset reason phrase using Chinese semicolon `；` (never `\n`),
+ * ignoring duplicates if already present in the current reason text.
+ */
+export function appendReasonPreset(
+  currentReason: string,
+  preset: string,
+): { nextReason: string; changed: boolean } {
+  const trimmed = currentReason.trim();
+  if (trimmed.length === 0) {
+    return { nextReason: preset, changed: true };
+  }
+  if (currentReason.includes(preset)) {
+    return { nextReason: currentReason, changed: false };
+  }
+  const nextReason = trimmed.endsWith("；")
+    ? `${trimmed}${preset}`
+    : `${trimmed}；${preset}`;
+  return { nextReason, changed: true };
+}
+
+/**
+ * Returns true if the trimmed reason is composed exclusively of one or more
+ * preset phrases from `action` joined by `；`. Any custom user text returns false.
+ */
+export function isPurePresetComposition(
+  reason: string,
+  action: OverrideDecisionAction,
+): boolean {
+  const trimmed = reason.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  const presetSet = new Set(OVERRIDE_REASON_PRESETS[action]);
+  const segments = trimmed.split("；");
+  return segments.length > 0 && segments.every((seg) => presetSet.has(seg));
 }
 
 function isEditableElement(node: unknown): boolean {
