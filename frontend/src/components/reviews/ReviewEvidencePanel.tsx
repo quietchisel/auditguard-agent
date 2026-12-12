@@ -13,6 +13,7 @@ import type {
   ClaimDetailResponse,
   ClaimSummaryItem,
 } from "../../api/client.ts";
+import { useViewMode } from "../../context/WorkbenchContext.tsx";
 import { formatLatencyMs } from "../../lib/formatLatency.ts";
 import { formatCurrency } from "../../lib/money.ts";
 import { sanitizeDisplay } from "../../lib/sanitizeDisplay.ts";
@@ -43,6 +44,7 @@ export function ReviewEvidencePanel({
   onSelectClause,
   onRetry,
 }: ReviewEvidencePanelProps) {
+  const { isEngineering } = useViewMode();
   const [xrayExpanded, setXrayExpanded] = useState(false);
 
   const employeeId = resolveClaimEmployeeId(detail, summaryItem);
@@ -71,13 +73,15 @@ export function ReviewEvidencePanel({
             >
               {sanitizeDisplay(detail.claim_id)}
             </span>
-            <span
-              data-testid="evidence-etag"
-              title={`当前版本 ETag: ${sanitizeDisplay(detail.etag)}`}
-              className="font-mono-ag rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-500"
-            >
-              ETag: {sanitizeDisplay(detail.etag)}
-            </span>
+            {isEngineering ? (
+              <span
+                data-testid="evidence-etag"
+                title={`当前版本 ETag: ${sanitizeDisplay(detail.etag)}`}
+                className="font-mono-ag rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-500"
+              >
+                ETag: {sanitizeDisplay(detail.etag)}
+              </span>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -209,8 +213,8 @@ export function ReviewEvidencePanel({
             </dl>
           </div>
 
-          {/* 4-Step Execution Trace Summary */}
-          {detail.trace ? (
+          {/* 4-Step Execution Trace Summary (Engineering view only) */}
+          {isEngineering && detail.trace ? (
             <div
               data-testid="evidence-trace-summary"
               className="rounded-md border border-slate-200 bg-[#F8FAFC] p-3 space-y-2"
@@ -311,9 +315,14 @@ export function ReviewEvidencePanel({
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-mono-ag rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 text-[11px] font-semibold text-slate-800">
-                            {alert.rule_id}
-                          </span>
+                          {isEngineering ? (
+                            <span
+                              data-testid="evidence-alert-rule-id"
+                              className="font-mono-ag rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 text-[11px] font-semibold text-slate-800"
+                            >
+                              {alert.rule_id}
+                            </span>
+                          ) : null}
                           <PolicyChip
                             clauseRef={clauseRef}
                             validClauseIds={validClauseIds}

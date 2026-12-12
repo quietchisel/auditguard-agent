@@ -101,6 +101,8 @@ export function AppShell() {
     client,
     personaId,
     setPersonaId,
+    viewMode,
+    setViewMode,
     activeClauseRef,
     closeClause,
     connectionState,
@@ -339,8 +341,43 @@ export function AppShell() {
             </div>
           </div>
 
-          {/* Demo Identity Switcher + Permanent Unauthenticated Badge */}
+          {/* View Mode Toggle + Demo Identity Switcher + Permanent Unauthenticated Badge */}
           <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <fieldset
+              aria-label="界面视图模式"
+              data-testid="view-mode-toggle"
+              className="m-0 inline-flex shrink-0 items-center rounded-md border border-slate-200 bg-[#F1F5F9] p-0.5 text-xs whitespace-nowrap"
+            >
+              <button
+                type="button"
+                data-testid="view-mode-business"
+                aria-pressed={viewMode === "business"}
+                onClick={() => setViewMode("business")}
+                className={cn(
+                  "cursor-pointer rounded px-2 py-0.5 font-medium whitespace-nowrap transition-colors",
+                  viewMode === "business"
+                    ? "bg-white text-[#1E3A8A] shadow-2xs"
+                    : "text-slate-500 hover:text-slate-800",
+                )}
+              >
+                业务视图
+              </button>
+              <button
+                type="button"
+                data-testid="view-mode-engineering"
+                aria-pressed={viewMode === "engineering"}
+                onClick={() => setViewMode("engineering")}
+                className={cn(
+                  "cursor-pointer rounded px-2 py-0.5 font-medium whitespace-nowrap transition-colors",
+                  viewMode === "engineering"
+                    ? "bg-white text-[#1E3A8A] shadow-2xs"
+                    : "text-slate-500 hover:text-slate-800",
+                )}
+              >
+                工程透视
+              </button>
+            </fieldset>
+
             <span
               data-testid="auth-mode-badge"
               className="rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 whitespace-nowrap"

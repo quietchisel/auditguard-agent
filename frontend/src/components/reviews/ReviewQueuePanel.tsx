@@ -6,6 +6,7 @@ import {
   Search,
 } from "lucide-react";
 import type { ClaimListResponse, ClaimSummaryItem } from "../../api/client.ts";
+import { useViewMode } from "../../context/WorkbenchContext.tsx";
 import { cn } from "../../lib/cn.ts";
 import { formatCurrency } from "../../lib/money.ts";
 import { sanitizeDisplay } from "../../lib/sanitizeDisplay.ts";
@@ -41,6 +42,13 @@ function resolveQueueBadgeStatus(item: ClaimSummaryItem): AuditStatusKind {
   return item.effective_status;
 }
 
+const RULE_BUSINESS_LABELS: Record<string, string> = {
+  RULE_0: "格式校验",
+  RULE_A: "住宿超标",
+  RULE_B: "拆单/超额",
+  RULE_C: "语义风控",
+};
+
 function hasNonZeroDiff(diff: string | null | undefined): boolean {
   if (!diff) {
     return false;
@@ -66,6 +74,7 @@ export function ReviewQueuePanel({
   onUpdateFilters,
   onRefresh,
 }: ReviewQueuePanelProps) {
+  const { isEngineering } = useViewMode();
   const items = data?.items ?? [];
   const total = data?.total ?? 0;
   const pageSize = data?.page_size ?? 20;
@@ -174,10 +183,18 @@ export function ReviewQueuePanel({
               className="w-full min-w-0 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-900 focus:border-[#1E3A8A] focus:outline-none"
             >
               <option value="">全部规则</option>
-              <option value="RULE_0">RULE_0 (格式短路)</option>
-              <option value="RULE_A">RULE_A (住宿超标)</option>
-              <option value="RULE_B">RULE_B (拆单/超额)</option>
-              <option value="RULE_C">RULE_C (语义审查)</option>
+              <option value="RULE_0">
+                {isEngineering ? "RULE_0 (格式短路)" : "格式校验拦截"}
+              </option>
+              <option value="RULE_A">
+                {isEngineering ? "RULE_A (住宿超标)" : "住宿标准超标"}
+              </option>
+              <option value="RULE_B">
+                {isEngineering ? "RULE_B (拆单/超额)" : "拆单/超额风险"}
+              </option>
+              <option value="RULE_C">
+                {isEngineering ? "RULE_C (语义审查)" : "语义合规审查"}
+              </option>
             </select>
           </label>
 
@@ -286,9 +303,28 @@ export function ReviewQueuePanel({
                     </div>
                   </button>
 
-                  {(item.policy_refs ?? []).length > 0 ? (
-                    <div className="flex flex-wrap gap-1 border-t border-slate-100 px-2.5 py-1.5">
-                      {item.policy_refs.map((ref) => (
+                  {(item.policy_refs ?? []).length > 0 ||
+                  (item.rule_ids ?? []).length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-1 border-t border-slate-100 px-2.5 py-1.5">
+                      {(item.rule_ids ?? []).map((ruleId) =>
+                        isEngineering ? (
+                          <span
+                            key={ruleId}
+                            data-testid="queue-item-rule-id"
+                            className="font-mono-ag rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700"
+                          >
+                            {sanitizeDisplay(ruleId)}
+                          </span>
+                        ) : (
+                          <span
+                            key={ruleId}
+                            className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-medium text-slate-600"
+                          >
+                            {RULE_BUSINESS_LABELS[ruleId] ?? "合规风险"}
+                          </span>
+                        ),
+                      )}
+                      {(item.policy_refs ?? []).map((ref) => (
                         <PolicyChip
                           key={ref}
                           clauseRef={ref}

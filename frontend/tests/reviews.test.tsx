@@ -712,6 +712,9 @@ describe("ReviewsPage 3-column HITL Workbench", () => {
 
     renderReviews(client, "/reviews?claimId=CLM-REV-001");
 
+    // ETag badge is an engineering-view diagnostic element
+    fireEvent.click(screen.getByTestId("view-mode-engineering"));
+
     await waitFor(() => {
       expect(screen.getByTestId("evidence-etag")).toHaveTextContent("evt_a_v1");
     });
@@ -1025,6 +1028,9 @@ describe("ReviewsPage 3-column HITL Workbench", () => {
     });
 
     renderReviews(client, "/reviews?claimId=CLM-REV-001");
+
+    // Trace summary latency bar is an engineering-view diagnostic element
+    fireEvent.click(screen.getByTestId("view-mode-engineering"));
 
     await waitFor(() => {
       expect(screen.getByTestId("evidence-trace-summary")).toHaveTextContent(
