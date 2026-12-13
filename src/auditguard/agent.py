@@ -56,6 +56,7 @@ __all__ = [
     "MAX_LLM_RESPONSE_BYTES",
     "MAX_LLM_RETRIES",
     "MAX_RETRY_DELAY_SECONDS",
+    "MAX_USER_PROMPT_PAYLOAD_CHARS",
     "RETRYABLE_HTTP_STATUS_CODES",
     "AuditAgent",
     "AuditCancelledError",
@@ -324,12 +325,42 @@ def build_system_prompt(policy: PolicyDocument) -> str:
     )
 
 
+MAX_USER_PROMPT_PAYLOAD_CHARS: int = 4000
+_PROMPT_TRUNCATION_SUFFIX: str = "...[TRUNCATED]"
+_CLOSING_TAG_PATTERN = re.compile(r"([<＜])(\s*)([/／])")
+_PSEUDO_SECTION_PATTERN = re.compile(
+    r"【(\s*(?:制度全文|安全隔离与防提示词注入红线|唯一合法制度条款白名单|严格\s*JSON\s*输出格式契约)\s*)】"
+)
+
+
+def _replace_closing_tag_match(match: re.Match[str]) -> str:
+    left, ws, slash = match.group(1), match.group(2), match.group(3)
+    escaped_slash = "\\/" if slash == "/" else "\\uff0f"
+    return f"{left}{ws}{escaped_slash}"
+
+
+def _escape_user_prompt_payload(serialized: str) -> str:
+    """统一转义全/半角与含空白变体的闭合标签及伪系统分节符（保持合法 JSON 可无损反序列化）。"""
+    escaped = _CLOSING_TAG_PATTERN.sub(_replace_closing_tag_match, serialized)
+    return _PSEUDO_SECTION_PATTERN.sub(r"\\u3010\1\\u3011", escaped)
+
+
 def build_user_prompt(claim: ExpenseClaim) -> str:
     """
     构建动态 User Prompt：
-    使用 <claim_data>...</claim_data> 包裹序列化后的报销单 JSON 数据，
-    同时转义半角 `</` 与全角 `＜/` / `＜／`，阻断标签逃逸及全角同形字混淆注入。
+    1. 使用 <claim_data>...</claim_data> 包裹序列化后的报销单 JSON 数据；
+    2. 统一正则转义 `[<＜]\\s*[/／]` 及伪系统分节符（如 `【制度全文】`），
+       彻底阻断 `<／claim_data>`、`< /claim_data>` 等全/半角混排与空白绕过；
+    3. 强制整单序列化总长度上限（MAX_USER_PROMPT_PAYLOAD_CHARS），超限时按最长文本字段
+       确定性截断并附加 `...[TRUNCATED]` 与 `"_truncated": true`，保留合法结构。
     """
+    nights_val: int | str | None = claim.nights
+    nights_truncated = False
+    if isinstance(nights_val, int) and nights_val.bit_length() > 64:
+        nights_val = (
+            f"<int:{nights_val.bit_length()}bits>{_PROMPT_TRUNCATION_SUFFIX}"
+        )
+        nights_truncated = True
     claim_payload: dict[str, Any] = {
         "claim_id": _sanitize_text(claim.claim_id),
         "employee_id": _sanitize_text(claim.employee_id),
@@ -340,14 +371,51 @@ def build_user_prompt(claim: ExpenseClaim) -> str:
         "city": _sanitize_text(claim.city),
         "merchant": _sanitize_text(claim.merchant),
         "reason": _sanitize_text(claim.reason),
-        "nights": claim.nights,
+        "nights": nights_val,
     }
-    serialized = json.dumps(claim_payload, ensure_ascii=False, indent=2)
-    safe_serialized = (
-        serialized.replace("</", "<\\/")
-        .replace("＜/", "＜\\/")
-        .replace("＜／", "\\uff1c／")
+    if nights_truncated:
+        claim_payload["_truncated"] = True
+    safe_serialized = _escape_user_prompt_payload(
+        json.dumps(claim_payload, ensure_ascii=False, indent=2)
     )
+    if len(safe_serialized) > MAX_USER_PROMPT_PAYLOAD_CHARS:
+        truncated_payload: dict[str, Any] = dict(claim_payload)
+        truncated_payload["_truncated"] = True
+        truncatable_keys = (
+            "reason",
+            "merchant",
+            "city",
+            "claim_id",
+            "employee_id",
+            "category",
+            "employee_level",
+            "amount",
+            "nights",
+        )
+        safe_serialized = _escape_user_prompt_payload(
+            json.dumps(truncated_payload, ensure_ascii=False, indent=2)
+        )
+        while len(safe_serialized) > MAX_USER_PROMPT_PAYLOAD_CHARS:
+            overflow = len(safe_serialized) - MAX_USER_PROMPT_PAYLOAD_CHARS
+            longest_key: str | None = None
+            longest_len = 0
+            for key in truncatable_keys:
+                val = truncated_payload.get(key)
+                if isinstance(val, str) and len(val) > longest_len:
+                    longest_len = len(val)
+                    longest_key = key
+            if longest_key is None or longest_len <= len(_PROMPT_TRUNCATION_SUFFIX):
+                break
+            current_val = str(truncated_payload[longest_key])
+            base_val = current_val.removesuffix(_PROMPT_TRUNCATION_SUFFIX)
+            cut = max(1, min(len(base_val), max(overflow // 2, 16)))
+            new_base_len = max(0, len(base_val) - cut)
+            truncated_payload[longest_key] = (
+                f"{base_val[:new_base_len]}{_PROMPT_TRUNCATION_SUFFIX}"
+            )
+            safe_serialized = _escape_user_prompt_payload(
+                json.dumps(truncated_payload, ensure_ascii=False, indent=2)
+            )
     return (
         "请对以下 <claim_data> 标签内的报销单业务数据进行合规语义审查，"
         "并严格按照系统契约返回 JSON 对象：\n"

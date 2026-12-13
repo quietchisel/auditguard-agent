@@ -69,6 +69,7 @@ from auditguard.audit_log import (
     InvalidOverrideReasonError,
     OverrideAlreadyExistsError,
     SelfApprovalForbiddenError,
+    StaleEtagError,
 )
 from auditguard.mock_llm import DeterministicMockEvalLLMClient
 from auditguard.rules import DEFAULT_AUTO_PASS_LIMITS
@@ -999,6 +1000,12 @@ def _map_override_domain_error(exc: ValueError) -> ApiError:
             "BACKDATED_OVERRIDE_TIMESTAMP",
             "审批时间不得早于系统初审时间",
         )
+    if isinstance(exc, StaleEtagError):
+        return ApiError(
+            412,
+            "PRECONDITION_FAILED",
+            "单据 ETag 已过期，请刷新单据详情后重试",
+        )
     return ApiError(422, "VALIDATION_ERROR", "人工特批参数校验失败")
 
 
@@ -1031,12 +1038,14 @@ async def _override_claim(
     override_write_lock: threading.Lock = request.app.state.override_write_lock
     override_clock: Callable[[], datetime] = request.app.state.override_clock
 
-    # 2. 持久化幂等优先裁决（必须在 If-Match 比对之前）
+    # 2. 持久化幂等优先裁决（必须在 If-Match 比对之前；卸载至工作线程池防阻塞事件循环）
     request_sha256 = compute_override_request_sha256(claim_id, payload)
-    idem = store.begin_idempotency(
-        key=validated_key,
-        endpoint=_OVERRIDE_ENDPOINT,
-        request_sha256=request_sha256,
+    idem = await anyio.to_thread.run_sync(
+        lambda: store.begin_idempotency(
+            key=validated_key,
+            endpoint=_OVERRIDE_ENDPOINT,
+            request_sha256=request_sha256,
+        )
     )
     if idem.state == "PAYLOAD_MISMATCH":
         raise ApiError(
@@ -1116,6 +1125,7 @@ async def _override_claim(
                 decision=payload.decision,
                 override_reason=payload.override_reason,
                 decided_at=decided_at,
+                expected_etag=normalized_if_match,
             )
             # 账本已 fsync 落盘，此后严禁回滚幂等锁
             ledger_committed = True
@@ -1141,25 +1151,36 @@ async def _override_claim(
             )
             return override_response
 
+    def _abort_override_idempotency_sync() -> None:
+        store.abort_idempotency(
+            key=validated_key, endpoint=_OVERRIDE_ENDPOINT
+        )
+
     try:
         result = await anyio.to_thread.run_sync(_execute_override_sync)
     except ApiError:
         if not ledger_committed:
-            store.abort_idempotency(
-                key=validated_key, endpoint=_OVERRIDE_ENDPOINT
-            )
+            with anyio.move_on_after(5.0, shield=True):
+                await anyio.to_thread.run_sync(
+                    _abort_override_idempotency_sync,
+                    abandon_on_cancel=True,
+                )
         raise
     except ValueError as exc:
         if not ledger_committed:
-            store.abort_idempotency(
-                key=validated_key, endpoint=_OVERRIDE_ENDPOINT
-            )
+            with anyio.move_on_after(5.0, shield=True):
+                await anyio.to_thread.run_sync(
+                    _abort_override_idempotency_sync,
+                    abandon_on_cancel=True,
+                )
         raise _map_override_domain_error(exc) from None
     except BaseException:
         if not ledger_committed:
-            store.abort_idempotency(
-                key=validated_key, endpoint=_OVERRIDE_ENDPOINT
-            )
+            with anyio.move_on_after(5.0, shield=True):
+                await anyio.to_thread.run_sync(
+                    _abort_override_idempotency_sync,
+                    abandon_on_cancel=True,
+                )
         raise
 
     response.headers["ETag"] = _format_strong_etag(result.etag)
@@ -1474,11 +1495,13 @@ async def _audit_claim(
         str | None, Header(alias="Idempotency-Key")
     ] = None,
 ) -> ClaimAuditResponse:
-    replayed, ctx = _prepare_audit_execution(
-        payload,
-        request,
-        idempotency_key,
-        endpoint=_AUDIT_ENDPOINT,
+    replayed, ctx = await anyio.to_thread.run_sync(
+        lambda: _prepare_audit_execution(
+            payload,
+            request,
+            idempotency_key,
+            endpoint=_AUDIT_ENDPOINT,
+        )
     )
     if replayed is not None:
         return replayed
@@ -1490,6 +1513,63 @@ async def _audit_claim(
         collected_timings[event.step_index] = _step_event_to_timing(event)
 
     cancel_event = threading.Event()
+    commit_lock = threading.Lock()
+    ledger_committed = False
+    worker_done_event = threading.Event()
+    worker_result_box: list[AuditExecutionTrace] = []
+    idempotency_finalized = False
+
+    def _mark_ledger_committed() -> None:
+        nonlocal ledger_committed
+        ledger_committed = True
+
+    def _execute_audit_sync() -> AuditExecutionTrace:
+        try:
+            result_trace = ctx.agent.audit_with_trace(
+                payload.raw_claim,
+                ctx.resolved_history,
+                step_callback=_collect_step,
+                cancel_event=cancel_event,
+                commit_lock=commit_lock,
+                on_ledger_committed=_mark_ledger_committed,
+            )
+            worker_result_box.append(result_trace)
+            return result_trace
+        finally:
+            worker_done_event.set()
+
+    def _request_cancel_and_check_committed() -> bool:
+        with commit_lock:
+            cancel_event.set()
+            return ledger_committed
+
+    def _finalize_committed_trace(
+        trace_val: AuditExecutionTrace,
+    ) -> ClaimAuditResponse:
+        nonlocal idempotency_finalized
+        ordered_timings = [
+            collected_timings[idx] for idx in sorted(collected_timings)
+        ]
+        response = _finalize_audit_response(
+            payload, ctx, trace_val, ordered_timings
+        )
+        idempotency_finalized = True
+        return response
+
+    def _abort_idempotency_if_needed() -> None:
+        nonlocal idempotency_finalized
+        if (
+            not idempotency_finalized
+            and ctx.acquired_idempotency
+            and ctx.validated_key is not None
+        ):
+            ctx.store.abort_idempotency(
+                key=ctx.validated_key,
+                endpoint=ctx.endpoint,
+            )
+            idempotency_finalized = True
+
+    waited_for_committed_worker = False
     try:
         if payload.mode == "live":
             trace: AuditExecutionTrace | None = None
@@ -1497,16 +1577,22 @@ async def _audit_claim(
             with anyio.move_on_after(deadline) as cancel_scope:
                 async with ctx.live_gate.get_semaphore():
                     trace = await anyio.to_thread.run_sync(
-                        lambda: ctx.agent.audit_with_trace(
-                            payload.raw_claim,
-                            ctx.resolved_history,
-                            step_callback=_collect_step,
-                            cancel_event=cancel_event,
-                        ),
+                        _execute_audit_sync,
                         abandon_on_cancel=True,
                     )
             if cancel_scope.cancelled_caught or trace is None:
-                cancel_event.set()
+                already_committed = await anyio.to_thread.run_sync(
+                    _request_cancel_and_check_committed
+                )
+                if already_committed:
+                    waited_for_committed_worker = True
+                    await anyio.to_thread.run_sync(
+                        lambda: worker_done_event.wait(timeout=5.0)
+                    )
+                    if worker_result_box:
+                        return await anyio.to_thread.run_sync(
+                            _finalize_committed_trace, worker_result_box[0]
+                        )
                 raise ApiError(
                     503,
                     "LIVE_AUDIT_TIMEOUT",
@@ -1514,26 +1600,33 @@ async def _audit_claim(
                     retryable=True,
                 )
         else:
-            trace = await anyio.to_thread.run_sync(
-                lambda: ctx.agent.audit_with_trace(
-                    payload.raw_claim,
-                    ctx.resolved_history,
-                    step_callback=_collect_step,
-                    cancel_event=cancel_event,
-                )
-            )
+            trace = await anyio.to_thread.run_sync(_execute_audit_sync)
 
-        ordered_timings = [
-            collected_timings[idx] for idx in sorted(collected_timings)
-        ]
-        return _finalize_audit_response(payload, ctx, trace, ordered_timings)
+        return await anyio.to_thread.run_sync(_finalize_committed_trace, trace)
     except BaseException:
-        cancel_event.set()
-        if ctx.acquired_idempotency and ctx.validated_key is not None:
-            ctx.store.abort_idempotency(
-                key=ctx.validated_key,
-                endpoint=ctx.endpoint,
+        with anyio.move_on_after(6.0, shield=True):
+            already_committed = await anyio.to_thread.run_sync(
+                _request_cancel_and_check_committed,
+                abandon_on_cancel=True,
             )
+            if already_committed and not idempotency_finalized:
+                if not waited_for_committed_worker:
+                    waited_for_committed_worker = True
+                    await anyio.to_thread.run_sync(
+                        lambda: worker_done_event.wait(timeout=5.0),
+                        abandon_on_cancel=True,
+                    )
+                if worker_result_box:
+                    await anyio.to_thread.run_sync(
+                        _finalize_committed_trace,
+                        worker_result_box[0],
+                        abandon_on_cancel=True,
+                    )
+            if not already_committed:
+                await anyio.to_thread.run_sync(
+                    _abort_idempotency_if_needed,
+                    abandon_on_cancel=True,
+                )
         raise
 
 
@@ -1544,11 +1637,13 @@ async def _audit_claim_stream(
         str | None, Header(alias="Idempotency-Key")
     ] = None,
 ) -> StreamingResponse:
-    replayed, ctx = _prepare_audit_execution(
-        payload,
-        request,
-        idempotency_key,
-        endpoint=_AUDIT_STREAM_ENDPOINT,
+    replayed, ctx = await anyio.to_thread.run_sync(
+        lambda: _prepare_audit_execution(
+            payload,
+            request,
+            idempotency_key,
+            endpoint=_AUDIT_STREAM_ENDPOINT,
+        )
     )
     if replayed is not None:
 
@@ -1662,12 +1757,12 @@ async def _audit_claim_stream(
                                 abandon_on_cancel=True,
                             )
                     if cancel_scope.cancelled_caught or trace is None:
-                        already_committed = (
-                            _request_cancel_and_check_committed()
+                        already_committed = await anyio.to_thread.run_sync(
+                            _request_cancel_and_check_committed
                         )
                         if already_committed:
                             await anyio.to_thread.run_sync(
-                                worker_done_event.wait
+                                lambda: worker_done_event.wait(timeout=5.0)
                             )
                             if worker_result_box:
                                 _safe_put(("done", worker_result_box[0]))
@@ -1703,11 +1798,14 @@ async def _audit_claim_stream(
 
         worker_task = asyncio.create_task(_run_worker())
         last_activity = time.monotonic()
+        waited_for_committed_worker = False
 
         try:
             while True:
                 if await request.is_disconnected():
-                    _request_cancel_and_check_committed()
+                    await anyio.to_thread.run_sync(
+                        _request_cancel_and_check_committed
+                    )
                     return
 
                 try:
@@ -1716,7 +1814,9 @@ async def _audit_claim_stream(
                     )
                 except TimeoutError:
                     if await request.is_disconnected():
-                        _request_cancel_and_check_committed()
+                        await anyio.to_thread.run_sync(
+                            _request_cancel_and_check_committed
+                        )
                         return
                     now = time.monotonic()
                     if now - last_activity >= heartbeat_interval:
@@ -1732,7 +1832,9 @@ async def _audit_claim_stream(
                     )
                 elif kind == "done":
                     trace_val = cast(AuditExecutionTrace, value)
-                    response = _finalize_committed_trace(trace_val)
+                    response = await anyio.to_thread.run_sync(
+                        _finalize_committed_trace, trace_val
+                    )
                     if await request.is_disconnected():
                         return
                     yield _format_sse_event(
@@ -1740,19 +1842,28 @@ async def _audit_claim_stream(
                     )
                     return
                 elif kind == "timeout":
-                    already_committed = _request_cancel_and_check_committed()
+                    already_committed = await anyio.to_thread.run_sync(
+                        _request_cancel_and_check_committed
+                    )
                     if already_committed:
-                        worker_done_event.wait(timeout=5.0)
+                        waited_for_committed_worker = True
+                        await anyio.to_thread.run_sync(
+                            lambda: worker_done_event.wait(timeout=5.0)
+                        )
                         if worker_result_box and not idempotency_finalized:
-                            response = _finalize_committed_trace(
-                                worker_result_box[0]
+                            response = await anyio.to_thread.run_sync(
+                                _finalize_committed_trace,
+                                worker_result_box[0],
                             )
                             if not await request.is_disconnected():
                                 yield _format_sse_event(
                                     "complete", response.model_dump_json()
                                 )
                             return
-                    _abort_idempotency_if_needed()
+                    if not already_committed:
+                        await anyio.to_thread.run_sync(
+                            _abort_idempotency_if_needed
+                        )
                     envelope = ErrorEnvelope(
                         code="LIVE_AUDIT_TIMEOUT",
                         message="Live 语义审查超过墙钟超时上限，请稍后重试",
@@ -1765,12 +1876,18 @@ async def _audit_claim_stream(
                     )
                     return
                 elif kind == "cancelled":
-                    _abort_idempotency_if_needed()
+                    await anyio.to_thread.run_sync(
+                        _abort_idempotency_if_needed
+                    )
                     return
                 else:
-                    already_committed = _request_cancel_and_check_committed()
+                    already_committed = await anyio.to_thread.run_sync(
+                        _request_cancel_and_check_committed
+                    )
                     if not already_committed:
-                        _abort_idempotency_if_needed()
+                        await anyio.to_thread.run_sync(
+                            _abort_idempotency_if_needed
+                        )
                     envelope = ErrorEnvelope(
                         code="INTERNAL_SERVER_ERROR",
                         message="服务内部错误，请稍后重试",
@@ -1784,17 +1901,33 @@ async def _audit_claim_stream(
                     return
         finally:
             stream_closed = True
-            already_committed = _request_cancel_and_check_committed()
-            if already_committed and not idempotency_finalized:
-                worker_done_event.wait(timeout=5.0)
-                if worker_result_box:
-                    _finalize_committed_trace(worker_result_box[0])
-            if not worker_task.done():
-                worker_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await worker_task
-            if not already_committed:
-                _abort_idempotency_if_needed()
+            with anyio.move_on_after(6.0, shield=True):
+                already_committed = await anyio.to_thread.run_sync(
+                    _request_cancel_and_check_committed,
+                    abandon_on_cancel=True,
+                )
+                if already_committed and not idempotency_finalized:
+                    if not waited_for_committed_worker:
+                        waited_for_committed_worker = True
+                        await anyio.to_thread.run_sync(
+                            lambda: worker_done_event.wait(timeout=5.0),
+                            abandon_on_cancel=True,
+                        )
+                    if worker_result_box:
+                        await anyio.to_thread.run_sync(
+                            _finalize_committed_trace,
+                            worker_result_box[0],
+                            abandon_on_cancel=True,
+                        )
+                if not worker_task.done():
+                    worker_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await worker_task
+                if not already_committed:
+                    await anyio.to_thread.run_sync(
+                        _abort_idempotency_if_needed,
+                        abandon_on_cancel=True,
+                    )
 
     return StreamingResponse(
         _event_stream(),

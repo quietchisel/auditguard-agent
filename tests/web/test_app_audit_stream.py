@@ -1077,3 +1077,66 @@ def test_p2_2_step_callback_exception_is_isolated_while_cancel_propagates(
             _make_clean_claim(claim_id="EXP-P2-2-CALLBACK-CANCEL"),
             step_callback=_cancel_callback,
         )
+
+
+def test_sse_stream_timeout_with_committed_ledger_and_empty_result_never_aborts_idempotency(
+    make_app,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """流式超时且账本已落盘(already_committed=True)但 worker_result_box 为空时，严禁回滚幂等键。"""
+    app = make_app()
+    app.state.live_llm_factory = DeterministicMockEvalLLMClient
+    app.state.live_wall_clock_deadline_seconds = 0.05
+    app.state.sse_poll_interval_seconds = 0.01
+
+    abort_calls: list[tuple[str, str]] = []
+    orig_abort = app.state.store.abort_idempotency
+
+    def _spy_abort(*, key: str, endpoint: str) -> None:
+        abort_calls.append((key, endpoint))
+        orig_abort(key=key, endpoint=endpoint)
+
+    monkeypatch.setattr(app.state.store, "abort_idempotency", _spy_abort)
+
+    def _commit_then_fail_on_cancel(
+        self: AuditAgent,
+        *args: Any,
+        cancel_event: threading.Event | None = None,
+        commit_lock: threading.Lock | None = None,
+        on_ledger_committed: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        _ = (self, args, kwargs)
+        if commit_lock is not None:
+            with commit_lock:
+                if on_ledger_committed is not None:
+                    on_ledger_committed()
+        elif on_ledger_committed is not None:
+            on_ledger_committed()
+        if cancel_event is not None:
+            cancel_event.wait(timeout=5.0)
+        raise RuntimeError("simulated post-commit worker failure")
+
+    monkeypatch.setattr(
+        AuditAgent, "audit_with_trace", _commit_then_fail_on_cancel
+    )
+
+    payload = {
+        "mode": "live",
+        "raw_claim": _make_clean_claim(claim_id="EXP-SSE-COMMITTED-TIMEOUT"),
+    }
+    with TestClient(
+        app, base_url="http://127.0.0.1", raise_server_exceptions=False
+    ) as client:
+        response = client.post(
+            "/api/v1/claims/audit/stream",
+            json=payload,
+            headers={"Idempotency-Key": "sse-committed-timeout-001"},
+        )
+        assert response.status_code == 200
+        frames, _ = _parse_sse_frames(response.text)
+        error_frames = [data for name, data in frames if name == "error"]
+        assert len(error_frames) == 1
+        assert error_frames[0]["error"]["code"] == "LIVE_AUDIT_TIMEOUT"
+        assert len(abort_calls) == 0
+
