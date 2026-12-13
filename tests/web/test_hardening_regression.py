@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from datetime import UTC, datetime
@@ -56,14 +57,16 @@ def _make_review_claim_payload(claim_id: str) -> dict[str, Any]:
 
 
 class TestP02EventLoopLiveness:
-    """P0 #2：同步存储阻塞 0.3s 时，并发 GET /health 必须在 <100ms 内响应。"""
+    """P0 #2：同步存储阻塞 0.3s 时，并发 GET /api/v1/system/status 必须在 <100ms 内响应。"""
 
     def test_health_not_blocked_by_slow_sync_store_in_audit_route(
-        self, make_app, monkeypatch: pytest.MonkeyPatch
+        self, make_app, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        app = make_app()
+        # 显式指向不存在的 dist 目录：确保本用例与 GitHub CI 环境一致，绝不挂载
+        # SPA 兜底；否则本地存在 frontend/dist 时，错误路径会被 index.html 200 掩盖。
+        app = make_app(dist_dir=tmp_path / "no_frontend_dist")
 
-        async def _scenario() -> tuple[int, int, float]:
+        async def _scenario() -> tuple[int, httpx.Response, float]:
             transport = httpx.ASGITransport(app=app)
             async with (
                 app.router.lifespan_context(app),
@@ -98,17 +101,36 @@ class TestP02EventLoopLiveness:
                 assert entered.is_set(), "未进入 begin_idempotency 阻塞点"
 
                 t0 = time.perf_counter()
-                health_resp = await client.get("/health")
+                health_resp = await client.get("/api/v1/system/status")
                 health_elapsed = time.perf_counter() - t0
 
                 audit_resp = await audit_task
-                return audit_resp.status_code, health_resp.status_code, health_elapsed
+                return audit_resp.status_code, health_resp, health_elapsed
 
-        audit_status, health_status, health_elapsed = asyncio.run(_scenario())
+        audit_status, health_resp, health_elapsed = asyncio.run(_scenario())
         assert audit_status == 200
-        assert health_status == 200
+        assert health_resp.status_code == 200
+        # 反假绿：SPA 兜底返回的 index.html 是 text/html，绝不能冒充健康检查。
+        content_type = health_resp.headers.get("content-type", "")
+        assert content_type.startswith("application/json"), (
+            f"健康检查 Content-Type={content_type!r}，疑似被 SPA index.html 兜底"
+        )
+        try:
+            health_body = json.loads(health_resp.text)
+        except json.JSONDecodeError as exc:
+            pytest.fail(f"健康检查返回体不是合法 JSON：{exc}")
+        assert isinstance(health_body, dict), "健康检查返回体必须是 JSON 对象"
+        assert health_body.get("service") == "auditguard-workbench-bff"
+        for field in (
+            "version",
+            "auth_mode",
+            "policy_version",
+            "valid_clause_count",
+        ):
+            assert field in health_body, f"健康检查返回体缺少真实字段 {field!r}"
         assert health_elapsed < 0.10, (
-            f"/health 耗时 {health_elapsed * 1000:.1f}ms >= 100ms，事件循环被同步操作阻塞"
+            f"/api/v1/system/status 耗时 {health_elapsed * 1000:.1f}ms >= 100ms，"
+            "事件循环被同步操作阻塞"
         )
 
 
