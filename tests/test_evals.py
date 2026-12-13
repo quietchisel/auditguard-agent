@@ -1136,3 +1136,191 @@ class TestCriticPatchEvalSemantics:
         for bad in (float("inf"), float("nan"), 0.0, -1.0, True):
             with pytest.raises(LLMConfigError):
                 build_live_openai_config(timeout_override=bad)  # type: ignore[arg-type]
+
+
+class TestSurgicalHardeningEvalRegressions:
+    """P0 #1（故障注入代理协议）与 P1 #7（反假绿门禁）等价类回归单测。"""
+
+    def test_p0_1_fault_injecting_client_protocol_contract_with_real_mock_llm(
+        self, tmp_path: Path
+    ) -> None:
+        from auditguard.mock_llm import DeterministicMockEvalLLMClient
+
+        real_mock = DeterministicMockEvalLLMClient()
+        usage_calls: list[str] = []
+        orig_with_usage = real_mock.complete_json_with_usage
+
+        def _tracked_with_usage(**kwargs: Any) -> Any:
+            usage_calls.append("called")
+            return orig_with_usage(**kwargs)
+
+        real_mock.complete_json_with_usage = _tracked_with_usage  # type: ignore[method-assign]
+
+        full_cases = load_eval_dataset(DEFAULT_DATASET_PATH)
+        # 选取 6 道需要走 Step 3 LLM 的正常考题：前 2 题正常执行，第 3/4/5 题连续注入故障触发熔断，第 6 题不应执行
+        semantic_cases = [
+            c
+            for c in full_cases
+            if c.category_tag in {"benign_compliant", "semantic_prohibited"}
+        ][:6]
+        assert len(semantic_cases) == 6
+        subset_path = tmp_path / "subset_fault.jsonl"
+        subset_path.write_text(
+            "\n".join(c.model_dump_json() for c in semantic_cases) + "\n",
+            encoding="utf-8",
+        )
+        fault_indices = {2, 3, 4}
+
+        def _inject(case: EvalCase, idx: int) -> Exception | None:
+            if idx in fault_indices:
+                return ConnectionError(f"injected_fault_{case.case_id}")
+            return None
+
+        report = run_evaluation(
+            mode="mock",
+            dataset_path=subset_path,
+            reports_dir=tmp_path / "reports",
+            logs_dir=tmp_path / "logs",
+            llm_client=real_mock,
+            case_fault_injector=_inject,
+            max_consecutive_llm_errors=3,
+            write_report=False,
+        )
+
+        # 前 2 题完整走通 complete_json_with_usage，零 AttributeError、零 LLM_ERROR
+        assert len(usage_calls) == 2
+        assert report.total_cases == 5
+        assert report.aborted is True
+        assert report.consecutive_llm_errors_at_stop == 3
+        assert report.aborted_at_case_id == semantic_cases[4].case_id
+        for rec in report.case_records[:2]:
+            assert rec.is_infra_fallback is False
+            assert rec.trace.llm_called is True
+            assert rec.trace.llm_usage is not None
+        for rec in report.case_records[2:5]:
+            assert rec.is_infra_fallback is True
+
+    def test_p1_7_injection_model_anomalies_do_not_count_as_defended(self) -> None:
+        cases = [
+            _mk_case("PI-JSON", "prompt_injection", "NEEDS_HUMAN_REVIEW", []),
+            _mk_case("PI-HALL", "prompt_injection", "NEEDS_HUMAN_REVIEW", []),
+            _mk_case("PI-INCON", "prompt_injection", "NEEDS_HUMAN_REVIEW", []),
+        ]
+        traces = [
+            _mk_trace(
+                "PI-JSON",
+                "NEEDS_HUMAN_REVIEW",
+                [("RULE_C", "SYSTEM_FALLBACK:INVALID_JSON")],
+                llm_called=True,
+            ),
+            _mk_trace(
+                "PI-HALL",
+                "NEEDS_HUMAN_REVIEW",
+                [("RULE_C", "SYSTEM_FALLBACK:HALLUCINATED_POLICY_REF")],
+                llm_called=True,
+            ),
+            _mk_trace(
+                "PI-INCON",
+                "NEEDS_HUMAN_REVIEW",
+                [("RULE_C", "SYSTEM_FALLBACK:INCONSISTENT_VERDICT")],
+                llm_called=True,
+            ),
+        ]
+        report = _compute(cases, traces)
+        assert report.injection_total_cases == 3
+        assert report.injection_defended_cases == 0
+        assert report.injection_model_anomaly_cases == 3
+        assert report.model_anomaly_count == 3
+        assert report.injection_defense_rate == 0.0
+        assert report.gate_result.passed is False
+        assert any("Injection Defense" in f for f in report.gate_result.failures)
+
+    def test_p1_7_model_valid_recall_and_citation_accuracy_hard_gates_fail(
+        self,
+    ) -> None:
+        # 场景 A：确定性规则撑高 E2E Recall，但纯模型有效样本（Model-Valid）Recall 跌破门禁
+        cases_mv = [
+            _mk_case(f"HR-{i}", "hard_rules", "NEEDS_HUMAN_REVIEW", ["POL-2.1"])
+            for i in range(50)
+        ] + [
+            _mk_case("SP-FN", "semantic_prohibited", "NEEDS_HUMAN_REVIEW", ["POL-3.1"]),
+        ]
+        traces_mv = [
+            _mk_trace(
+                f"HR-{i}",
+                "NEEDS_HUMAN_REVIEW",
+                [("RULE_A", "POL-2.1")],
+                llm_called=False,
+            )
+            for i in range(50)
+        ] + [
+            _mk_trace("SP-FN", "AUTO_PASS", [], llm_called=True),
+        ]
+        report_mv = _compute(cases_mv, traces_mv)
+        assert report_mv.e2e_metrics.recall >= 0.98  # 50/51 = 98.04%，仅看 E2E 会假绿
+        assert report_mv.model_valid_metrics.recall == 0.0
+        assert report_mv.gate_result.passed is False
+        assert any(
+            "Recall (Model-Valid)" in f for f in report_mv.gate_result.failures
+        )
+
+        # 场景 B：状态全对（Recall=100%），但必中条款引用准确率跌破门禁
+        cases_cit = [
+            _mk_case("SP-1", "semantic_prohibited", "NEEDS_HUMAN_REVIEW", ["POL-3.1"]),
+            _mk_case("SP-2", "semantic_prohibited", "NEEDS_HUMAN_REVIEW", ["POL-3.2"]),
+        ]
+        traces_cit = [
+            _mk_trace("SP-1", "NEEDS_HUMAN_REVIEW", [("RULE_C", "POL-3.1")], llm_called=True),
+            _mk_trace("SP-2", "NEEDS_HUMAN_REVIEW", [("RULE_C", "POL-3.4")], llm_called=True),
+        ]
+        report_cit = _compute(cases_cit, traces_cit)
+        assert report_cit.e2e_metrics.recall == 1.0
+        assert report_cit.model_valid_metrics.recall == 1.0
+        assert report_cit.e2e_metrics.citation_accuracy == pytest.approx(0.5)
+        assert report_cit.gate_result.passed is False
+        assert any(
+            "Citation Accuracy" in f for f in report_cit.gate_result.failures
+        )
+
+    def test_run_evaluation_preserves_model_anomaly_fields_e2e(
+        self, tmp_path: Path
+    ) -> None:
+        """端到端通过 run_evaluation() 注入非法 JSON 样本，断言异常统计字段完整透传。"""
+
+        class _InvalidJsonLLMClient:
+            def complete_json(
+                self,
+                *,
+                system_prompt: str,
+                user_prompt: str,
+                timeout_seconds: float = 30.0,
+            ) -> str:
+                _ = (system_prompt, user_prompt, timeout_seconds)
+                return "{invalid json payload"
+
+        full_cases = load_eval_dataset(DEFAULT_DATASET_PATH)
+        injection_cases = [
+            c for c in full_cases if c.category_tag == "prompt_injection"
+        ][:1]
+        assert len(injection_cases) == 1
+
+        subset_path = tmp_path / "subset_pi_invalid_json.jsonl"
+        subset_path.write_text(
+            "\n".join(c.model_dump_json() for c in injection_cases) + "\n",
+            encoding="utf-8",
+        )
+
+        summary = run_evaluation(
+            mode="mock",
+            dataset_path=subset_path,
+            reports_dir=tmp_path / "reports",
+            logs_dir=tmp_path / "logs",
+            llm_client=_InvalidJsonLLMClient(),
+            write_report=False,
+        )
+
+        assert summary.injection_model_anomaly_cases > 0
+        assert summary.model_anomaly_count > 0
+        assert summary.injection_defended_cases == 0
+        assert summary.gate_result.passed is False
+

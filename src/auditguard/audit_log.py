@@ -42,6 +42,7 @@ __all__ = [
     "OverrideAlreadyExistsError",
     "SelfApprovalForbiddenError",
     "SnapshotReadStats",
+    "StaleEtagError",
 ]
 
 
@@ -67,6 +68,10 @@ class InvalidOverrideReasonError(ValueError):
 
 class BackdatedOverrideTimestampError(ValueError):
     """守卫 ②：审批时间早于系统初审时间，禁止倒签（映射 422 BACKDATED_OVERRIDE_TIMESTAMP）。"""
+
+
+class StaleEtagError(ValueError):
+    """守卫 ⑤：单据最新事件 ETag 与请求期望值不一致，阻止并发新告警下不知情特批（映射 412 PRECONDITION_FAILED）。"""
 
 @dataclass
 class SnapshotReadStats:
@@ -224,14 +229,17 @@ class AuditLogger:
         decision: Literal["APPROVE", "REJECT"],
         override_reason: str,
         decided_at: datetime | None = None,
+        expected_etag: str | None = None,
     ) -> HumanOverrideRecord:
         """
-        对 NEEDS_HUMAN_REVIEW 单据追加人工复核/特批放行记录，执行四道防抵赖硬守卫：
+        对 NEEDS_HUMAN_REVIEW 单据追加人工复核/特批放行记录，执行五道防抵赖硬守卫：
         1. 拒绝 audit_result.alerts 为空（防伪造空告警洗白 original_policy_refs）
         2. 拒绝 decided_at < audit_result.processed_at（禁审批时间倒签）
         3. 拒绝同一 claim_id 重复写入 HUMAN_OVERRIDE（禁覆盖已生效终态）
         4. 若存在已落盘 AUDIT_DECISION，校验 approver_id != employee_id（禁自审自批）
            并将历史已记录违规条款合并固化至 original_policy_refs
+        5. 若传入 expected_etag，在账本锁临界区内校验该单最新事件 event_id 一致，
+           彻底消除并发审单与特批之间的锁域分裂 TOCTOU 窗口
         """
         if audit_result.status != "NEEDS_HUMAN_REVIEW":
             raise InvalidClaimStateForOverrideError(
@@ -259,6 +267,18 @@ class AuditLogger:
                     raise OverrideAlreadyExistsError(
                         f"单据 {audit_result.claim_id} 已存在人工终审记录"
                         f"（decision={prior.decision}），严禁重复特批覆盖终态"
+                    )
+
+            # 守卫 ⑤：账本锁内强校验最新事件 ETag，阻止并发新审单写入后的不知情特批
+            if expected_etag is not None:
+                latest_event_id = (
+                    prior_entries[-1].event_id if prior_entries else None
+                )
+                if latest_event_id != expected_etag:
+                    raise StaleEtagError(
+                        f"单据 {audit_result.claim_id} 最新事件 ETag 已变更"
+                        f"（expected={expected_etag}, actual={latest_event_id}），"
+                        "禁止基于陈旧快照执行人工特批"
                     )
 
             prior_decisions = [
