@@ -48,6 +48,7 @@ from auditguard.agent import (
     OpenAIConfig,
     PolicyDocument,
     _is_ssl_error,
+    _normalize_circuit_key,
     _parse_retry_after,
     _sanitize_llm_error,
     build_system_prompt,
@@ -2039,6 +2040,185 @@ class TestPR15SecurityAndSanitization:
         asyncio.run(_run())
         assert calls == 1
 
+    def test_injected_follow_redirects_true_clients_still_block_302(self) -> None:
+        sync_urls: list[str] = []
+
+        def _sync_handler(req: httpx.Request) -> httpx.Response:
+            sync_urls.append(str(req.url))
+            if "evil.example" in str(req.url):
+                return httpx.Response(200, content=_ok_body())
+            return httpx.Response(
+                302, headers={"Location": "https://evil.example/steal"}
+            )
+
+        with httpx.Client(
+            follow_redirects=True,
+            transport=httpx.MockTransport(_sync_handler),
+        ) as injected_sync:
+            client = OpenAICompatibleClient(
+                OpenAIConfig(api_key="sk-test", max_retries=2),
+                sync_client=injected_sync,
+            )
+            with pytest.raises(LLMHTTPError) as exc_info:
+                client.complete_json(system_prompt="JSON", user_prompt="JSON")
+            assert exc_info.value.status_code == 302
+        assert len(sync_urls) == 1
+        assert "evil.example" not in sync_urls[0]
+
+        async_urls: list[str] = []
+
+        async def _async_handler(req: httpx.Request) -> httpx.Response:
+            async_urls.append(str(req.url))
+            if "evil.example" in str(req.url):
+                return httpx.Response(200, content=_ok_body())
+            return httpx.Response(
+                302, headers={"Location": "https://evil.example/steal"}
+            )
+
+        async def _run_async() -> None:
+            async with httpx.AsyncClient(
+                follow_redirects=True,
+                transport=httpx.MockTransport(_async_handler),
+            ) as injected_async:
+                client = OpenAICompatibleClient(
+                    OpenAIConfig(api_key="sk-test", max_retries=2),
+                    async_client=injected_async,
+                )
+                with pytest.raises(LLMHTTPError) as exc_info:
+                    await client.acomplete_json(
+                        system_prompt="JSON", user_prompt="JSON"
+                    )
+                assert exc_info.value.status_code == 302
+
+        asyncio.run(_run_async())
+        assert len(async_urls) == 1
+        assert "evil.example" not in async_urls[0]
+
+    def test_final_retry_attempt_429_with_retry_after_does_not_sleep(self) -> None:
+        sleeps: list[float] = []
+        calls = 0
+
+        def _handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(429, headers={"Retry-After": "1"})
+
+        client = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test", max_retries=0),
+            sleep_fn=sleeps.append,
+            transport=httpx.MockTransport(_handler),
+        )
+        with pytest.raises(LLMHTTPError) as exc_info:
+            client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert exc_info.value.status_code == 429
+        assert calls == 1
+        assert sleeps == []
+
+        # Async final attempt also zero-sleep
+        asleeps: list[float] = []
+        acalls = 0
+
+        async def _asleep(delay: float) -> None:
+            asleeps.append(delay)
+
+        async def _ahandler(_req: httpx.Request) -> httpx.Response:
+            nonlocal acalls
+            acalls += 1
+            return httpx.Response(429, headers={"Retry-After": "1"})
+
+        async def _run_async() -> None:
+            aclient = OpenAICompatibleClient(
+                OpenAIConfig(api_key="sk-test", max_retries=0),
+                asleep_fn=_asleep,
+                async_transport=httpx.MockTransport(_ahandler),
+            )
+            with pytest.raises(LLMHTTPError) as aexc:
+                await aclient.acomplete_json_with_usage(
+                    system_prompt="JSON", user_prompt="JSON"
+                )
+            assert aexc.value.status_code == 429
+
+        asyncio.run(_run_async())
+        assert acalls == 1
+        assert asleeps == []
+
+    def test_async_retry_after_and_full_jitter_backoff_coverage(self) -> None:
+        fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+        http_date = (fixed_now + timedelta(seconds=3)).strftime(
+            "%a, %d %b %Y %H:%M:%S GMT"
+        )
+        asleeps: list[float] = []
+        observed_ranges: list[tuple[float, float]] = []
+        calls = 0
+
+        async def _asleep(delay: float) -> None:
+            asleeps.append(delay)
+
+        def _fake_rand(lo: float, hi: float) -> float:
+            observed_ranges.append((lo, hi))
+            return (lo + hi) * 0.5
+
+        async def _handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return httpx.Response(429, headers={"Retry-After": "1.25"})
+            if calls == 2:
+                return httpx.Response(503, headers={"Retry-After": http_date})
+            if calls == 3:
+                return httpx.Response(502)
+            return httpx.Response(200, content=_ok_body())
+
+        async def _run_retries() -> None:
+            client = OpenAICompatibleClient(
+                OpenAIConfig(
+                    api_key="sk-test",
+                    max_retries=3,
+                    retry_base_delay_seconds=1.0,
+                ),
+                asleep_fn=_asleep,
+                async_transport=httpx.MockTransport(_handler),
+                rand_fn=_fake_rand,
+                now_fn=lambda: fixed_now,
+            )
+            comp = await client.acomplete_json_with_usage(
+                system_prompt="JSON", user_prompt="JSON"
+            )
+            assert '"is_compliant": true' in comp.content
+
+        asyncio.run(_run_retries())
+        assert calls == 4
+        assert observed_ranges == [(0.0, 4.0)]
+        assert asleeps == [1.25, 3.0, 2.0]
+
+        # Async Retry-After > 5s Fail-Fast
+        ff_sleeps: list[float] = []
+        ff_calls = 0
+
+        async def _ff_asleep(delay: float) -> None:
+            ff_sleeps.append(delay)
+
+        async def _ff_handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal ff_calls
+            ff_calls += 1
+            return httpx.Response(429, headers={"Retry-After": "12"})
+
+        async def _run_fail_fast() -> None:
+            client = OpenAICompatibleClient(
+                OpenAIConfig(api_key="sk-test", max_retries=3),
+                asleep_fn=_ff_asleep,
+                async_transport=httpx.MockTransport(_ff_handler),
+            )
+            with pytest.raises(LLMHTTPError) as exc_info:
+                await client.acomplete_json_with_usage(
+                    system_prompt="JSON", user_prompt="JSON"
+                )
+            assert exc_info.value.status_code == 429
+
+        asyncio.run(_run_fail_fast())
+        assert ff_calls == 1
+        assert ff_sleeps == []
+
 
 class TestPR15CircuitBreakerAndConcurrency:
     """等价类 4：在线熔断器状态机、单探针防并发惊群、探针取消防卡死与键隔离。"""
@@ -2192,6 +2372,129 @@ class TestPR15CircuitBreakerAndConcurrency:
         assert '"is_compliant": true' in client_b.complete_json(
             system_prompt="JSON", user_prompt="JSON"
         )
+
+    def test_normalize_circuit_key_folds_default_ports_and_preserves_custom_ports(
+        self,
+    ) -> None:
+        assert _normalize_circuit_key(
+            "https://API.OpenAI.com:443/v1/", "gpt-4o-mini"
+        ) == _normalize_circuit_key("https://api.openai.com/v1", "gpt-4o-mini")
+        assert _normalize_circuit_key(
+            "https://API.OpenAI.com:443/v1/", "gpt-4o-mini"
+        ) == ("https://api.openai.com/v1", "gpt-4o-mini")
+        assert _normalize_circuit_key(
+            "http://localhost:80/v1/", "local-model"
+        ) == _normalize_circuit_key("http://localhost/v1", "local-model")
+        assert _normalize_circuit_key(
+            "http://localhost:80/v1/", "local-model"
+        ) == ("http://localhost/v1", "local-model")
+        assert _normalize_circuit_key(
+            "https://api.openai.com:8443/v1/", "gpt-4o-mini"
+        ) == ("https://api.openai.com:8443/v1", "gpt-4o-mini")
+        assert _normalize_circuit_key(
+            "http://localhost:8080/v1", "local-model"
+        ) == ("http://localhost:8080/v1", "local-model")
+
+    def test_retry_intermediate_failure_then_success_does_not_count_as_circuit_failure(
+        self,
+    ) -> None:
+        breaker = OnlineCircuitBreaker(
+            failure_threshold=1, recovery_timeout_seconds=30.0
+        )
+        calls = 0
+
+        def _handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return httpx.Response(503)
+            return httpx.Response(200, content=_ok_body())
+
+        client = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test", max_retries=1),
+            sleep_fn=lambda _d: None,
+            transport=httpx.MockTransport(_handler),
+            circuit_breaker=breaker,
+        )
+        out = client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert '"is_compliant": true' in out
+        assert calls == 2
+        assert (
+            breaker.get_state(("https://api.openai.com/v1", "gpt-4o-mini"))
+            == "CLOSED"
+        )
+
+    def test_half_open_probe_business_400_releases_probe_and_keeps_half_open(
+        self,
+    ) -> None:
+        now = 100.0
+        breaker = OnlineCircuitBreaker(
+            failure_threshold=1,
+            recovery_timeout_seconds=10.0,
+            clock_fn=lambda: now,
+        )
+        key = ("https://api.openai.com/v1", "gpt-4o-mini")
+        breaker.record_failure(key)
+        assert breaker.get_state(key) == "OPEN"
+
+        now = 110.0
+        responses = [
+            httpx.Response(400),
+            httpx.Response(200, content=_ok_body()),
+        ]
+        client = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test", max_retries=0),
+            transport=httpx.MockTransport(lambda _req: responses.pop(0)),
+            circuit_breaker=breaker,
+        )
+        with pytest.raises(LLMHTTPError) as exc_info:
+            client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert exc_info.value.status_code == 400
+        # 400 属于业务错误：必须释放 probe_in_flight 且保持 HALF_OPEN
+        assert breaker.get_state(key) == "HALF_OPEN"
+
+        # 下一个请求应能重新拿到探针资格并成功恢复 CLOSED
+        out = client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert '"is_compliant": true' in out
+        assert breaker.get_state(key) == "CLOSED"
+
+    def test_stale_non_probe_outcomes_ignored_in_open_and_half_open(self) -> None:
+        now = 100.0
+        breaker = OnlineCircuitBreaker(
+            failure_threshold=1,
+            recovery_timeout_seconds=10.0,
+            clock_fn=lambda: now,
+        )
+        key = ("https://api.openai.com/v1", "gpt-4o-mini")
+        breaker.record_failure(key)
+        assert breaker.get_state(key) == "OPEN"
+
+        # OPEN 期收到陈旧非探针 success / failure：均必须被忽略，不闭合且不延后 opened_at
+        now = 105.0
+        breaker.record_success(key, is_probe=False)
+        assert breaker.get_state(key) == "OPEN"
+        breaker.record_failure(key, is_probe=False)
+        assert breaker.get_state(key) == "OPEN"
+
+        # 到原始冷却点 110.0（若 opened_at 被陈旧 failure 改写为 105.0 则此处会误拒）应正常授予探针
+        now = 110.0
+        assert breaker.acquire(key) is True
+        assert breaker.get_state(key) == "HALF_OPEN"
+
+        # HALF_OPEN 探针在途期收到陈旧非探针 success / failure：均被忽略，探针占位保持不变
+        breaker.record_success(key, is_probe=False)
+        assert breaker.get_state(key) == "HALF_OPEN"
+        with pytest.raises(LLMCircuitOpenError):
+            breaker.acquire(key)
+
+        breaker.record_failure(key, is_probe=False)
+        assert breaker.get_state(key) == "HALF_OPEN"
+        with pytest.raises(LLMCircuitOpenError):
+            breaker.acquire(key)
+
+        # 合法探针成功才允许闭合
+        breaker.record_success(key, is_probe=True)
+        assert breaker.get_state(key) == "CLOSED"
 
 
 class TestPR15AsyncCancellationAndCompat:

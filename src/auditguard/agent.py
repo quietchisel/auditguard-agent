@@ -788,13 +788,18 @@ def _normalize_circuit_key(base_url: str, model: str) -> tuple[str, str]:
     cleaned_url = base_url.strip().rstrip("/")
     try:
         parts = urllib.parse.urlsplit(cleaned_url)
+        scheme = parts.scheme.lower()
         host = (parts.hostname or "").lower()
         if ":" in host and not host.startswith("["):
             host = f"[{host}]"
         port = parts.port
+        if (scheme == "https" and port == 443) or (
+            scheme == "http" and port == 80
+        ):
+            port = None
         netloc = f"{host}:{port}" if port is not None else host
         normalized_url = urllib.parse.urlunsplit(
-            (parts.scheme.lower(), netloc, parts.path.rstrip("/"), "", "")
+            (scheme, netloc, parts.path.rstrip("/"), "", "")
         )
     except ValueError:
         normalized_url = cleaned_url.lower()
@@ -889,6 +894,8 @@ class OnlineCircuitBreaker:
             entry = self._states.get(key)
             if entry is None:
                 return
+            if entry.state != "CLOSED" and not is_probe:
+                return
             entry.state = "CLOSED"
             entry.consecutive_failures = 0
             entry.opened_at = 0.0
@@ -912,12 +919,10 @@ class OnlineCircuitBreaker:
                     entry.consecutive_failures + 1, self._failure_threshold
                 )
                 return
-            if entry.state == "CLOSED":
-                entry.consecutive_failures += 1
-                if entry.consecutive_failures >= self._failure_threshold:
-                    entry.state = "OPEN"
-                    entry.opened_at = now
-            elif entry.state == "HALF_OPEN":
+            if entry.state != "CLOSED":
+                return
+            entry.consecutive_failures += 1
+            if entry.consecutive_failures >= self._failure_threshold:
                 entry.state = "OPEN"
                 entry.opened_at = now
 
@@ -2406,6 +2411,8 @@ class AuditAgent:
         commit_lock: threading.Lock | None = None,
         on_ledger_committed: Callable[[], None] | None = None,
         on_trace_ready: Callable[[AuditExecutionTrace], None] | None = None,
+        on_step4_dispatched: Callable[[], None] | None = None,
+        on_step4_done: Callable[[], None] | None = None,
     ) -> AuditExecutionTrace:
         """
         异步执行完整四步合规预审（Web 真异步入口）：
@@ -2448,22 +2455,28 @@ class AuditAgent:
             step_llm_usage: LLMUsage | None,
         ) -> AuditExecutionTrace:
             def _finalize_sync() -> AuditExecutionTrace:
-                trace = self._finalize_step4_with_event(
-                    final_res,
-                    steps_executed=steps_executed,
-                    llm_called=step_llm_called,
-                    employee_id=employee_id,
-                    t_start=t_start,
-                    llm_usage=step_llm_usage,
-                    step_callback=step_callback,
-                    cancel_event=cancel_event,
-                    commit_lock=commit_lock,
-                    on_ledger_committed=on_ledger_committed,
-                )
-                if on_trace_ready is not None:
-                    on_trace_ready(trace)
-                return trace
+                try:
+                    trace = self._finalize_step4_with_event(
+                        final_res,
+                        steps_executed=steps_executed,
+                        llm_called=step_llm_called,
+                        employee_id=employee_id,
+                        t_start=t_start,
+                        llm_usage=step_llm_usage,
+                        step_callback=step_callback,
+                        cancel_event=cancel_event,
+                        commit_lock=commit_lock,
+                        on_ledger_committed=on_ledger_committed,
+                    )
+                    if on_trace_ready is not None:
+                        on_trace_ready(trace)
+                    return trace
+                finally:
+                    if on_step4_done is not None:
+                        on_step4_done()
 
+            if on_step4_dispatched is not None:
+                on_step4_dispatched()
             return await anyio.to_thread.run_sync(
                 _finalize_sync,
                 abandon_on_cancel=True,

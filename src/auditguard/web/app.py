@@ -1513,6 +1513,7 @@ async def _audit_claim(
     cancel_event = threading.Event()
     commit_lock = threading.Lock()
     ledger_committed = False
+    step4_dispatched = False
     worker_done_event = threading.Event()
     worker_result_box: list[AuditExecutionTrace] = []
     idempotency_finalized = False
@@ -1521,10 +1522,13 @@ async def _audit_claim(
         nonlocal ledger_committed
         ledger_committed = True
 
+    def _mark_step4_dispatched() -> None:
+        nonlocal step4_dispatched
+        step4_dispatched = True
+
     def _record_ready_trace(trace_val: AuditExecutionTrace) -> None:
         if not worker_result_box:
             worker_result_box.append(trace_val)
-        worker_done_event.set()
 
     async def _execute_audit_async() -> AuditExecutionTrace:
         finished = False
@@ -1537,6 +1541,8 @@ async def _audit_claim(
                 commit_lock=commit_lock,
                 on_ledger_committed=_mark_ledger_committed,
                 on_trace_ready=_record_ready_trace,
+                on_step4_dispatched=_mark_step4_dispatched,
+                on_step4_done=worker_done_event.set,
             )
             if not worker_result_box:
                 worker_result_box.append(result_trace)
@@ -1546,7 +1552,7 @@ async def _audit_claim(
             finished = True
             raise
         finally:
-            if finished or not ledger_committed:
+            if finished or not step4_dispatched:
                 worker_done_event.set()
 
     def _request_cancel_and_check_committed() -> bool:
@@ -1695,15 +1701,21 @@ async def _audit_claim_stream(
         cancel_event = threading.Event()
         commit_lock = threading.Lock()
         ledger_committed = False
+        step4_dispatched = False
         worker_done_event = threading.Event()
         worker_result_box: list[AuditExecutionTrace] = []
         collected_timings: dict[int, StepTimingItem] = {}
         stream_closed = False
         idempotency_finalized = False
+        waited_for_committed_worker = False
 
         def _mark_ledger_committed() -> None:
             nonlocal ledger_committed
             ledger_committed = True
+
+        def _mark_step4_dispatched() -> None:
+            nonlocal step4_dispatched
+            step4_dispatched = True
 
         def _safe_put(item: tuple[str, Any]) -> None:
             if stream_closed:
@@ -1723,7 +1735,6 @@ async def _audit_claim_stream(
         def _record_ready_trace(trace_val: AuditExecutionTrace) -> None:
             if not worker_result_box:
                 worker_result_box.append(trace_val)
-            worker_done_event.set()
 
         async def _execute_audit_async() -> AuditExecutionTrace:
             finished = False
@@ -1736,6 +1747,8 @@ async def _audit_claim_stream(
                     commit_lock=commit_lock,
                     on_ledger_committed=_mark_ledger_committed,
                     on_trace_ready=_record_ready_trace,
+                    on_step4_dispatched=_mark_step4_dispatched,
+                    on_step4_done=worker_done_event.set,
                 )
                 if not worker_result_box:
                     worker_result_box.append(result_trace)
@@ -1745,7 +1758,7 @@ async def _audit_claim_stream(
                 finished = True
                 raise
             finally:
-                if finished or not ledger_committed:
+                if finished or not step4_dispatched:
                     worker_done_event.set()
 
         def _request_cancel_and_check_committed() -> bool:
@@ -1767,6 +1780,7 @@ async def _audit_claim_stream(
             return response
 
         async def _run_worker() -> None:
+            nonlocal waited_for_committed_worker
             try:
                 if payload.mode == "live":
                     trace: AuditExecutionTrace | None = None
@@ -1779,9 +1793,11 @@ async def _audit_claim_stream(
                             _request_cancel_and_check_committed
                         )
                         if already_committed:
-                            await anyio.to_thread.run_sync(
-                                lambda: worker_done_event.wait(timeout=5.0)
-                            )
+                            if not waited_for_committed_worker:
+                                waited_for_committed_worker = True
+                                await anyio.to_thread.run_sync(
+                                    lambda: worker_done_event.wait(timeout=5.0)
+                                )
                             if worker_result_box:
                                 _safe_put(("done", worker_result_box[0]))
                                 return
@@ -1813,7 +1829,6 @@ async def _audit_claim_stream(
 
         worker_task = asyncio.create_task(_run_worker())
         last_activity = time.monotonic()
-        waited_for_committed_worker = False
 
         try:
             while True:
@@ -1861,10 +1876,11 @@ async def _audit_claim_stream(
                         _request_cancel_and_check_committed
                     )
                     if already_committed:
-                        waited_for_committed_worker = True
-                        await anyio.to_thread.run_sync(
-                            lambda: worker_done_event.wait(timeout=5.0)
-                        )
+                        if not waited_for_committed_worker:
+                            waited_for_committed_worker = True
+                            await anyio.to_thread.run_sync(
+                                lambda: worker_done_event.wait(timeout=5.0)
+                            )
                         if worker_result_box and not idempotency_finalized:
                             response = await anyio.to_thread.run_sync(
                                 _finalize_committed_trace,
