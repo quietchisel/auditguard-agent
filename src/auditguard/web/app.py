@@ -33,6 +33,7 @@ from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal, cast
 
 import anyio
+import httpx
 from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (
@@ -55,6 +56,7 @@ from auditguard.agent import (
     AuditCancelledError,
     AuditStepEvent,
     LLMClient,
+    OnlineCircuitBreaker,
     OpenAICompatibleClient,
     PolicyDocument,
     build_user_prompt,
@@ -1198,10 +1200,6 @@ _SSE_HEADERS: dict[str, str] = {
 }
 
 
-def _default_live_llm_client() -> LLMClient:
-    return OpenAICompatibleClient(build_web_live_openai_config())
-
-
 def _build_trace_from_execution(
     trace: AuditExecutionTrace, policy: PolicyIndex | None
 ) -> AuditTraceView:
@@ -1515,6 +1513,7 @@ async def _audit_claim(
     cancel_event = threading.Event()
     commit_lock = threading.Lock()
     ledger_committed = False
+    step4_dispatched = False
     worker_done_event = threading.Event()
     worker_result_box: list[AuditExecutionTrace] = []
     idempotency_finalized = False
@@ -1523,20 +1522,38 @@ async def _audit_claim(
         nonlocal ledger_committed
         ledger_committed = True
 
-    def _execute_audit_sync() -> AuditExecutionTrace:
+    def _mark_step4_dispatched() -> None:
+        nonlocal step4_dispatched
+        step4_dispatched = True
+
+    def _record_ready_trace(trace_val: AuditExecutionTrace) -> None:
+        if not worker_result_box:
+            worker_result_box.append(trace_val)
+
+    async def _execute_audit_async() -> AuditExecutionTrace:
+        finished = False
         try:
-            result_trace = ctx.agent.audit_with_trace(
+            result_trace = await ctx.agent.aaudit_with_trace(
                 payload.raw_claim,
                 ctx.resolved_history,
                 step_callback=_collect_step,
                 cancel_event=cancel_event,
                 commit_lock=commit_lock,
                 on_ledger_committed=_mark_ledger_committed,
+                on_trace_ready=_record_ready_trace,
+                on_step4_dispatched=_mark_step4_dispatched,
+                on_step4_done=worker_done_event.set,
             )
-            worker_result_box.append(result_trace)
+            if not worker_result_box:
+                worker_result_box.append(result_trace)
+            finished = True
             return result_trace
+        except Exception:
+            finished = True
+            raise
         finally:
-            worker_done_event.set()
+            if finished or not step4_dispatched:
+                worker_done_event.set()
 
     def _request_cancel_and_check_committed() -> bool:
         with commit_lock:
@@ -1576,10 +1593,7 @@ async def _audit_claim(
             deadline = _resolve_live_deadline(request)
             with anyio.move_on_after(deadline) as cancel_scope:
                 async with ctx.live_gate.get_semaphore():
-                    trace = await anyio.to_thread.run_sync(
-                        _execute_audit_sync,
-                        abandon_on_cancel=True,
-                    )
+                    trace = await _execute_audit_async()
             if cancel_scope.cancelled_caught or trace is None:
                 already_committed = await anyio.to_thread.run_sync(
                     _request_cancel_and_check_committed
@@ -1600,7 +1614,7 @@ async def _audit_claim(
                     retryable=True,
                 )
         else:
-            trace = await anyio.to_thread.run_sync(_execute_audit_sync)
+            trace = await _execute_audit_async()
 
         return await anyio.to_thread.run_sync(_finalize_committed_trace, trace)
     except BaseException:
@@ -1687,15 +1701,21 @@ async def _audit_claim_stream(
         cancel_event = threading.Event()
         commit_lock = threading.Lock()
         ledger_committed = False
+        step4_dispatched = False
         worker_done_event = threading.Event()
         worker_result_box: list[AuditExecutionTrace] = []
         collected_timings: dict[int, StepTimingItem] = {}
         stream_closed = False
         idempotency_finalized = False
+        waited_for_committed_worker = False
 
         def _mark_ledger_committed() -> None:
             nonlocal ledger_committed
             ledger_committed = True
+
+        def _mark_step4_dispatched() -> None:
+            nonlocal step4_dispatched
+            step4_dispatched = True
 
         def _safe_put(item: tuple[str, Any]) -> None:
             if stream_closed:
@@ -1712,20 +1732,34 @@ async def _audit_claim_stream(
             if step_observer is not None:
                 step_observer(event)
 
-        def _execute_audit_sync() -> AuditExecutionTrace:
+        def _record_ready_trace(trace_val: AuditExecutionTrace) -> None:
+            if not worker_result_box:
+                worker_result_box.append(trace_val)
+
+        async def _execute_audit_async() -> AuditExecutionTrace:
+            finished = False
             try:
-                result_trace = ctx.agent.audit_with_trace(
+                result_trace = await ctx.agent.aaudit_with_trace(
                     payload.raw_claim,
                     ctx.resolved_history,
                     step_callback=_on_step,
                     cancel_event=cancel_event,
                     commit_lock=commit_lock,
                     on_ledger_committed=_mark_ledger_committed,
+                    on_trace_ready=_record_ready_trace,
+                    on_step4_dispatched=_mark_step4_dispatched,
+                    on_step4_done=worker_done_event.set,
                 )
-                worker_result_box.append(result_trace)
+                if not worker_result_box:
+                    worker_result_box.append(result_trace)
+                finished = True
                 return result_trace
+            except Exception:
+                finished = True
+                raise
             finally:
-                worker_done_event.set()
+                if finished or not step4_dispatched:
+                    worker_done_event.set()
 
         def _request_cancel_and_check_committed() -> bool:
             with commit_lock:
@@ -1746,34 +1780,31 @@ async def _audit_claim_stream(
             return response
 
         async def _run_worker() -> None:
+            nonlocal waited_for_committed_worker
             try:
                 if payload.mode == "live":
                     trace: AuditExecutionTrace | None = None
                     deadline = _resolve_live_deadline(request)
                     with anyio.move_on_after(deadline) as cancel_scope:
                         async with ctx.live_gate.get_semaphore():
-                            trace = await anyio.to_thread.run_sync(
-                                _execute_audit_sync,
-                                abandon_on_cancel=True,
-                            )
+                            trace = await _execute_audit_async()
                     if cancel_scope.cancelled_caught or trace is None:
                         already_committed = await anyio.to_thread.run_sync(
                             _request_cancel_and_check_committed
                         )
                         if already_committed:
-                            await anyio.to_thread.run_sync(
-                                lambda: worker_done_event.wait(timeout=5.0)
-                            )
+                            if not waited_for_committed_worker:
+                                waited_for_committed_worker = True
+                                await anyio.to_thread.run_sync(
+                                    lambda: worker_done_event.wait(timeout=5.0)
+                                )
                             if worker_result_box:
                                 _safe_put(("done", worker_result_box[0]))
                                 return
                         _safe_put(("timeout", None))
                         return
                 else:
-                    trace = await anyio.to_thread.run_sync(
-                        _execute_audit_sync,
-                        abandon_on_cancel=True,
-                    )
+                    trace = await _execute_audit_async()
                 _safe_put(("done", trace))
             except AuditCancelledError:
                 _safe_put(("cancelled", None))
@@ -1798,7 +1829,6 @@ async def _audit_claim_stream(
 
         worker_task = asyncio.create_task(_run_worker())
         last_activity = time.monotonic()
-        waited_for_committed_worker = False
 
         try:
             while True:
@@ -1846,10 +1876,11 @@ async def _audit_claim_stream(
                         _request_cancel_and_check_committed
                     )
                     if already_committed:
-                        waited_for_committed_worker = True
-                        await anyio.to_thread.run_sync(
-                            lambda: worker_done_event.wait(timeout=5.0)
-                        )
+                        if not waited_for_committed_worker:
+                            waited_for_committed_worker = True
+                            await anyio.to_thread.run_sync(
+                                lambda: worker_done_event.wait(timeout=5.0)
+                            )
                         if worker_result_box and not idempotency_finalized:
                             response = await anyio.to_thread.run_sync(
                                 _finalize_committed_trace,
@@ -2535,11 +2566,21 @@ def create_app(
                 raise RuntimeError(
                     f"工作台单实例锁已被占用: {lock_path}"
                 ) from exc
+        llm_http_client = httpx.AsyncClient(
+            follow_redirects=False,
+            limits=httpx.Limits(
+                max_connections=20,
+                max_keepalive_connections=10,
+            ),
+        )
+        fastapi_app.state.llm_http_client = llm_http_client
         try:
             store.cleanup_orphaned_in_progress_keys()
             store.recover_zombie_batch_jobs()
             yield
         finally:
+            await llm_http_client.aclose()
+            fastapi_app.state.llm_http_client = None
             manager: EvalJobManager = fastapi_app.state.eval_job_manager
             manager.shutdown(timeout_seconds=2.0)
             if lock is not None:
@@ -2567,8 +2608,18 @@ def create_app(
     app.state.db_path = resolved_db
     app.state.lock_path = lock_path
     app.state.live_quota_gate = live_quota_gate
+    app.state.llm_circuit_breaker = OnlineCircuitBreaker()
+    app.state.llm_http_client = None
     app.state.mock_llm_factory = DeterministicMockEvalLLMClient
-    app.state.live_llm_factory = _default_live_llm_client
+
+    def _app_default_live_llm_client() -> LLMClient:
+        return OpenAICompatibleClient(
+            build_web_live_openai_config(),
+            async_client=app.state.llm_http_client,
+            circuit_breaker=app.state.llm_circuit_breaker,
+        )
+
+    app.state.live_llm_factory = _app_default_live_llm_client
     app.state.live_wall_clock_deadline_seconds = None
     app.state.sse_heartbeat_interval_seconds = _DEFAULT_SSE_HEARTBEAT_SECONDS
     app.state.sse_poll_interval_seconds = _DEFAULT_SSE_POLL_INTERVAL_SECONDS

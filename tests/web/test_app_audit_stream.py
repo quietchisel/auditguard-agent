@@ -16,6 +16,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -360,17 +361,17 @@ def test_sse_stream_disconnect_latch_prevents_llm_and_releases_idempotency(
     release_step2 = threading.Event()
     worker_exited = threading.Event()
 
-    orig_audit_with_trace = AuditAgent.audit_with_trace
+    orig_aaudit_with_trace = AuditAgent.aaudit_with_trace
 
-    def _wrapped_audit_with_trace(
+    async def _wrapped_aaudit_with_trace(
         self: AuditAgent, *args: Any, **kwargs: Any
     ) -> Any:
         try:
-            return orig_audit_with_trace(self, *args, **kwargs)
+            return await orig_aaudit_with_trace(self, *args, **kwargs)
         finally:
             worker_exited.set()
 
-    monkeypatch.setattr(AuditAgent, "audit_with_trace", _wrapped_audit_with_trace)
+    monkeypatch.setattr(AuditAgent, "aaudit_with_trace", _wrapped_aaudit_with_trace)
 
     def _observer(event: AuditStepEvent) -> None:
         if event.step_code == "DETERMINISTIC_RULES":
@@ -442,17 +443,17 @@ def test_sse_stream_live_timeout_emits_error_and_prevents_ghost_write(
     exited_llm = threading.Event()
     worker_exited = threading.Event()
 
-    orig_audit_with_trace = AuditAgent.audit_with_trace
+    orig_aaudit_with_trace = AuditAgent.aaudit_with_trace
 
-    def _wrapped_audit_with_trace(
+    async def _wrapped_aaudit_with_trace(
         self: AuditAgent, *args: Any, **kwargs: Any
     ) -> Any:
         try:
-            return orig_audit_with_trace(self, *args, **kwargs)
+            return await orig_aaudit_with_trace(self, *args, **kwargs)
         finally:
             worker_exited.set()
 
-    monkeypatch.setattr(AuditAgent, "audit_with_trace", _wrapped_audit_with_trace)
+    monkeypatch.setattr(AuditAgent, "aaudit_with_trace", _wrapped_aaudit_with_trace)
 
     slow_llm = _CountingMockLLMClient(
         entered_event=entered_llm,
@@ -1098,7 +1099,7 @@ def test_sse_stream_timeout_with_committed_ledger_and_empty_result_never_aborts_
 
     monkeypatch.setattr(app.state.store, "abort_idempotency", _spy_abort)
 
-    def _commit_then_fail_on_cancel(
+    async def _commit_then_fail_on_cancel(
         self: AuditAgent,
         *args: Any,
         cancel_event: threading.Event | None = None,
@@ -1114,11 +1115,14 @@ def test_sse_stream_timeout_with_committed_ledger_and_empty_result_never_aborts_
         elif on_ledger_committed is not None:
             on_ledger_committed()
         if cancel_event is not None:
-            cancel_event.wait(timeout=5.0)
+            await anyio.to_thread.run_sync(
+                lambda: cancel_event.wait(timeout=5.0),
+                abandon_on_cancel=True,
+            )
         raise RuntimeError("simulated post-commit worker failure")
 
     monkeypatch.setattr(
-        AuditAgent, "audit_with_trace", _commit_then_fail_on_cancel
+        AuditAgent, "aaudit_with_trace", _commit_then_fail_on_cancel
     )
 
     payload = {
