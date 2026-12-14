@@ -11,24 +11,28 @@ AuditGuard 智能体编排与 Rule C 语义审查模块（纯编排与安全护�
 
 from __future__ import annotations
 
+import asyncio
+import email.utils
 import json
 import logging
 import math
 import os
+import random
 import re
 import ssl
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, cast, runtime_checkable
 
+import anyio
+import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from auditguard.audit_log import AuditLogger
@@ -64,12 +68,14 @@ __all__ = [
     "AuditStepEvent",
     "AuditStepStatus",
     "DuplicateJSONKeyError",
+    "LLMCircuitOpenError",
     "LLMClient",
     "LLMCompletion",
     "LLMConfigError",
     "LLMError",
     "LLMHTTPError",
     "LLMResponseFormatError",
+    "OnlineCircuitBreaker",
     "OpenAICompatibleClient",
     "OpenAIConfig",
     "PolicyDocument",
@@ -226,16 +232,56 @@ class LLMResponseFormatError(LLMError):
     """大模型返回体结构不符合契约或超出体积上限"""
 
 
+class LLMCircuitOpenError(LLMError):
+    """上游熔断器处于开启或探针占用状态，快速失败拒绝请求"""
+
+
+def _is_ssl_error(exc: BaseException) -> bool:
+    """递归检测异常链（__cause__ / __context__ / args）中是否包含 ssl.SSLError（带 visited 防环）"""
+    visited: set[int] = set()
+    stack: list[Any] = [exc]
+    while stack:
+        current = stack.pop()
+        if not isinstance(current, BaseException):
+            continue
+        obj_id = id(current)
+        if obj_id in visited:
+            continue
+        visited.add(obj_id)
+        if isinstance(current, ssl.SSLError):
+            return True
+        if current.__cause__ is not None:
+            stack.append(current.__cause__)
+        if current.__context__ is not None:
+            stack.append(current.__context__)
+        for arg in current.args:
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    return False
+
+
 def _sanitize_llm_error(exc: BaseException) -> str:
     """将客户端异常脱敏为安全的『错误类型 [+ 状态码]』，绝不读取原始异常消息"""
+    if isinstance(exc, LLMCircuitOpenError):
+        return "LLMCircuitOpenError"
     if isinstance(exc, LLMHTTPError):
         return f"HTTPError {exc.status_code}"
-    if isinstance(exc, urllib.error.HTTPError):
-        return f"HTTPError {int(exc.code)}"
-    if isinstance(exc, TimeoutError):
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTPError {exc.response.status_code}"
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         return "TimeoutError"
-    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError):
+
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, TimeoutError):
         return "TimeoutError"
+
+    code = getattr(exc, "code", None)
+    if (
+        any(cls.__name__ == "HTTPError" for cls in type(exc).__mro__)
+        and isinstance(code, int)
+        and not isinstance(code, bool)
+    ):
+        return f"HTTPError {code}"
 
     status_code = getattr(exc, "status_code", None)
     if isinstance(status_code, int) and not isinstance(status_code, bool):
@@ -542,6 +588,7 @@ class OpenAIConfig:
     allow_insecure_http: bool = False
     max_retries: int = 2
     retry_base_delay_seconds: float = 0.5
+    connect_timeout_seconds: float = 5.0
 
     def __post_init__(self) -> None:
         if isinstance(self.timeout_seconds, bool) or not isinstance(
@@ -552,6 +599,19 @@ class OpenAIConfig:
         if math.isnan(timeout_val) or math.isinf(timeout_val) or timeout_val <= 0:
             raise LLMConfigError("non_positive_or_non_finite_timeout")
         object.__setattr__(self, "timeout_seconds", timeout_val)
+
+        if isinstance(self.connect_timeout_seconds, bool) or not isinstance(
+            self.connect_timeout_seconds, (int, float)
+        ):
+            raise LLMConfigError("invalid_connect_timeout_type")
+        connect_timeout_val = float(self.connect_timeout_seconds)
+        if (
+            math.isnan(connect_timeout_val)
+            or math.isinf(connect_timeout_val)
+            or connect_timeout_val <= 0
+        ):
+            raise LLMConfigError("non_positive_or_non_finite_connect_timeout")
+        object.__setattr__(self, "connect_timeout_seconds", connect_timeout_val)
 
         if not isinstance(self.model, str) or not self.model.strip():
             raise LLMConfigError("invalid_model")
@@ -589,6 +649,7 @@ class OpenAIConfig:
         return (
             f"OpenAIConfig(api_key={masked_key!r}, base_url={safe_url!r}, "
             f"model={self.model!r}, timeout_seconds={self.timeout_seconds!r}, "
+            f"connect_timeout_seconds={self.connect_timeout_seconds!r}, "
             f"use_json_mode={self.use_json_mode!r}, "
             f"allow_insecure_http={self.allow_insecure_http!r}, "
             f"max_retries={self.max_retries!r}, "
@@ -617,6 +678,14 @@ class OpenAIConfig:
             timeout_val = float(timeout_raw)
         except ValueError:
             raise LLMConfigError("invalid_timeout_env") from None
+
+        connect_timeout_raw = (
+            os.getenv("AUDITGUARD_LLM_CONNECT_TIMEOUT") or "5.0"
+        ).strip()
+        try:
+            connect_timeout_val = float(connect_timeout_raw)
+        except ValueError:
+            raise LLMConfigError("invalid_connect_timeout_env") from None
 
         retries_raw = (os.getenv("AUDITGUARD_LLM_MAX_RETRIES") or "2").strip()
         try:
@@ -649,37 +718,256 @@ class OpenAIConfig:
             allow_insecure_http=allow_insecure_http,
             max_retries=retries_val,
             retry_base_delay_seconds=delay_val,
+            connect_timeout_seconds=connect_timeout_val,
         )
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """禁止任何 301/302/303/307/308 自动跳转，杜绝 Authorization 头跨域或明文降级泄露"""
+def _build_httpx_timeout(
+    cfg: OpenAIConfig, effective_read_timeout: float
+) -> httpx.Timeout:
+    """构建拆分超时：connect/pool 受更小的 effective_read_timeout 钳制。"""
+    clamped_connect = min(cfg.connect_timeout_seconds, effective_read_timeout)
+    return httpx.Timeout(
+        connect=clamped_connect,
+        read=effective_read_timeout,
+        write=effective_read_timeout,
+        pool=clamped_connect,
+    )
 
-    def redirect_request(  # type: ignore[override]
+
+def _parse_retry_after(
+    header_value: str | None,
+    *,
+    now_fn: Callable[[], datetime] | None = None,
+) -> float | None:
+    """
+    解析 Retry-After 响应头：
+    - 兼容非负数字秒与 RFC 9110 HTTP-Date（无时区按 UTC 处理，过去时间钳制为 0.0）；
+    - 畸形/负值/NaN/Inf 返回 None，由调用方安全回退 Full Jitter。
+    """
+    if not isinstance(header_value, str):
+        return None
+    cleaned = header_value.strip()
+    if not cleaned:
+        return None
+
+    try:
+        seconds = float(cleaned)
+    except ValueError:
+        seconds = None
+    if seconds is not None:
+        if math.isnan(seconds) or math.isinf(seconds) or seconds < 0.0:
+            return None
+        return seconds
+
+    try:
+        parsed_dt = email.utils.parsedate_to_datetime(cleaned)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if parsed_dt is None:
+        return None
+    if parsed_dt.tzinfo is None or parsed_dt.utcoffset() is None:
+        parsed_dt = parsed_dt.replace(tzinfo=UTC)
+    else:
+        parsed_dt = parsed_dt.astimezone(UTC)
+
+    now = now_fn() if now_fn is not None else datetime.now(UTC)
+    if now.tzinfo is None or now.utcoffset() is None:
+        now = now.replace(tzinfo=UTC)
+    else:
+        now = now.astimezone(UTC)
+
+    delta = (parsed_dt - now).total_seconds()
+    if math.isnan(delta) or math.isinf(delta):
+        return None
+    return max(0.0, delta)
+
+
+def _normalize_circuit_key(base_url: str, model: str) -> tuple[str, str]:
+    """规范化熔断器隔离键 (normalized_base_url, model)。"""
+    cleaned_url = base_url.strip().rstrip("/")
+    try:
+        parts = urllib.parse.urlsplit(cleaned_url)
+        host = (parts.hostname or "").lower()
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port = parts.port
+        netloc = f"{host}:{port}" if port is not None else host
+        normalized_url = urllib.parse.urlunsplit(
+            (parts.scheme.lower(), netloc, parts.path.rstrip("/"), "", "")
+        )
+    except ValueError:
+        normalized_url = cleaned_url.lower()
+    return (normalized_url, model.strip())
+
+
+def _is_circuit_availability_error(exc: BaseException) -> bool:
+    """判定是否为应计入熔断器的上游可用性故障（400/404 等客户端错与 CancelledError 不计入）。"""
+    if isinstance(exc, LLMHTTPError):
+        return (
+            exc.status_code in RETRYABLE_HTTP_STATUS_CODES
+            or 500 <= exc.status_code < 600
+        )
+    return isinstance(exc, (TimeoutError, ConnectionError))
+
+
+@dataclass
+class _CircuitState:
+    state: Literal["CLOSED", "OPEN", "HALF_OPEN"] = "CLOSED"
+    consecutive_failures: int = 0
+    opened_at: float = 0.0
+    probe_in_flight: bool = False
+
+
+class OnlineCircuitBreaker:
+    """
+    线程安全在线熔断器（按 (normalized_base_url, model) 键隔离状态机）：
+    - CLOSED -> OPEN：连续上游可用性故障达 failure_threshold；
+    - OPEN -> HALF_OPEN：冷却满 recovery_timeout_seconds 后仅授予 1 个探针许可；
+    - HALF_OPEN：探针成功转 CLOSED，探针因可用性故障失败转 OPEN，
+      任意异常/取消退出必须在 finally 中调用 release_probe 释放许可，防止永久卡死。
+    """
+
+    def __init__(
         self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        raise urllib.error.HTTPError(req.full_url, code, "Redirect forbidden", headers, fp)
+        *,
+        failure_threshold: int = 5,
+        recovery_timeout_seconds: float = 30.0,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if (
+            isinstance(failure_threshold, bool)
+            or not isinstance(failure_threshold, int)
+            or failure_threshold < 1
+        ):
+            raise ValueError("failure_threshold 必须为 >= 1 的整数")
+        if isinstance(recovery_timeout_seconds, bool) or not isinstance(
+            recovery_timeout_seconds, (int, float)
+        ):
+            raise TypeError("recovery_timeout_seconds 必须为有限正数")
+        recovery_val = float(recovery_timeout_seconds)
+        if math.isnan(recovery_val) or math.isinf(recovery_val) or recovery_val <= 0.0:
+            raise ValueError("recovery_timeout_seconds 必须为有限正数")
+        if not callable(clock_fn):
+            raise TypeError("clock_fn 必须为可调用对象")
+
+        self._failure_threshold = failure_threshold
+        self._recovery_timeout_seconds = recovery_val
+        self._clock_fn = clock_fn
+        self._lock = threading.Lock()
+        self._states: dict[tuple[str, str], _CircuitState] = {}
+
+    def get_state(
+        self, key: tuple[str, str]
+    ) -> Literal["CLOSED", "OPEN", "HALF_OPEN"]:
+        with self._lock:
+            entry = self._states.get(key)
+            return entry.state if entry is not None else "CLOSED"
+
+    def acquire(self, key: tuple[str, str]) -> bool:
+        """申请调用许可；返回 True 表示获得 HALF_OPEN 唯一探针资格，拒绝时抛 LLMCircuitOpenError。"""
+        now = self._clock_fn()
+        with self._lock:
+            entry = self._states.get(key)
+            if entry is None or entry.state == "CLOSED":
+                return False
+            if entry.state == "OPEN":
+                if (now - entry.opened_at) >= self._recovery_timeout_seconds:
+                    entry.state = "HALF_OPEN"
+                    entry.probe_in_flight = True
+                    return True
+                raise LLMCircuitOpenError("circuit_open")
+            if not entry.probe_in_flight:
+                entry.probe_in_flight = True
+                return True
+            raise LLMCircuitOpenError("circuit_half_open_probe_in_flight")
+
+    def record_success(
+        self, key: tuple[str, str], *, is_probe: bool = False
+    ) -> None:
+        with self._lock:
+            entry = self._states.get(key)
+            if entry is None:
+                return
+            entry.state = "CLOSED"
+            entry.consecutive_failures = 0
+            entry.opened_at = 0.0
+            if is_probe:
+                entry.probe_in_flight = False
+
+    def record_failure(
+        self, key: tuple[str, str], *, is_probe: bool = False
+    ) -> None:
+        now = self._clock_fn()
+        with self._lock:
+            entry = self._states.get(key)
+            if entry is None:
+                entry = _CircuitState()
+                self._states[key] = entry
+            if is_probe:
+                entry.probe_in_flight = False
+                entry.state = "OPEN"
+                entry.opened_at = now
+                entry.consecutive_failures = max(
+                    entry.consecutive_failures + 1, self._failure_threshold
+                )
+                return
+            if entry.state == "CLOSED":
+                entry.consecutive_failures += 1
+                if entry.consecutive_failures >= self._failure_threshold:
+                    entry.state = "OPEN"
+                    entry.opened_at = now
+            elif entry.state == "HALF_OPEN":
+                entry.state = "OPEN"
+                entry.opened_at = now
+
+    def release_probe(self, key: tuple[str, str]) -> None:
+        """可靠释放 HALF_OPEN 探针占用标记（供 finally 在取消或非可用性异常时调用）。"""
+        with self._lock:
+            entry = self._states.get(key)
+            if entry is not None:
+                entry.probe_in_flight = False
 
 
 class OpenAICompatibleClient:
-    """加固版 OpenAI 兼容客户端（禁重定向、限响应体 ≤ 1MB、有界瞬时消抖重试、主动关句柄、切断异常链）"""
+    """
+    加固版 OpenAI 兼容双轨客户端（同步 httpx.Client + 异步 httpx.AsyncClient）：
+    - 禁 3xx 重定向、流式 1 MiB 限额、拆分超时、Full Jitter 与 Retry-After Fail-Fast；
+    - 递归 TLS 异常零重试、可选线程安全在线熔断器、外部连接池零越权关闭。
+    """
 
     def __init__(
         self,
         config: OpenAIConfig | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        *,
+        sync_client: httpx.Client | None = None,
+        async_client: httpx.AsyncClient | None = None,
+        transport: httpx.BaseTransport | None = None,
+        async_transport: httpx.AsyncBaseTransport | None = None,
+        circuit_breaker: OnlineCircuitBreaker | None = None,
+        asleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        rand_fn: Callable[[float, float], float] = random.uniform,
+        now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         if not callable(sleep_fn):
             raise TypeError("sleep_fn 必须为可调用对象")
+        if not callable(asleep_fn):
+            raise TypeError("asleep_fn 必须为可调用对象")
+        if not callable(rand_fn):
+            raise TypeError("rand_fn 必须为可调用对象")
+        if now_fn is not None and not callable(now_fn):
+            raise TypeError("now_fn 必须为可调用对象或 None")
         self._config = config
         self._sleep_fn = sleep_fn
-        self._opener = urllib.request.build_opener(_NoRedirectHandler())
+        self._asleep_fn = asleep_fn
+        self._rand_fn = rand_fn
+        self._now_fn = now_fn
+        self._sync_client = sync_client
+        self._async_client = async_client
+        self._transport = transport
+        self._async_transport = async_transport
+        self._circuit_breaker = circuit_breaker
 
     @property
     def config(self) -> OpenAIConfig | None:
@@ -789,17 +1077,27 @@ class OpenAICompatibleClient:
             return None
 
     @staticmethod
-    def _compute_backoff_delay(base_delay: float, attempt: int) -> float:
-        return min(MAX_RETRY_DELAY_SECONDS, base_delay * (2**attempt))
+    def _compute_backoff_delay(
+        base_delay: float,
+        attempt: int,
+        *,
+        rand_fn: Callable[[float, float], float] = random.uniform,
+    ) -> float:
+        cap = min(MAX_RETRY_DELAY_SECONDS, base_delay * (2**attempt))
+        if cap <= 0.0:
+            return 0.0
+        sampled = float(rand_fn(0.0, cap))
+        if math.isnan(sampled) or math.isinf(sampled):
+            return cap
+        return max(0.0, min(MAX_RETRY_DELAY_SECONDS, sampled))
 
-    def complete_json_with_usage(
+    def _prepare_request(
         self,
         *,
         system_prompt: str,
         user_prompt: str,
-        timeout_seconds: float | None = None,
-    ) -> LLMCompletion:
-        """执行 JSON 结构化补全（含针对瞬时基础设施故障的有界指数退避重试）并返回 LLMUsage"""
+        timeout_seconds: float | None,
+    ) -> tuple[OpenAIConfig, str, bytes, dict[str, str], httpx.Timeout]:
         cfg = self._resolve_config()
         if not cfg.api_key:
             raise LLMConfigError("missing_api_key")
@@ -809,6 +1107,7 @@ class OpenAICompatibleClient:
             if timeout_seconds is None
             else _validate_timeout_seconds(timeout_seconds)
         )
+        httpx_timeout = _build_httpx_timeout(cfg, effective_timeout)
         endpoint = f"{cfg.base_url.rstrip('/')}/chat/completions"
 
         payload: dict[str, Any] = {
@@ -827,62 +1126,51 @@ class OpenAICompatibleClient:
             "Content-Type": "application/json",
             "Authorization": f"Bearer {cfg.api_key}",
         }
+        return cfg, endpoint, encoded_body, headers, httpx_timeout
 
-        raw_bytes = b""
-        for attempt in range(cfg.max_retries + 1):
-            request = urllib.request.Request(
-                endpoint,
-                data=encoded_body,
-                headers=headers,
-                method="POST",
+    def _decide_http_retry_delay(
+        self,
+        status_code: int,
+        retry_after_header: str | None,
+        *,
+        cfg: OpenAIConfig,
+        attempt: int,
+    ) -> float | None:
+        if status_code not in RETRYABLE_HTTP_STATUS_CODES:
+            return None
+        if status_code in (429, 503):
+            parsed_ra = _parse_retry_after(
+                retry_after_header, now_fn=self._now_fn
             )
-            try:
-                with self._opener.open(request, timeout=effective_timeout) as resp:
-                    raw_bytes = resp.read(MAX_LLM_RESPONSE_BYTES + 1)
-                break
-            except urllib.error.HTTPError as exc:
-                status_code = int(exc.code)
-                try:
-                    exc.close()
-                except OSError:
-                    pass
-                if (
-                    status_code in RETRYABLE_HTTP_STATUS_CODES
-                    and attempt < cfg.max_retries
-                ):
-                    self._sleep_fn(
-                        self._compute_backoff_delay(
-                            cfg.retry_base_delay_seconds, attempt
-                        )
-                    )
-                    continue
-                raise LLMHTTPError(status_code) from None
-            except TimeoutError:
+            if parsed_ra is not None:
+                if parsed_ra > MAX_RETRY_DELAY_SECONDS:
+                    return None
                 if attempt < cfg.max_retries:
-                    self._sleep_fn(
-                        self._compute_backoff_delay(
-                            cfg.retry_base_delay_seconds, attempt
-                        )
-                    )
-                    continue
-                raise TimeoutError from None
-            except urllib.error.URLError as exc:
-                if isinstance(exc.reason, ssl.SSLError):
-                    raise ConnectionError("upstream_tls_error") from None
-                if attempt < cfg.max_retries:
-                    self._sleep_fn(
-                        self._compute_backoff_delay(
-                            cfg.retry_base_delay_seconds, attempt
-                        )
-                    )
-                    continue
-                if isinstance(exc.reason, TimeoutError):
-                    raise TimeoutError from None
-                raise ConnectionError("upstream_network_error") from None
+                    return parsed_ra
+                return None
+        if attempt < cfg.max_retries:
+            return self._compute_backoff_delay(
+                cfg.retry_base_delay_seconds,
+                attempt,
+                rand_fn=self._rand_fn,
+            )
+        return None
 
-        if len(raw_bytes) > MAX_LLM_RESPONSE_BYTES:
+    @staticmethod
+    def _check_content_length_header(resp: httpx.Response) -> None:
+        raw_cl = resp.headers.get("content-length")
+        if raw_cl is None:
+            return
+        try:
+            declared_len = int(raw_cl.strip())
+        except ValueError:
+            return
+        if declared_len > MAX_LLM_RESPONSE_BYTES:
             raise LLMResponseFormatError("response_exceeds_max_bytes")
 
+    def _parse_completion_bytes(self, raw_bytes: bytes) -> LLMCompletion:
+        if len(raw_bytes) > MAX_LLM_RESPONSE_BYTES:
+            raise LLMResponseFormatError("response_exceeds_max_bytes")
         try:
             decoded = raw_bytes.decode("utf-8")
             parsed_resp = json.loads(decoded)
@@ -892,6 +1180,137 @@ class OpenAICompatibleClient:
         content = self.extract_message_content(parsed_resp)
         usage = self.extract_usage(parsed_resp)
         return LLMCompletion(content=content, usage=usage)
+
+    def complete_json_with_usage(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        timeout_seconds: float | None = None,
+    ) -> LLMCompletion:
+        """同步执行 JSON 结构化补全（Full Jitter / Retry-After Fail-Fast / 熔断器 / 1 MiB 流式限额）"""
+        cfg, endpoint, encoded_body, headers, httpx_timeout = self._prepare_request(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            timeout_seconds=timeout_seconds,
+        )
+        circuit_key = _normalize_circuit_key(cfg.base_url, cfg.model)
+        is_probe = False
+        if self._circuit_breaker is not None:
+            is_probe = self._circuit_breaker.acquire(circuit_key)
+
+        outcome_recorded = False
+        try:
+            raw_bytes = b""
+            client_ctx = (
+                nullcontext(self._sync_client)
+                if self._sync_client is not None
+                else httpx.Client(
+                    follow_redirects=False,
+                    transport=self._transport,
+                )
+            )
+            with client_ctx as client:
+                for attempt in range(cfg.max_retries + 1):
+                    retry_delay: float | None = None
+                    try:
+                        with client.stream(
+                            "POST",
+                            endpoint,
+                            content=encoded_body,
+                            headers=headers,
+                            timeout=httpx_timeout,
+                            follow_redirects=False,
+                        ) as resp:
+                            status_code = resp.status_code
+                            if 300 <= status_code < 400:
+                                raise LLMHTTPError(status_code) from None
+                            if status_code >= 400:
+                                retry_delay = self._decide_http_retry_delay(
+                                    status_code,
+                                    resp.headers.get("retry-after"),
+                                    cfg=cfg,
+                                    attempt=attempt,
+                                )
+                                if retry_delay is None:
+                                    raise LLMHTTPError(status_code) from None
+                            else:
+                                self._check_content_length_header(resp)
+                                chunks: list[bytes] = []
+                                total_bytes = 0
+                                for chunk in resp.iter_bytes():
+                                    if not chunk:
+                                        continue
+                                    total_bytes += len(chunk)
+                                    if total_bytes > MAX_LLM_RESPONSE_BYTES:
+                                        raise LLMResponseFormatError(
+                                            "response_exceeds_max_bytes"
+                                        )
+                                    chunks.append(chunk)
+                                raw_bytes = b"".join(chunks)
+                                break
+                    except LLMError:
+                        raise
+                    except httpx.HTTPStatusError as exc:
+                        status_code = exc.response.status_code
+                        retry_delay = self._decide_http_retry_delay(
+                            status_code,
+                            exc.response.headers.get("retry-after"),
+                            cfg=cfg,
+                            attempt=attempt,
+                        )
+                        if retry_delay is None:
+                            raise LLMHTTPError(status_code) from None
+                    except (TimeoutError, httpx.TimeoutException):
+                        if attempt < cfg.max_retries:
+                            retry_delay = self._compute_backoff_delay(
+                                cfg.retry_base_delay_seconds,
+                                attempt,
+                                rand_fn=self._rand_fn,
+                            )
+                        else:
+                            raise TimeoutError from None
+                    except (httpx.HTTPError, OSError) as exc:
+                        if _is_ssl_error(exc):
+                            raise ConnectionError("upstream_tls_error") from None
+                        if attempt < cfg.max_retries:
+                            retry_delay = self._compute_backoff_delay(
+                                cfg.retry_base_delay_seconds,
+                                attempt,
+                                rand_fn=self._rand_fn,
+                            )
+                        else:
+                            raise ConnectionError(
+                                "upstream_network_error"
+                            ) from None
+
+                    if retry_delay is not None:
+                        self._sleep_fn(retry_delay)
+
+            completion = self._parse_completion_bytes(raw_bytes)
+            if self._circuit_breaker is not None:
+                self._circuit_breaker.record_success(
+                    circuit_key, is_probe=is_probe
+                )
+                outcome_recorded = True
+            return completion
+        except Exception as exc:
+            if (
+                self._circuit_breaker is not None
+                and _is_circuit_availability_error(exc)
+            ):
+                self._circuit_breaker.record_failure(
+                    circuit_key, is_probe=is_probe
+                )
+                outcome_recorded = True
+            raise
+        finally:
+            if (
+                self._circuit_breaker is not None
+                and is_probe
+                and not outcome_recorded
+            ):
+                self._circuit_breaker.release_probe(circuit_key)
 
     def complete_json(
         self,
@@ -904,6 +1323,152 @@ class OpenAICompatibleClient:
             system_prompt=system_prompt,
             user_prompt=user_prompt,
             timeout_seconds=timeout_seconds,
+        ).content
+
+    async def acomplete_json_with_usage(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        timeout_seconds: float | None = None,
+    ) -> LLMCompletion:
+        """异步执行 JSON 结构化补全（支持共享 AsyncClient 连接池与即时协程取消）"""
+        cfg, endpoint, encoded_body, headers, httpx_timeout = self._prepare_request(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            timeout_seconds=timeout_seconds,
+        )
+        circuit_key = _normalize_circuit_key(cfg.base_url, cfg.model)
+        is_probe = False
+        if self._circuit_breaker is not None:
+            is_probe = self._circuit_breaker.acquire(circuit_key)
+
+        outcome_recorded = False
+        try:
+            raw_bytes = b""
+            client_ctx = (
+                nullcontext(self._async_client)
+                if self._async_client is not None
+                else httpx.AsyncClient(
+                    follow_redirects=False,
+                    transport=self._async_transport,
+                )
+            )
+            async with client_ctx as client:
+                for attempt in range(cfg.max_retries + 1):
+                    retry_delay: float | None = None
+                    try:
+                        async with client.stream(
+                            "POST",
+                            endpoint,
+                            content=encoded_body,
+                            headers=headers,
+                            timeout=httpx_timeout,
+                            follow_redirects=False,
+                        ) as resp:
+                            status_code = resp.status_code
+                            if 300 <= status_code < 400:
+                                raise LLMHTTPError(status_code) from None
+                            if status_code >= 400:
+                                retry_delay = self._decide_http_retry_delay(
+                                    status_code,
+                                    resp.headers.get("retry-after"),
+                                    cfg=cfg,
+                                    attempt=attempt,
+                                )
+                                if retry_delay is None:
+                                    raise LLMHTTPError(status_code) from None
+                            else:
+                                self._check_content_length_header(resp)
+                                chunks: list[bytes] = []
+                                total_bytes = 0
+                                async for chunk in resp.aiter_bytes():
+                                    if not chunk:
+                                        continue
+                                    total_bytes += len(chunk)
+                                    if total_bytes > MAX_LLM_RESPONSE_BYTES:
+                                        raise LLMResponseFormatError(
+                                            "response_exceeds_max_bytes"
+                                        )
+                                    chunks.append(chunk)
+                                raw_bytes = b"".join(chunks)
+                                break
+                    except LLMError:
+                        raise
+                    except httpx.HTTPStatusError as exc:
+                        status_code = exc.response.status_code
+                        retry_delay = self._decide_http_retry_delay(
+                            status_code,
+                            exc.response.headers.get("retry-after"),
+                            cfg=cfg,
+                            attempt=attempt,
+                        )
+                        if retry_delay is None:
+                            raise LLMHTTPError(status_code) from None
+                    except (TimeoutError, httpx.TimeoutException):
+                        if attempt < cfg.max_retries:
+                            retry_delay = self._compute_backoff_delay(
+                                cfg.retry_base_delay_seconds,
+                                attempt,
+                                rand_fn=self._rand_fn,
+                            )
+                        else:
+                            raise TimeoutError from None
+                    except (httpx.HTTPError, OSError) as exc:
+                        if _is_ssl_error(exc):
+                            raise ConnectionError("upstream_tls_error") from None
+                        if attempt < cfg.max_retries:
+                            retry_delay = self._compute_backoff_delay(
+                                cfg.retry_base_delay_seconds,
+                                attempt,
+                                rand_fn=self._rand_fn,
+                            )
+                        else:
+                            raise ConnectionError(
+                                "upstream_network_error"
+                            ) from None
+
+                    if retry_delay is not None:
+                        await self._asleep_fn(retry_delay)
+
+            completion = self._parse_completion_bytes(raw_bytes)
+            if self._circuit_breaker is not None:
+                self._circuit_breaker.record_success(
+                    circuit_key, is_probe=is_probe
+                )
+                outcome_recorded = True
+            return completion
+        except Exception as exc:
+            if (
+                self._circuit_breaker is not None
+                and _is_circuit_availability_error(exc)
+            ):
+                self._circuit_breaker.record_failure(
+                    circuit_key, is_probe=is_probe
+                )
+                outcome_recorded = True
+            raise
+        finally:
+            if (
+                self._circuit_breaker is not None
+                and is_probe
+                and not outcome_recorded
+            ):
+                self._circuit_breaker.release_probe(circuit_key)
+
+    async def acomplete_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        timeout_seconds: float | None = None,
+    ) -> str:
+        return (
+            await self.acomplete_json_with_usage(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                timeout_seconds=timeout_seconds,
+            )
         ).content
 
 
@@ -948,112 +1513,43 @@ def _find_oversized_claim_field(claim: ExpenseClaim) -> tuple[str, int] | None:
     return None
 
 
-def _check_rule_c_with_usage(
-    claim: ExpenseClaim,
-    *,
-    policy: PolicyDocument | None,
-    llm_client: LLMClient,
-    system_prompt: str | None = None,
-    confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
-    timeout_seconds: float | None = None,
-) -> tuple[tuple[Alert, ...], bool, LLMUsage | None]:
-    """
-    执行单次（无循环重试）Rule C 大模型语义审查并附带可选 LLMUsage。
-    返回: (alerts_tuple, llm_called, llm_usage)
-    """
-    validated_threshold = _validate_confidence_threshold(confidence_threshold)
+def _unpack_llm_completion(completion: Any) -> tuple[Any, LLMUsage | None]:
+    if isinstance(completion, LLMCompletion):
+        return completion.content, completion.usage
+    raw_output = getattr(completion, "content", completion)
+    candidate_usage = getattr(completion, "usage", None)
+    llm_usage = candidate_usage if isinstance(candidate_usage, LLMUsage) else None
+    return raw_output, llm_usage
 
-    if policy is None or not policy.valid_clause_ids:
-        return (
-            (
-                _make_fallback_alert(
-                    claim.claim_id,
-                    "语义审查制度不可用或未解析出有效条款，转人工复核",
-                    "SYSTEM_FALLBACK:POLICY_ERROR",
-                ),
-            ),
-            False,
-            None,
-        )
 
-    oversized = _find_oversized_claim_field(claim)
-    if oversized is not None:
-        field_name, actual_len = oversized
-        return (
-            (
-                _make_fallback_alert(
-                    claim.claim_id,
-                    (
-                        f"报销单字段 {field_name} 长度超限（{actual_len} > "
-                        f"{MAX_CLAIM_FIELD_LENGTH}），防上下文稀释拦截转人工复核"
-                    ),
-                    "SYSTEM_FALLBACK:OVERSIZED_INPUT",
-                ),
-            ),
-            False,
-            None,
-        )
-
-    effective_system_prompt = (
-        system_prompt if system_prompt is not None else build_system_prompt(policy)
-    )
-    user_prompt = build_user_prompt(claim)
-
+def _resolve_rule_c_timeout(
+    llm_client: LLMClient, timeout_seconds: float | None
+) -> float | None:
     explicit_timeout = (
         None if timeout_seconds is None else _validate_timeout_seconds(timeout_seconds)
     )
     if explicit_timeout is not None or isinstance(llm_client, OpenAICompatibleClient):
-        timeout_seconds = explicit_timeout
-    else:
-        client_cfg = getattr(llm_client, "config", None)
-        cfg_timeout = getattr(client_cfg, "timeout_seconds", None)
-        timeout_seconds = (
-            float(cfg_timeout)
-            if isinstance(cfg_timeout, (int, float))
-            and not isinstance(cfg_timeout, bool)
-            and math.isfinite(cfg_timeout)
-            and cfg_timeout > 0
-            else 15.0
-        )
+        return explicit_timeout
+    client_cfg = getattr(llm_client, "config", None)
+    cfg_timeout = getattr(client_cfg, "timeout_seconds", None)
+    return (
+        float(cfg_timeout)
+        if isinstance(cfg_timeout, (int, float))
+        and not isinstance(cfg_timeout, bool)
+        and math.isfinite(cfg_timeout)
+        and cfg_timeout > 0
+        else 15.0
+    )
 
-    llm_usage: LLMUsage | None = None
-    with_usage_fn = getattr(llm_client, "complete_json_with_usage", None)
-    try:
-        if callable(with_usage_fn):
-            completion = with_usage_fn(
-                system_prompt=effective_system_prompt,
-                user_prompt=user_prompt,
-                timeout_seconds=timeout_seconds,
-            )
-            if isinstance(completion, LLMCompletion):
-                raw_output = completion.content
-                llm_usage = completion.usage
-            else:
-                raw_output = getattr(completion, "content", completion)
-                candidate_usage = getattr(completion, "usage", None)
-                llm_usage = (
-                    candidate_usage if isinstance(candidate_usage, LLMUsage) else None
-                )
-        else:
-            raw_output = llm_client.complete_json(
-                system_prompt=effective_system_prompt,
-                user_prompt=user_prompt,
-                timeout_seconds=timeout_seconds,
-            )
-    except Exception as exc:  # noqa: BLE001 (Fail-Safe 兜底任意客户端/Mock 异常防崩溃)
-        safe_error = _sanitize_llm_error(exc)
-        return (
-            (
-                _make_fallback_alert(
-                    claim.claim_id,
-                    f"语义审查服务异常降级转人工复核（{safe_error}）",
-                    "SYSTEM_FALLBACK:LLM_ERROR",
-                ),
-            ),
-            True,
-            None,
-        )
 
+def _evaluate_rule_c_raw_output(
+    claim: ExpenseClaim,
+    *,
+    policy: PolicyDocument,
+    raw_output: Any,
+    llm_usage: LLMUsage | None,
+    validated_threshold: float,
+) -> tuple[tuple[Alert, ...], bool, LLMUsage | None]:
     if not isinstance(raw_output, str) or not raw_output.strip():
         return (
             (
@@ -1159,6 +1655,222 @@ def _check_rule_c_with_usage(
         )
 
     return ((), True, llm_usage)
+
+
+def _check_rule_c_with_usage(
+    claim: ExpenseClaim,
+    *,
+    policy: PolicyDocument | None,
+    llm_client: LLMClient,
+    system_prompt: str | None = None,
+    confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
+    timeout_seconds: float | None = None,
+) -> tuple[tuple[Alert, ...], bool, LLMUsage | None]:
+    """
+    执行单次（无循环重试）Rule C 大模型语义审查并附带可选 LLMUsage。
+    返回: (alerts_tuple, llm_called, llm_usage)
+    """
+    validated_threshold = _validate_confidence_threshold(confidence_threshold)
+
+    if policy is None or not policy.valid_clause_ids:
+        return (
+            (
+                _make_fallback_alert(
+                    claim.claim_id,
+                    "语义审查制度不可用或未解析出有效条款，转人工复核",
+                    "SYSTEM_FALLBACK:POLICY_ERROR",
+                ),
+            ),
+            False,
+            None,
+        )
+
+    oversized = _find_oversized_claim_field(claim)
+    if oversized is not None:
+        field_name, actual_len = oversized
+        return (
+            (
+                _make_fallback_alert(
+                    claim.claim_id,
+                    (
+                        f"报销单字段 {field_name} 长度超限（{actual_len} > "
+                        f"{MAX_CLAIM_FIELD_LENGTH}），防上下文稀释拦截转人工复核"
+                    ),
+                    "SYSTEM_FALLBACK:OVERSIZED_INPUT",
+                ),
+            ),
+            False,
+            None,
+        )
+
+    effective_system_prompt = (
+        system_prompt if system_prompt is not None else build_system_prompt(policy)
+    )
+    user_prompt = build_user_prompt(claim)
+    resolved_timeout = _resolve_rule_c_timeout(llm_client, timeout_seconds)
+
+    llm_usage: LLMUsage | None = None
+    with_usage_fn = getattr(llm_client, "complete_json_with_usage", None)
+    try:
+        if callable(with_usage_fn):
+            completion = with_usage_fn(
+                system_prompt=effective_system_prompt,
+                user_prompt=user_prompt,
+                timeout_seconds=resolved_timeout,
+            )
+            raw_output, llm_usage = _unpack_llm_completion(completion)
+        else:
+            raw_output = llm_client.complete_json(
+                system_prompt=effective_system_prompt,
+                user_prompt=user_prompt,
+                timeout_seconds=resolved_timeout,
+            )
+    except Exception as exc:  # noqa: BLE001 (Fail-Safe 兜底任意客户端/Mock 异常防崩溃)
+        safe_error = _sanitize_llm_error(exc)
+        return (
+            (
+                _make_fallback_alert(
+                    claim.claim_id,
+                    f"语义审查服务异常降级转人工复核（{safe_error}）",
+                    "SYSTEM_FALLBACK:LLM_ERROR",
+                ),
+            ),
+            True,
+            None,
+        )
+
+    return _evaluate_rule_c_raw_output(
+        claim,
+        policy=policy,
+        raw_output=raw_output,
+        llm_usage=llm_usage,
+        validated_threshold=validated_threshold,
+    )
+
+
+async def _acheck_rule_c_with_usage(
+    claim: ExpenseClaim,
+    *,
+    policy: PolicyDocument | None,
+    llm_client: LLMClient,
+    system_prompt: str | None = None,
+    confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
+    timeout_seconds: float | None = None,
+) -> tuple[tuple[Alert, ...], bool, LLMUsage | None]:
+    """
+    异步执行单次 Rule C 语义审查并附带可选 LLMUsage：
+    - 优先探测并 await acomplete_json_with_usage / acomplete_json；
+    - 对仅实现同步接口的旧测试桩或 Mock，回退 anyio.to_thread.run_sync(..., abandon_on_cancel=True)。
+    """
+    validated_threshold = _validate_confidence_threshold(confidence_threshold)
+
+    if policy is None or not policy.valid_clause_ids:
+        return (
+            (
+                _make_fallback_alert(
+                    claim.claim_id,
+                    "语义审查制度不可用或未解析出有效条款，转人工复核",
+                    "SYSTEM_FALLBACK:POLICY_ERROR",
+                ),
+            ),
+            False,
+            None,
+        )
+
+    oversized = _find_oversized_claim_field(claim)
+    if oversized is not None:
+        field_name, actual_len = oversized
+        return (
+            (
+                _make_fallback_alert(
+                    claim.claim_id,
+                    (
+                        f"报销单字段 {field_name} 长度超限（{actual_len} > "
+                        f"{MAX_CLAIM_FIELD_LENGTH}），防上下文稀释拦截转人工复核"
+                    ),
+                    "SYSTEM_FALLBACK:OVERSIZED_INPUT",
+                ),
+            ),
+            False,
+            None,
+        )
+
+    effective_system_prompt = (
+        system_prompt if system_prompt is not None else build_system_prompt(policy)
+    )
+    user_prompt = build_user_prompt(claim)
+    resolved_timeout = _resolve_rule_c_timeout(llm_client, timeout_seconds)
+
+    llm_usage: LLMUsage | None = None
+    async_with_usage_fn: Any = getattr(llm_client, "acomplete_json_with_usage", None)
+    async_json_fn: Any = getattr(llm_client, "acomplete_json", None)
+    sync_with_usage_fn: Any = getattr(llm_client, "complete_json_with_usage", None)
+    try:
+        if callable(async_with_usage_fn):
+            typed_async_with_usage = cast(
+                Callable[..., Awaitable[Any]], async_with_usage_fn
+            )
+            completion = await typed_async_with_usage(
+                system_prompt=effective_system_prompt,
+                user_prompt=user_prompt,
+                timeout_seconds=resolved_timeout,
+            )
+            raw_output, llm_usage = _unpack_llm_completion(completion)
+        elif callable(async_json_fn):
+            typed_async_json = cast(Callable[..., Awaitable[Any]], async_json_fn)
+            raw_output = await typed_async_json(
+                system_prompt=effective_system_prompt,
+                user_prompt=user_prompt,
+                timeout_seconds=resolved_timeout,
+            )
+        elif callable(sync_with_usage_fn):
+
+            def _call_sync_with_usage() -> Any:
+                return sync_with_usage_fn(
+                    system_prompt=effective_system_prompt,
+                    user_prompt=user_prompt,
+                    timeout_seconds=resolved_timeout,
+                )
+
+            completion = await anyio.to_thread.run_sync(
+                _call_sync_with_usage,
+                abandon_on_cancel=True,
+            )
+            raw_output, llm_usage = _unpack_llm_completion(completion)
+        else:
+
+            def _call_sync_json() -> str:
+                return llm_client.complete_json(
+                    system_prompt=effective_system_prompt,
+                    user_prompt=user_prompt,
+                    timeout_seconds=resolved_timeout,
+                )
+
+            raw_output = await anyio.to_thread.run_sync(
+                _call_sync_json,
+                abandon_on_cancel=True,
+            )
+    except Exception as exc:  # noqa: BLE001 (Fail-Safe 兜底任意客户端/Mock 异常防崩溃)
+        safe_error = _sanitize_llm_error(exc)
+        return (
+            (
+                _make_fallback_alert(
+                    claim.claim_id,
+                    f"语义审查服务异常降级转人工复核（{safe_error}）",
+                    "SYSTEM_FALLBACK:LLM_ERROR",
+                ),
+            ),
+            True,
+            None,
+        )
+
+    return _evaluate_rule_c_raw_output(
+        claim,
+        policy=policy,
+        raw_output=raw_output,
+        llm_usage=llm_usage,
+        validated_threshold=validated_threshold,
+    )
 
 
 def check_rule_c(
@@ -1682,6 +2394,296 @@ class AuditAgent:
             cancel_event=cancel_event,
             commit_lock=commit_lock,
             on_ledger_committed=on_ledger_committed,
+        )
+
+    async def aaudit_with_trace(
+        self,
+        raw_claim: ExpenseClaim | dict[str, Any] | Any,
+        historical_claims: list[ExpenseClaim] | None = None,
+        *,
+        step_callback: Callable[[AuditStepEvent], None] | None = None,
+        cancel_event: threading.Event | None = None,
+        commit_lock: threading.Lock | None = None,
+        on_ledger_committed: Callable[[], None] | None = None,
+        on_trace_ready: Callable[[AuditExecutionTrace], None] | None = None,
+    ) -> AuditExecutionTrace:
+        """
+        异步执行完整四步合规预审（Web 真异步入口）：
+        - Step 3 优先真异步调用 LLM（遇同步旧桩自动回退线程池）；
+        - Step 4 落盘与 commit_lock / on_ledger_committed 严格在同步闭包内经
+          anyio.to_thread.run_sync(..., abandon_on_cancel=True) 执行，绝不跨 await 持锁。
+        """
+        t_start = time.perf_counter()
+        steps = 0
+        llm_called = False
+        llm_usage: LLMUsage | None = None
+
+        def _emit_sync(event: AuditStepEvent) -> None:
+            if step_callback is not None:
+                try:
+                    step_callback(event)
+                except AuditCancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 (隔离外部观测回调异常)
+                    logger.warning(
+                        "step_callback failed at %s: %s",
+                        event.step_code,
+                        type(exc).__name__,
+                    )
+
+        async def _aemit(event: AuditStepEvent) -> None:
+            if step_callback is not None:
+                await anyio.to_thread.run_sync(
+                    _emit_sync,
+                    event,
+                    abandon_on_cancel=True,
+                )
+
+        async def _run_step4(
+            final_res: AuditResult,
+            *,
+            steps_executed: int,
+            step_llm_called: bool,
+            employee_id: str | None,
+            step_llm_usage: LLMUsage | None,
+        ) -> AuditExecutionTrace:
+            def _finalize_sync() -> AuditExecutionTrace:
+                trace = self._finalize_step4_with_event(
+                    final_res,
+                    steps_executed=steps_executed,
+                    llm_called=step_llm_called,
+                    employee_id=employee_id,
+                    t_start=t_start,
+                    llm_usage=step_llm_usage,
+                    step_callback=step_callback,
+                    cancel_event=cancel_event,
+                    commit_lock=commit_lock,
+                    on_ledger_committed=on_ledger_committed,
+                )
+                if on_trace_ready is not None:
+                    on_trace_ready(trace)
+                return trace
+
+            return await anyio.to_thread.run_sync(
+                _finalize_sync,
+                abandon_on_cancel=True,
+            )
+
+        # Step 1: Rule 0 入口清洗与契约校验
+        t_step1 = time.perf_counter()
+        steps += 1
+        if isinstance(raw_claim, ExpenseClaim):
+            claim = raw_claim
+        elif not isinstance(raw_claim, dict):
+            rule0_result = audit_raw_claim(
+                raw_claim,
+                historical_claims,
+                limits=self._auto_pass_limits,
+            )
+            step1_ms = round(max(0.0, (time.perf_counter() - t_step1) * 1000.0), 2)
+            await _aemit(
+                AuditStepEvent(
+                    step_index=1,
+                    step_code="RULE_0",
+                    status="ALERT",
+                    latency_ms=step1_ms,
+                    alerts_count=len(rule0_result.alerts),
+                    summary="Rule 0 入口契约拦截，触发零 Token 短路",
+                )
+            )
+            await _aemit(
+                AuditStepEvent(
+                    step_index=2,
+                    step_code="DETERMINISTIC_RULES",
+                    status="SHORT_CIRCUITED",
+                    latency_ms=0.0,
+                    alerts_count=0,
+                    llm_called=False,
+                    summary="命中 Rule 0 脏数据拦截，短路跳过确定性规则",
+                )
+            )
+            await _aemit(
+                AuditStepEvent(
+                    step_index=3,
+                    step_code="RULE_C_LLM",
+                    status="SHORT_CIRCUITED",
+                    latency_ms=0.0,
+                    alerts_count=0,
+                    llm_called=False,
+                    summary="命中 Rule 0 脏数据拦截，零 Token 短路跳过语义审查",
+                )
+            )
+            steps += 1
+            return await _run_step4(
+                rule0_result,
+                steps_executed=steps,
+                step_llm_called=False,
+                employee_id=None,
+                step_llm_usage=None,
+            )
+        else:
+            try:
+                claim = ExpenseClaim.model_validate(raw_claim)
+            except (ValidationError, ValueError, TypeError, ArithmeticError):
+                rule0_result = audit_raw_claim(
+                    raw_claim,
+                    historical_claims,
+                    limits=self._auto_pass_limits,
+                )
+                step1_ms = round(
+                    max(0.0, (time.perf_counter() - t_step1) * 1000.0), 2
+                )
+                await _aemit(
+                    AuditStepEvent(
+                        step_index=1,
+                        step_code="RULE_0",
+                        status="ALERT",
+                        latency_ms=step1_ms,
+                        alerts_count=len(rule0_result.alerts),
+                        summary="Rule 0 入口契约拦截，触发零 Token 短路",
+                    )
+                )
+                await _aemit(
+                    AuditStepEvent(
+                        step_index=2,
+                        step_code="DETERMINISTIC_RULES",
+                        status="SHORT_CIRCUITED",
+                        latency_ms=0.0,
+                        alerts_count=0,
+                        llm_called=False,
+                        summary="命中 Rule 0 脏数据拦截，短路跳过确定性规则",
+                    )
+                )
+                await _aemit(
+                    AuditStepEvent(
+                        step_index=3,
+                        step_code="RULE_C_LLM",
+                        status="SHORT_CIRCUITED",
+                        latency_ms=0.0,
+                        alerts_count=0,
+                        llm_called=False,
+                        summary="命中 Rule 0 脏数据拦截，零 Token 短路跳过语义审查",
+                    )
+                )
+                steps += 1
+                return await _run_step4(
+                    rule0_result,
+                    steps_executed=steps,
+                    step_llm_called=False,
+                    employee_id=_extract_safe_employee_id(raw_claim),
+                    step_llm_usage=None,
+                )
+
+        step1_ms = round(max(0.0, (time.perf_counter() - t_step1) * 1000.0), 2)
+        await _aemit(
+            AuditStepEvent(
+                step_index=1,
+                step_code="RULE_0",
+                status="PASSED",
+                latency_ms=step1_ms,
+                alerts_count=0,
+                summary="入口契约清洗通过",
+            )
+        )
+
+        # Step 2: 确定性规则审查（Rule A + Rule B + 风险分级上限，全部委托 rules.py）
+        t_step2 = time.perf_counter()
+        steps += 1
+        det_result = audit_claim(
+            claim,
+            historical_claims,
+            limits=self._auto_pass_limits,
+        )
+        all_alerts: list[Alert] = list(det_result.alerts)
+        step2_ms = round(max(0.0, (time.perf_counter() - t_step2) * 1000.0), 2)
+        await _aemit(
+            AuditStepEvent(
+                step_index=2,
+                step_code="DETERMINISTIC_RULES",
+                status="ALERT" if det_result.alerts else "PASSED",
+                latency_ms=step2_ms,
+                alerts_count=len(det_result.alerts),
+                summary=(
+                    f"命中确定性规则告警（{len(det_result.alerts)} 条）"
+                    if det_result.alerts
+                    else "Rule A/B 与分级上限未触发"
+                ),
+            )
+        )
+
+        # 检查点 1：进入 Step 3 前拦截已断连/已取消请求，绝不触发 LLM 调用
+        if cancel_event is not None and cancel_event.is_set():
+            raise AuditCancelledError("audit cancelled before RULE_C_LLM")
+
+        # Step 3: Rule C 大模型语义审查（真异步优先，兼容旧同步桩）
+        if self._skip_llm_on_deterministic_alert and all_alerts:
+            await _aemit(
+                AuditStepEvent(
+                    step_index=3,
+                    step_code="RULE_C_LLM",
+                    status="SHORT_CIRCUITED",
+                    latency_ms=0.0,
+                    alerts_count=0,
+                    llm_called=False,
+                    summary="已命中确定性告警，短路跳过大模型语义审查",
+                )
+            )
+        else:
+            steps += 1
+            await _aemit(
+                AuditStepEvent(
+                    step_index=3,
+                    step_code="RULE_C_LLM",
+                    status="RUNNING",
+                    summary="正在执行 Rule C 语义防注入审查...",
+                )
+            )
+            t_step3 = time.perf_counter()
+            rule_c_alerts, llm_called, llm_usage = await _acheck_rule_c_with_usage(
+                claim,
+                policy=self._policy,
+                llm_client=self._llm_client,
+                system_prompt=self._system_prompt,
+                confidence_threshold=self._confidence_threshold,
+                timeout_seconds=self._timeout_seconds,
+            )
+            step3_ms = round(max(0.0, (time.perf_counter() - t_step3) * 1000.0), 2)
+            all_alerts.extend(rule_c_alerts)
+            if rule_c_alerts:
+                refs = ", ".join(alert.policy_ref for alert in rule_c_alerts)
+                step3_summary = f"命中 {refs}"
+                step3_status: AuditStepStatus = "ALERT"
+            else:
+                step3_summary = "Rule C 语义审查通过"
+                step3_status = "PASSED"
+            await _aemit(
+                AuditStepEvent(
+                    step_index=3,
+                    step_code="RULE_C_LLM",
+                    status=step3_status,
+                    latency_ms=step3_ms,
+                    alerts_count=len(rule_c_alerts),
+                    llm_called=llm_called,
+                    summary=step3_summary,
+                )
+            )
+
+        # Step 4: 检查点 2 + 终态收敛与 JSONL 审计留痕（在同步线程闭包内持锁落盘）
+        steps += 1
+        status: Literal["AUTO_PASS", "NEEDS_HUMAN_REVIEW"] = (
+            "AUTO_PASS" if not all_alerts else "NEEDS_HUMAN_REVIEW"
+        )
+        final_result = AuditResult(
+            status=status,
+            alerts=tuple(all_alerts),
+            claim_id=claim.claim_id,
+        )
+        return await _run_step4(
+            final_result,
+            steps_executed=steps,
+            step_llm_called=llm_called,
+            employee_id=claim.employee_id,
+            step_llm_usage=llm_usage,
         )
 
     def audit(

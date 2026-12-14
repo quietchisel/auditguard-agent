@@ -12,16 +12,21 @@ AuditGuard 智能体编排与 Rule C 语义审查单元测试（全程零外部�
 
 from __future__ import annotations
 
+import asyncio
 import email.message
 import http.server
 import io
 import json
+import ssl
 import threading
 import urllib.error
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
+import anyio
+import httpx
 import pytest
 from pydantic import ValidationError
 
@@ -30,15 +35,21 @@ from auditguard.agent import (
     MAX_AUDIT_STEPS,
     MAX_CLAIM_FIELD_LENGTH,
     MAX_LLM_RESPONSE_BYTES,
+    MAX_RETRY_DELAY_SECONDS,
     AuditAgent,
+    LLMCircuitOpenError,
     LLMClient,
     LLMCompletion,
     LLMConfigError,
     LLMHTTPError,
     LLMResponseFormatError,
+    OnlineCircuitBreaker,
     OpenAICompatibleClient,
     OpenAIConfig,
     PolicyDocument,
+    _is_ssl_error,
+    _parse_retry_after,
+    _sanitize_llm_error,
     build_system_prompt,
     build_user_prompt,
     check_rule_c,
@@ -407,19 +418,6 @@ class TestHardenedOpenAIClient:
     ) -> None:
         captured_bodies: list[dict[str, Any]] = []
 
-        class _FakeHTTPResponse:
-            def __init__(self, raw: bytes) -> None:
-                self._stream = io.BytesIO(raw)
-
-            def read(self, amt: int | None = None) -> bytes:
-                return self._stream.read(amt)
-
-            def __enter__(self) -> Self:
-                return self
-
-            def __exit__(self, *args: object) -> None:
-                return None
-
         valid_body = json.dumps(
             {
                 "choices": [
@@ -432,29 +430,38 @@ class TestHardenedOpenAIClient:
             }
         ).encode("utf-8")
 
+        def _json_handler(request: httpx.Request) -> httpx.Response:
+            captured_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, content=valid_body)
+
         client_json = OpenAICompatibleClient(
-            OpenAIConfig(api_key="sk-test", use_json_mode=True)
-        )
-        client_json._opener.open = lambda req, timeout=15.0: (  # type: ignore[method-assign]
-            captured_bodies.append(json.loads(req.data.decode("utf-8")))
-            or _FakeHTTPResponse(valid_body)
+            OpenAIConfig(api_key="sk-test", use_json_mode=True),
+            transport=httpx.MockTransport(_json_handler),
         )
         out = client_json.complete_json(system_prompt="JSON", user_prompt="JSON")
         assert '"is_compliant": true' in out
         assert captured_bodies[0]["response_format"] == {"type": "json_object"}
 
         # 超过 1MB 响应体硬上限必须直接阻断
-        oversized_client = OpenAICompatibleClient(OpenAIConfig(api_key="sk-test"))
-        oversized_client._opener.open = lambda req, timeout=15.0: _FakeHTTPResponse(  # type: ignore[method-assign]
-            b"x" * (MAX_LLM_RESPONSE_BYTES + 10)
+        oversized_client = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test"),
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200, content=b"x" * (MAX_LLM_RESPONSE_BYTES + 10)
+                )
+            ),
         )
         with pytest.raises(LLMResponseFormatError, match="response_exceeds_max_bytes"):
             oversized_client.complete_json(system_prompt="JSON", user_prompt="JSON")
 
         # 非法响应 JSON 切断异常链 (__cause__ is None)，防止上层回溯打印原始报文
-        corrupt_client = OpenAICompatibleClient(OpenAIConfig(api_key="sk-test"))
-        corrupt_client._opener.open = lambda req, timeout=15.0: _FakeHTTPResponse(  # type: ignore[method-assign]
-            b"<<<corrupted-body-with-secret>>>"
+        corrupt_client = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test"),
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200, content=b"<<<corrupted-body-with-secret>>>"
+                )
+            ),
         )
         with pytest.raises(LLMResponseFormatError) as bad_json_exc:
             corrupt_client.complete_json(system_prompt="JSON", user_prompt="JSON")
@@ -1003,19 +1010,6 @@ class TestObservabilityUsageAndAuditWithTrace:
     def test_complete_json_with_usage_degrades_smoothly_when_usage_missing_or_corrupt(
         self, corrupt_usage_payload: dict[str, Any]
     ) -> None:
-        class _FakeHTTPResponse:
-            def __init__(self, raw: bytes) -> None:
-                self._stream = io.BytesIO(raw)
-
-            def read(self, amt: int | None = None) -> bytes:
-                return self._stream.read(amt)
-
-            def __enter__(self) -> Self:
-                return self
-
-            def __exit__(self, *args: object) -> None:
-                return None
-
         full_body = {
             "choices": [
                 {
@@ -1026,9 +1020,12 @@ class TestObservabilityUsageAndAuditWithTrace:
             ],
             **corrupt_usage_payload,
         }
-        client = OpenAICompatibleClient(OpenAIConfig(api_key="sk-test"))
-        client._opener.open = lambda req, timeout=15.0: _FakeHTTPResponse(  # type: ignore[method-assign]
-            json.dumps(full_body).encode("utf-8")
+        encoded = json.dumps(full_body).encode("utf-8")
+        client = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test"),
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, content=encoded)
+            ),
         )
 
         comp = client.complete_json_with_usage(
@@ -1154,23 +1151,12 @@ class TestBoundedExponentialBackoffRetry:
         sleeps: list[float] = []
         calls = 0
 
-        class _TrackableErrorBody(io.BytesIO):
+        class _TrackableErrorStream(httpx.SyncByteStream):
+            def __iter__(self):
+                yield b"upstream busy"
+
             def close(self) -> None:
                 closed_flags.append(True)
-                super().close()
-
-        class _FakeOKResponse:
-            def __init__(self, raw: bytes) -> None:
-                self._stream = io.BytesIO(raw)
-
-            def read(self, amt: int | None = None) -> bytes:
-                return self._stream.read(amt)
-
-            def __enter__(self) -> Self:
-                return self
-
-            def __exit__(self, *args: object) -> None:
-                return None
 
         ok_body = json.dumps(
             {
@@ -1185,27 +1171,27 @@ class TestBoundedExponentialBackoffRetry:
             }
         ).encode("utf-8")
 
-        def _fake_open(req: Any, timeout: float = 15.0) -> Any:
+        def _handler(_req: httpx.Request) -> httpx.Response:
             nonlocal calls
-            _ = (req, timeout)
             calls += 1
             if calls == 1:
-                raise urllib.error.HTTPError(
-                    url="https://api.openai.com/v1/chat/completions",
-                    code=transient_code,
-                    msg="Transient Error",
-                    hdrs=email.message.Message(),
-                    fp=_TrackableErrorBody(b"upstream busy"),
+                return httpx.Response(
+                    transient_code,
+                    stream=_TrackableErrorStream(),
                 )
-            return _FakeOKResponse(ok_body)
+            return httpx.Response(200, content=ok_body)
 
         cfg = OpenAIConfig(
             api_key="sk-test",
             max_retries=2,
             retry_base_delay_seconds=0.5,
         )
-        client = OpenAICompatibleClient(cfg, sleep_fn=sleeps.append)
-        client._opener.open = _fake_open  # type: ignore[method-assign]
+        client = OpenAICompatibleClient(
+            cfg,
+            sleep_fn=sleeps.append,
+            transport=httpx.MockTransport(_handler),
+            rand_fn=lambda _lo, hi: hi,
+        )
 
         comp = client.complete_json_with_usage(
             system_prompt="JSON", user_prompt="JSON"
@@ -1222,29 +1208,18 @@ class TestBoundedExponentialBackoffRetry:
     ) -> None:
         sleeps: list[float] = []
         calls = 0
+        ok_bytes = b'{"choices":[{"message":{"content":"{\\"is_compliant\\":true,\\"confidence\\":0.95,\\"violations\\":[]}"}}]}'
 
-        class _FakeOKResponse:
-            def read(self, amt: int | None = None) -> bytes:
-                _ = amt
-                return b'{"choices":[{"message":{"content":"{\\"is_compliant\\":true,\\"confidence\\":0.95,\\"violations\\":[]}"}}]}'
-
-            def __enter__(self) -> Self:
-                return self
-
-            def __exit__(self, *args: object) -> None:
-                return None
-
-        def _fake_open(req: Any, timeout: float = 15.0) -> Any:
+        def _handler(req: httpx.Request) -> httpx.Response:
             nonlocal calls
-            _ = (req, timeout)
             calls += 1
             if calls == 1:
-                raise TimeoutError("socket read timed out")
+                raise httpx.ReadTimeout("socket read timed out", request=req)
             if calls == 2:
-                raise urllib.error.URLError(ConnectionResetError("peer reset"))
+                raise httpx.ConnectError("peer reset", request=req)
             if calls == 3:
-                raise urllib.error.URLError(TimeoutError("connect timed out"))
-            return _FakeOKResponse()
+                raise httpx.ConnectTimeout("connect timed out", request=req)
+            return httpx.Response(200, content=ok_bytes)
 
         # base_delay=2.0 -> 2.0 * 2^0 = 2.0, 2.0 * 2^1 = 4.0, min(5.0, 2.0 * 2^2) = 5.0 (封顶 5 秒)
         cfg = OpenAIConfig(
@@ -1252,8 +1227,12 @@ class TestBoundedExponentialBackoffRetry:
             max_retries=3,
             retry_base_delay_seconds=2.0,
         )
-        client = OpenAICompatibleClient(cfg, sleep_fn=sleeps.append)
-        client._opener.open = _fake_open  # type: ignore[method-assign]
+        client = OpenAICompatibleClient(
+            cfg,
+            sleep_fn=sleeps.append,
+            transport=httpx.MockTransport(_handler),
+            rand_fn=lambda _lo, hi: hi,
+        )
 
         out = client.complete_json(system_prompt="JSON", user_prompt="JSON")
         assert '"is_compliant":true' in out
@@ -1267,23 +1246,21 @@ class TestBoundedExponentialBackoffRetry:
         sleeps: list[float] = []
         calls = 0
 
-        def _fake_open(req: Any, timeout: float = 15.0) -> Any:
+        def _handler(_req: httpx.Request) -> httpx.Response:
             nonlocal calls
-            _ = (req, timeout)
             calls += 1
-            raise urllib.error.HTTPError(
-                url="https://api.openai.com/v1/chat/completions",
-                code=non_retryable_code,
-                msg="Non-Retryable",
-                hdrs=email.message.Message(),
-                fp=io.BytesIO(b""),
+            headers = (
+                {"Location": "https://evil.example.com/steal"}
+                if 300 <= non_retryable_code < 400
+                else {}
             )
+            return httpx.Response(non_retryable_code, headers=headers)
 
         client = OpenAICompatibleClient(
             OpenAIConfig(api_key="sk-test", max_retries=3),
             sleep_fn=sleeps.append,
+            transport=httpx.MockTransport(_handler),
         )
-        client._opener.open = _fake_open  # type: ignore[method-assign]
 
         with pytest.raises(LLMHTTPError) as exc_info:
             client.complete_json(system_prompt="JSON", user_prompt="JSON")
@@ -1294,19 +1271,6 @@ class TestBoundedExponentialBackoffRetry:
     def test_oversized_malformed_json_and_duplicate_keys_never_retry(
         self, tmp_path: Path
     ) -> None:
-        class _StaticBodyResponse:
-            def __init__(self, raw: bytes) -> None:
-                self._stream = io.BytesIO(raw)
-
-            def read(self, amt: int | None = None) -> bytes:
-                return self._stream.read(amt)
-
-            def __enter__(self) -> Self:
-                return self
-
-            def __exit__(self, *args: object) -> None:
-                return None
-
         for bad_raw in (
             b"x" * (MAX_LLM_RESPONSE_BYTES + 5),
             b"{broken-http-json",
@@ -1314,19 +1278,18 @@ class TestBoundedExponentialBackoffRetry:
             sleeps: list[float] = []
             calls = 0
 
-            def _open_bad(
-                req: Any, timeout: float = 15.0, payload: bytes = bad_raw
-            ) -> Any:
+            def _handler_bad(
+                _req: httpx.Request, payload: bytes = bad_raw
+            ) -> httpx.Response:
                 nonlocal calls
-                _ = (req, timeout)
                 calls += 1
-                return _StaticBodyResponse(payload)
+                return httpx.Response(200, content=payload)
 
             client = OpenAICompatibleClient(
                 OpenAIConfig(api_key="sk-test", max_retries=3),
                 sleep_fn=sleeps.append,
+                transport=httpx.MockTransport(_handler_bad),
             )
-            client._opener.open = _open_bad  # type: ignore[method-assign]
             with pytest.raises(LLMResponseFormatError):
                 client.complete_json(system_prompt="JSON", user_prompt="JSON")
             assert calls == 1
@@ -1347,17 +1310,16 @@ class TestBoundedExponentialBackoffRetry:
             }
         ).encode("utf-8")
 
-        def _open_dup(req: Any, timeout: float = 15.0) -> Any:
+        def _handler_dup(_req: httpx.Request) -> httpx.Response:
             nonlocal dup_calls
-            _ = (req, timeout)
             dup_calls += 1
-            return _StaticBodyResponse(dup_body)
+            return httpx.Response(200, content=dup_body)
 
         dup_client = OpenAICompatibleClient(
             OpenAIConfig(api_key="sk-test", max_retries=3),
             sleep_fn=dup_sleeps.append,
+            transport=httpx.MockTransport(_handler_dup),
         )
-        dup_client._opener.open = _open_dup  # type: ignore[method-assign]
         agent = AuditAgent(
             llm_client=dup_client,
             audit_logger=AuditLogger(tmp_path / "dup_noretry.jsonl"),
@@ -1374,11 +1336,10 @@ class TestBoundedExponentialBackoffRetry:
         sleeps: list[float] = []
         calls = 0
 
-        def _always_timeout(req: Any, timeout: float = 15.0) -> Any:
+        def _always_timeout(req: httpx.Request) -> httpx.Response:
             nonlocal calls
-            _ = (req, timeout)
             calls += 1
-            raise TimeoutError("persistent timeout")
+            raise httpx.ReadTimeout("persistent timeout", request=req)
 
         client = OpenAICompatibleClient(
             OpenAIConfig(
@@ -1387,8 +1348,9 @@ class TestBoundedExponentialBackoffRetry:
                 retry_base_delay_seconds=0.5,
             ),
             sleep_fn=sleeps.append,
+            transport=httpx.MockTransport(_always_timeout),
+            rand_fn=lambda _lo, hi: hi,
         )
-        client._opener.open = _always_timeout  # type: ignore[method-assign]
         agent = AuditAgent(
             llm_client=client,
             audit_logger=AuditLogger(tmp_path / "exhausted.jsonl"),
@@ -1408,27 +1370,15 @@ class TestBoundedExponentialBackoffRetry:
 # ══════════════════════════════════════════════════
 
 
-class _FakeHTTPResp:
-    def __init__(self, body: bytes) -> None:
-        self._body = body
-
-    def read(self, n: int = -1) -> bytes:
-        return self._body
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        return None
-
-
-class _FakeOpener:
+class _RecordingTransport:
     def __init__(self, behaviors: list[Any]) -> None:
         self.behaviors = list(behaviors)
-        self.timeouts: list[Any] = []
+        self.timeouts: list[dict[str, float | None]] = []
+        self.transport = httpx.MockTransport(self._handle)
 
-    def open(self, request: Any, timeout: Any = None) -> Any:
-        self.timeouts.append(timeout)
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        timeout_ext = request.extensions.get("timeout", {})
+        self.timeouts.append(dict(timeout_ext))
         item = self.behaviors.pop(0) if len(self.behaviors) > 1 else self.behaviors[0]
         if isinstance(item, BaseException):
             raise item
@@ -1444,12 +1394,14 @@ def _ok_body() -> bytes:
     ).encode()
 
 
-def _client_with(opener: _FakeOpener, **cfg_kw: Any) -> OpenAICompatibleClient:
-    client = OpenAICompatibleClient(
-        OpenAIConfig(api_key="sk-x", **cfg_kw), sleep_fn=lambda _s: None
+def _client_with(
+    recorder: _RecordingTransport, **cfg_kw: Any
+) -> OpenAICompatibleClient:
+    return OpenAICompatibleClient(
+        OpenAIConfig(api_key="sk-x", **cfg_kw),
+        sleep_fn=lambda _s: None,
+        transport=recorder.transport,
     )
-    client._opener = opener  # type: ignore[assignment]
-    return client
 
 
 class TestCriticPatchTimeoutPrecedenceAndValidation:
@@ -1459,26 +1411,27 @@ class TestCriticPatchTimeoutPrecedenceAndValidation:
         monkeypatch.setenv("AUDITGUARD_LLM_API_KEY", "sk-x")
         monkeypatch.setenv("AUDITGUARD_LLM_TIMEOUT", "60")
         cfg = OpenAIConfig.from_env()
-        opener = _FakeOpener([_FakeHTTPResp(_ok_body())])
-        client = OpenAICompatibleClient(cfg)
-        client._opener = opener  # type: ignore[assignment]
+        recorder = _RecordingTransport([httpx.Response(200, content=_ok_body())])
+        client = OpenAICompatibleClient(cfg, transport=recorder.transport)
 
         client.complete_json(system_prompt="s", user_prompt="u")
-        assert opener.timeouts == [60.0]
+        assert recorder.timeouts[0]["read"] == 60.0
+        assert recorder.timeouts[0]["connect"] == 5.0
 
         client.complete_json(system_prompt="s", user_prompt="u", timeout_seconds=7)
-        assert opener.timeouts[-1] == 7.0
+        assert recorder.timeouts[-1]["read"] == 7.0
+        assert recorder.timeouts[-1]["connect"] == 5.0
 
     def test_agent_with_real_client_uses_config_timeout(self, tmp_path: Path) -> None:
-        opener = _FakeOpener([_FakeHTTPResp(_ok_body())])
-        client = _client_with(opener, timeout_seconds=45.0)
+        recorder = _RecordingTransport([httpx.Response(200, content=_ok_body())])
+        client = _client_with(recorder, timeout_seconds=45.0)
         agent = AuditAgent(
             llm_client=client,
             policy=PolicyDocument.from_file(DEFAULT_POLICY_PATH),
             audit_logger=AuditLogger(tmp_path / "a.jsonl"),
         )
         agent.audit(make_valid_raw_claim())
-        assert opener.timeouts == [45.0]
+        assert [t["read"] for t in recorder.timeouts] == [45.0]
 
     @pytest.mark.parametrize("bad", [float("inf"), float("nan"), 0, -3.0, True, "5"])
     def test_invalid_timeout_rejected_everywhere(self, bad: Any, tmp_path: Path) -> None:
@@ -1495,7 +1448,9 @@ class TestCriticPatchTimeoutPrecedenceAndValidation:
             check_rule_c(
                 claim, policy=policy, llm_client=MockLLMClient(), timeout_seconds=bad
             )
-        client = _client_with(_FakeOpener([_FakeHTTPResp(_ok_body())]))
+        client = _client_with(
+            _RecordingTransport([httpx.Response(200, content=_ok_body())])
+        )
         with pytest.raises(LLMConfigError):
             client.complete_json(system_prompt="s", user_prompt="u", timeout_seconds=bad)
         with pytest.raises(LLMConfigError):
@@ -1629,22 +1584,21 @@ class TestCriticPatchConfigHardening:
 
 class TestCriticPatchTLSZeroRetry:
     def test_ssl_error_raises_immediately_without_retry(self) -> None:
-        import ssl
-
-        opener = _FakeOpener(
-            [urllib.error.URLError(ssl.SSLCertVerificationError("bad cert"))]
-        )
-        client = _client_with(opener, max_retries=2)
+        ssl_exc = ssl.SSLCertVerificationError("bad cert")
+        connect_err = httpx.ConnectError("tls failed")
+        connect_err.__cause__ = ssl_exc
+        recorder = _RecordingTransport([connect_err])
+        client = _client_with(recorder, max_retries=2)
         with pytest.raises(ConnectionError, match="upstream_tls_error"):
             client.complete_json(system_prompt="s", user_prompt="u")
-        assert len(opener.timeouts) == 1
+        assert len(recorder.timeouts) == 1
 
     def test_non_tls_url_error_still_retries(self) -> None:
-        opener = _FakeOpener([urllib.error.URLError(OSError("reset"))])
-        client = _client_with(opener, max_retries=2)
+        recorder = _RecordingTransport([httpx.ConnectError("reset")])
+        client = _client_with(recorder, max_retries=2)
         with pytest.raises(ConnectionError, match="upstream_network_error"):
             client.complete_json(system_prompt="s", user_prompt="u")
-        assert len(opener.timeouts) == 3
+        assert len(recorder.timeouts) == 3
 
 
 class TestP28PromptEscapingAndPayloadCap:
@@ -1725,3 +1679,633 @@ class TestP28PromptEscapingAndPayloadCap:
         assert isinstance(parsed["nights"], str)
         assert parsed["nights"].endswith("...[TRUNCATED]")
 
+
+
+# ══════════════════════════════════════════════════
+# PR #15 Wave A：httpx 双轨传输、拆分超时、Full Jitter、Retry-After、在线熔断器与异步取消
+# ══════════════════════════════════════════════════
+
+
+class TestPR15HttpxResilienceBoundaries:
+    """等价类 1：合法边界（恰 1 MiB 放行、connect 超时钳制、Retry-After 精准等待、Full Jitter 区间）。"""
+
+    def test_exact_1mib_response_allowed_sync_and_async(self) -> None:
+        prefix = b'{"choices":[{"message":{"content":"{\\"is_compliant\\":true,\\"confidence\\":0.95,\\"violations\\":[]}"},"padding":"'
+        suffix = b'"}]}'
+        pad_len = MAX_LLM_RESPONSE_BYTES - len(prefix) - len(suffix)
+        assert pad_len > 0
+        exact_payload = prefix + (b"a" * pad_len) + suffix
+        assert len(exact_payload) == MAX_LLM_RESPONSE_BYTES
+
+        sync_client = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test"),
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, content=exact_payload)
+            ),
+        )
+        out_sync = sync_client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert '"is_compliant":true' in out_sync
+
+        async def _run_async() -> str:
+            async_client = OpenAICompatibleClient(
+                OpenAIConfig(api_key="sk-test"),
+                async_transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(200, content=exact_payload)
+                ),
+            )
+            return await async_client.acomplete_json(
+                system_prompt="JSON", user_prompt="JSON"
+            )
+
+        out_async = asyncio.run(_run_async())
+        assert '"is_compliant":true' in out_async
+
+    def test_connect_timeout_clamped_by_smaller_read_timeout_and_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("AUDITGUARD_LLM_API_KEY", "sk-test")
+        monkeypatch.setenv("AUDITGUARD_LLM_CONNECT_TIMEOUT", "6.0")
+        monkeypatch.setenv("AUDITGUARD_LLM_TIMEOUT", "2.0")
+        cfg = OpenAIConfig.from_env()
+        assert cfg.connect_timeout_seconds == 6.0
+        assert cfg.timeout_seconds == 2.0
+
+        recorder = _RecordingTransport([httpx.Response(200, content=_ok_body())])
+        client = OpenAICompatibleClient(cfg, transport=recorder.transport)
+        client.complete_json(system_prompt="JSON", user_prompt="JSON")
+
+        t = recorder.timeouts[0]
+        assert t["connect"] == 2.0
+        assert t["pool"] == 2.0
+        assert t["read"] == 2.0
+        assert t["write"] == 2.0
+
+        monkeypatch.setenv("AUDITGUARD_LLM_CONNECT_TIMEOUT", "not-a-number")
+        with pytest.raises(LLMConfigError, match="invalid_connect_timeout_env"):
+            OpenAIConfig.from_env()
+
+        for bad in (0, -1.0, float("nan"), float("inf"), True):
+            with pytest.raises(LLMConfigError):
+                OpenAIConfig(api_key="sk-test", connect_timeout_seconds=bad)  # type: ignore[arg-type]
+
+    def test_retry_after_seconds_and_http_date_precise_wait(self) -> None:
+        fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+        future_date = (fixed_now + timedelta(seconds=3)).strftime(
+            "%a, %d %b %Y %H:%M:%S GMT"
+        )
+        past_date = (fixed_now - timedelta(seconds=10)).strftime(
+            "%a, %d %b %Y %H:%M:%S GMT"
+        )
+
+        assert _parse_retry_after("1.5", now_fn=lambda: fixed_now) == 1.5
+        assert _parse_retry_after("0", now_fn=lambda: fixed_now) == 0.0
+        assert _parse_retry_after(future_date, now_fn=lambda: fixed_now) == 3.0
+        assert _parse_retry_after(past_date, now_fn=lambda: fixed_now) == 0.0
+        # 无时区按 UTC 处理
+        naive_date = "Mon, 01 Jun 2026 12:00:02 -0000"
+        assert _parse_retry_after(naive_date, now_fn=lambda: fixed_now) == 2.0
+
+        sleeps: list[float] = []
+        calls = 0
+
+        def _handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return httpx.Response(429, headers={"Retry-After": "1.25"})
+            if calls == 2:
+                return httpx.Response(503, headers={"Retry-After": future_date})
+            return httpx.Response(200, content=_ok_body())
+
+        client = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test", max_retries=3),
+            sleep_fn=sleeps.append,
+            transport=httpx.MockTransport(_handler),
+            now_fn=lambda: fixed_now,
+        )
+        out = client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert '"is_compliant": true' in out
+        assert sleeps == [1.25, 3.0]
+
+    def test_full_jitter_samples_within_zero_to_cap(self) -> None:
+        observed_ranges: list[tuple[float, float]] = []
+        sleeps: list[float] = []
+        calls = 0
+
+        def _fake_rand(lo: float, hi: float) -> float:
+            observed_ranges.append((lo, hi))
+            return (lo + hi) * 0.5
+
+        def _handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if calls <= 3:
+                return httpx.Response(502)
+            return httpx.Response(200, content=_ok_body())
+
+        client = OpenAICompatibleClient(
+            OpenAIConfig(
+                api_key="sk-test",
+                max_retries=3,
+                retry_base_delay_seconds=2.0,
+            ),
+            sleep_fn=sleeps.append,
+            transport=httpx.MockTransport(_handler),
+            rand_fn=_fake_rand,
+        )
+        client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert observed_ranges == [(0.0, 2.0), (0.0, 4.0), (0.0, MAX_RETRY_DELAY_SECONDS)]
+        assert sleeps == [1.0, 2.0, 2.5]
+
+
+class TestPR15OversizedMalformedAndFailFast:
+    """等价类 2：越界畸形（Content-Length 预检拒收、无 Content-Length 流式截断、畸形 Retry-After 回退、超上限 Fail-Fast）。"""
+
+    def test_content_length_precheck_rejects_before_reading_stream(self) -> None:
+        iterated = False
+
+        class _BoomStream(httpx.SyncByteStream):
+            def __iter__(self):
+                nonlocal iterated
+                iterated = True
+                yield b"should-not-be-read"
+
+        client = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test"),
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200,
+                    headers={"Content-Length": str(MAX_LLM_RESPONSE_BYTES + 1)},
+                    stream=_BoomStream(),
+                )
+            ),
+        )
+        with pytest.raises(LLMResponseFormatError, match="response_exceeds_max_bytes"):
+            client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert iterated is False
+
+    def test_chunked_stream_without_content_length_aborts_over_1mib_sync_and_async(
+        self,
+    ) -> None:
+        sync_chunks_yielded = 0
+        sync_closed = False
+
+        class _ChunkedSyncStream(httpx.SyncByteStream):
+            def __iter__(self):
+                nonlocal sync_chunks_yielded
+                for _ in range(20):
+                    sync_chunks_yielded += 1
+                    yield b"x" * 200_000
+
+            def close(self) -> None:
+                nonlocal sync_closed
+                sync_closed = True
+
+        sync_client = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test"),
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, stream=_ChunkedSyncStream())
+            ),
+        )
+        with pytest.raises(LLMResponseFormatError, match="response_exceeds_max_bytes"):
+            sync_client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert sync_closed is True
+        assert sync_chunks_yielded == 6
+
+        async_chunks_yielded = 0
+        async_closed = False
+
+        class _ChunkedAsyncStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                nonlocal async_chunks_yielded
+                for _ in range(20):
+                    async_chunks_yielded += 1
+                    yield b"y" * 200_000
+
+            async def aclose(self) -> None:
+                nonlocal async_closed
+                async_closed = True
+
+        async def _run_async() -> None:
+            async_client = OpenAICompatibleClient(
+                OpenAIConfig(api_key="sk-test"),
+                async_transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(200, stream=_ChunkedAsyncStream())
+                ),
+            )
+            with pytest.raises(
+                LLMResponseFormatError, match="response_exceeds_max_bytes"
+            ):
+                await async_client.acomplete_json(
+                    system_prompt="JSON", user_prompt="JSON"
+                )
+
+        asyncio.run(_run_async())
+        assert async_closed is True
+        assert async_chunks_yielded == 6
+
+    @pytest.mark.parametrize(
+        "bad_header", ["", "   ", "-10", "NaN", "inf", "-inf", "not-a-date"]
+    )
+    def test_malformed_retry_after_falls_back_to_full_jitter(
+        self, bad_header: str
+    ) -> None:
+        assert _parse_retry_after(bad_header) is None
+        sleeps: list[float] = []
+        calls = 0
+
+        def _handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return httpx.Response(429, headers={"Retry-After": bad_header})
+            return httpx.Response(200, content=_ok_body())
+
+        client = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test", max_retries=2, retry_base_delay_seconds=1.0),
+            sleep_fn=sleeps.append,
+            transport=httpx.MockTransport(_handler),
+            rand_fn=lambda _lo, hi: hi * 0.25,
+        )
+        client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert calls == 2
+        assert sleeps == [0.25]
+
+    @pytest.mark.parametrize("status_code", [429, 503])
+    def test_retry_after_exceeding_max_delay_fails_fast_without_sleep_or_retry(
+        self, status_code: int
+    ) -> None:
+        sleeps: list[float] = []
+        calls = 0
+
+        def _handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(status_code, headers={"Retry-After": "3600"})
+
+        client = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test", max_retries=3),
+            sleep_fn=sleeps.append,
+            transport=httpx.MockTransport(_handler),
+        )
+        with pytest.raises(LLMHTTPError) as exc_info:
+            client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert exc_info.value.status_code == status_code
+        assert exc_info.value.__cause__ is None
+        assert calls == 1
+        assert sleeps == []
+
+
+class TestPR15SecurityAndSanitization:
+    """等价类 3：安全对抗（3xx 禁重定向、嵌套/环状 SSL 异常零重试、4xx 零重试与脱敏）。"""
+
+    def test_nested_and_cyclic_ssl_error_detection_zero_retry(self) -> None:
+        leaf_ssl = ssl.SSLError("certificate verify failed")
+        mid = RuntimeError("tls wrapper", leaf_ssl)
+        outer = httpx.ConnectError("connect failed")
+        outer.__cause__ = mid
+        assert _is_ssl_error(outer) is True
+
+        # 自引用异常环防死循环
+        a = RuntimeError("cycle a")
+        b = RuntimeError("cycle b")
+        a.__cause__ = b
+        b.__context__ = a
+        assert _is_ssl_error(a) is False
+
+        calls = 0
+
+        def _handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            raise outer
+
+        async def _run_async() -> None:
+            client = OpenAICompatibleClient(
+                OpenAIConfig(api_key="sk-test", max_retries=3),
+                async_transport=httpx.MockTransport(_handler),
+            )
+            with pytest.raises(ConnectionError, match="upstream_tls_error"):
+                await client.acomplete_json(system_prompt="JSON", user_prompt="JSON")
+
+        asyncio.run(_run_async())
+        assert calls == 1
+
+    def test_sanitize_llm_error_covers_httpx_circuit_and_duck_typed_urllib(self) -> None:
+        assert _sanitize_llm_error(LLMCircuitOpenError("open")) == "LLMCircuitOpenError"
+        req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+        resp = httpx.Response(503, request=req)
+        assert (
+            _sanitize_llm_error(
+                httpx.HTTPStatusError("secret-body", request=req, response=resp)
+            )
+            == "HTTPError 503"
+        )
+        assert _sanitize_llm_error(httpx.ReadTimeout("secret-url")) == "TimeoutError"
+        assert (
+            _sanitize_llm_error(urllib.error.URLError(TimeoutError("secret")))
+            == "TimeoutError"
+        )
+        assert (
+            _sanitize_llm_error(
+                urllib.error.HTTPError(
+                    "https://api.openai.com/v1",
+                    429,
+                    "rate limit secret",
+                    email.message.Message(),
+                    io.BytesIO(b""),
+                )
+            )
+            == "HTTPError 429"
+        )
+
+    def test_async_3xx_redirect_forbidden_zero_retry(self) -> None:
+        calls = 0
+
+        def _handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(307, headers={"Location": "https://evil.example/x"})
+
+        async def _run() -> None:
+            client = OpenAICompatibleClient(
+                OpenAIConfig(api_key="sk-test", max_retries=2),
+                async_transport=httpx.MockTransport(_handler),
+            )
+            with pytest.raises(LLMHTTPError) as exc_info:
+                await client.acomplete_json(system_prompt="JSON", user_prompt="JSON")
+            assert exc_info.value.status_code == 307
+
+        asyncio.run(_run())
+        assert calls == 1
+
+
+class TestPR15CircuitBreakerAndConcurrency:
+    """等价类 4：在线熔断器状态机、单探针防并发惊群、探针取消防卡死与键隔离。"""
+
+    def test_circuit_breaker_closed_open_half_open_recovery_and_reopen(self) -> None:
+        now = 100.0
+        breaker = OnlineCircuitBreaker(
+            failure_threshold=2,
+            recovery_timeout_seconds=30.0,
+            clock_fn=lambda: now,
+        )
+        calls = 0
+        responses: list[httpx.Response] = [
+            httpx.Response(503),
+            httpx.Response(503),
+            httpx.Response(503),  # probe #1 fails -> re-OPEN
+            httpx.Response(200, content=_ok_body()),  # probe #2 succeeds -> CLOSED
+        ]
+
+        def _handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return responses.pop(0)
+
+        client = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test", max_retries=0),
+            transport=httpx.MockTransport(_handler),
+            circuit_breaker=breaker,
+        )
+
+        # 2 次 503 触发 OPEN
+        for _ in range(2):
+            with pytest.raises(LLMHTTPError):
+                client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert calls == 2
+
+        # 冷却期内直接拒绝（零网络调用）
+        now = 120.0
+        with pytest.raises(LLMCircuitOpenError):
+            client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert calls == 2
+
+        # 冷却到期 -> HALF_OPEN 探针失败 -> 重新 OPEN 并刷新 opened_at
+        now = 130.0
+        with pytest.raises(LLMHTTPError):
+            client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert calls == 3
+
+        now = 150.0
+        with pytest.raises(LLMCircuitOpenError):
+            client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert calls == 3
+
+        # 再次冷却到期 -> HALF_OPEN 探针成功 -> 恢复 CLOSED
+        now = 160.0
+        out = client.complete_json(system_prompt="JSON", user_prompt="JSON")
+        assert '"is_compliant": true' in out
+        assert calls == 4
+
+    def test_client_4xx_errors_do_not_trip_circuit_breaker(self) -> None:
+        breaker = OnlineCircuitBreaker(failure_threshold=2, recovery_timeout_seconds=30.0)
+        client = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test", max_retries=0),
+            transport=httpx.MockTransport(lambda _req: httpx.Response(400)),
+            circuit_breaker=breaker,
+        )
+        for _ in range(5):
+            with pytest.raises(LLMHTTPError) as exc_info:
+                client.complete_json(system_prompt="JSON", user_prompt="JSON")
+            assert exc_info.value.status_code == 400
+        assert breaker.get_state(("https://api.openai.com/v1", "gpt-4o-mini")) == "CLOSED"
+
+    def test_half_open_single_probe_blocks_concurrent_herd_and_releases_on_cancel(
+        self,
+    ) -> None:
+        now = 100.0
+        breaker = OnlineCircuitBreaker(
+            failure_threshold=1,
+            recovery_timeout_seconds=10.0,
+            clock_fn=lambda: now,
+        )
+        key = ("https://api.openai.com/v1", "gpt-4o-mini")
+        breaker.record_failure(key)
+        assert breaker.get_state(key) == "OPEN"
+
+        # 冷却到期，验证并发仅放行 1 个探针，且探针被取消时可靠释放 probe_in_flight
+        now = 110.0
+
+        async def _run() -> None:
+            probe_started = asyncio.Event()
+            release_probe_gate = asyncio.Event()
+            network_calls = 0
+
+            async def _async_handler(_req: httpx.Request) -> httpx.Response:
+                nonlocal network_calls
+                network_calls += 1
+                probe_started.set()
+                await release_probe_gate.wait()
+                return httpx.Response(200, content=_ok_body())
+
+            client = OpenAICompatibleClient(
+                OpenAIConfig(api_key="sk-test", max_retries=0),
+                async_transport=httpx.MockTransport(_async_handler),
+                circuit_breaker=breaker,
+            )
+
+            probe_task = asyncio.create_task(
+                client.acomplete_json(system_prompt="JSON", user_prompt="JSON")
+            )
+            await probe_started.wait()
+            assert breaker.get_state(key) == "HALF_OPEN"
+
+            # 探针在途期间，并发请求必须全部立即抛 LLMCircuitOpenError（零网络请求）
+            with pytest.raises(LLMCircuitOpenError):
+                await client.acomplete_json(system_prompt="JSON", user_prompt="JSON")
+            assert network_calls == 1
+
+            # 取消在途探针：finally 必须释放 probe_in_flight，防止永久卡死
+            probe_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await probe_task
+
+            # 取消后下一个请求必须能够再次获得探针许可并恢复 CLOSED
+            release_probe_gate.set()
+            out = await client.acomplete_json(system_prompt="JSON", user_prompt="JSON")
+            assert '"is_compliant": true' in out
+            assert network_calls == 2
+            assert breaker.get_state(key) == "CLOSED"
+
+        asyncio.run(_run())
+
+    def test_circuit_breaker_isolates_different_models_and_base_urls(self) -> None:
+        breaker = OnlineCircuitBreaker(failure_threshold=1, recovery_timeout_seconds=30.0)
+        client_a = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test", model="model-a", max_retries=0),
+            transport=httpx.MockTransport(lambda _req: httpx.Response(503)),
+            circuit_breaker=breaker,
+        )
+        client_b = OpenAICompatibleClient(
+            OpenAIConfig(api_key="sk-test", model="model-b", max_retries=0),
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, content=_ok_body())
+            ),
+            circuit_breaker=breaker,
+        )
+        with pytest.raises(LLMHTTPError):
+            client_a.complete_json(system_prompt="JSON", user_prompt="JSON")
+        with pytest.raises(LLMCircuitOpenError):
+            client_a.complete_json(system_prompt="JSON", user_prompt="JSON")
+        # model-b 独立不受 model-a 熔断影响
+        assert '"is_compliant": true' in client_b.complete_json(
+            system_prompt="JSON", user_prompt="JSON"
+        )
+
+
+class TestPR15AsyncCancellationAndCompat:
+    """等价类 5：真异步取消、旧同步桩无缝回退与外部连接池归属权。"""
+
+    def test_aaudit_with_trace_cancels_inflight_async_httpx_without_ledger_write(
+        self, tmp_path: Path
+    ) -> None:
+        log_path = tmp_path / "cancel_async.jsonl"
+
+        async def _run() -> None:
+            started = asyncio.Event()
+            cancelled_in_transport = False
+
+            async def _hanging_handler(_req: httpx.Request) -> httpx.Response:
+                nonlocal cancelled_in_transport
+                started.set()
+                try:
+                    await asyncio.sleep(30.0)
+                except asyncio.CancelledError:
+                    cancelled_in_transport = True
+                    raise
+                return httpx.Response(200, content=_ok_body())
+
+            client = OpenAICompatibleClient(
+                OpenAIConfig(api_key="sk-test", max_retries=0),
+                async_transport=httpx.MockTransport(_hanging_handler),
+            )
+            agent = AuditAgent(
+                llm_client=client,
+                audit_logger=AuditLogger(log_path),
+            )
+            cancel_event = threading.Event()
+            commit_lock = threading.Lock()
+            committed = False
+
+            def _mark_committed() -> None:
+                nonlocal committed
+                committed = True
+
+            with anyio.move_on_after(0.15) as scope:
+                await agent.aaudit_with_trace(
+                    make_valid_raw_claim(claim_id="EXP-ASYNC-CANCEL"),
+                    cancel_event=cancel_event,
+                    commit_lock=commit_lock,
+                    on_ledger_committed=_mark_committed,
+                )
+
+            assert started.is_set()
+            assert scope.cancelled_caught is True
+            assert cancelled_in_transport is True
+            assert committed is False
+            # commit_lock 未被遗留占用
+            assert commit_lock.acquire(blocking=False) is True
+            commit_lock.release()
+            assert not log_path.exists()
+
+        asyncio.run(_run())
+
+    def test_aaudit_with_trace_falls_back_seamlessly_for_legacy_sync_only_stub(
+        self, tmp_path: Path
+    ) -> None:
+        class _LegacySyncOnlyLLM:
+            def complete_json(
+                self,
+                *,
+                system_prompt: str,
+                user_prompt: str,
+                timeout_seconds: float | None = None,
+            ) -> str:
+                _ = (system_prompt, user_prompt, timeout_seconds)
+                return '{"is_compliant": true, "confidence": 0.98, "violations": []}'
+
+        agent = AuditAgent(
+            llm_client=_LegacySyncOnlyLLM(),
+            audit_logger=AuditLogger(tmp_path / "legacy_sync.jsonl"),
+        )
+        trace = asyncio.run(
+            agent.aaudit_with_trace(make_valid_raw_claim(claim_id="EXP-LEGACY-SYNC"))
+        )
+        assert trace.result.status == "AUTO_PASS"
+        assert trace.llm_called is True
+        assert trace.steps_executed == 4
+
+    def test_injected_shared_clients_are_not_closed_by_openai_client(self) -> None:
+        shared_sync = httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, content=_ok_body())
+            )
+        )
+        try:
+            client = OpenAICompatibleClient(
+                OpenAIConfig(api_key="sk-test"),
+                sync_client=shared_sync,
+            )
+            client.complete_json(system_prompt="JSON", user_prompt="JSON")
+            assert shared_sync.is_closed is False
+        finally:
+            shared_sync.close()
+
+        async def _run_async() -> None:
+            shared_async = httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(200, content=_ok_body())
+                )
+            )
+            try:
+                client = OpenAICompatibleClient(
+                    OpenAIConfig(api_key="sk-test"),
+                    async_client=shared_async,
+                )
+                await client.acomplete_json(system_prompt="JSON", user_prompt="JSON")
+                assert shared_async.is_closed is False
+            finally:
+                await shared_async.aclose()
+
+        asyncio.run(_run_async())
