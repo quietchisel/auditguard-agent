@@ -1,0 +1,44 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-auditguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-auditguard_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-auditguard}
+    volumes:
+      - auditguard_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-auditguard} -d ${POSTGRES_DB:-auditguard}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - auditguard_archive:/var/lib/auditguard
+    environment:
+      AUDITGUARD_ALLOW_CONTAINER_BIND: "true"
+      AUDITGUARD_DATABASE_URL: "postgresql://${POSTGRES_USER:-auditguard}:${POSTGRES_PASSWORD:-auditguard_dev}@postgres:5432/${POSTGRES_DB:-auditguard}"
+      AUDITGUARD_AUDIT_LOG_PATH: "/var/lib/auditguard/audit.jsonl"
+      AUDITGUARD_FRONTEND_DIST_DIR: "/app/frontend/dist"
+      AUDITGUARD_POLICY_PATH: "/app/data/policy_v1.md"
+      AUDITGUARD_DATASET_PATH: "/app/evals/dataset_v1.jsonl"
+      AUDITGUARD_REPORTS_DIR: "/var/lib/auditguard/reports"
+    stop_grace_period: 15s
+
+volumes:
+  auditguard_pgdata:
+  auditguard_archive:

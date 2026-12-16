@@ -2,7 +2,9 @@
 AuditGuard M2 只读 BFF CLI 入口（``python -m auditguard.web``）
 
 ``demo_unauthenticated`` 模式下强制 Fail-Closed：
-- 监听地址必须为回环地址（127.0.0.1 / localhost / ::1），严禁 0.0.0.0 暴露；
+- 默认监听地址必须为回环地址（127.0.0.1 / localhost / ::1），严禁 0.0.0.0 暴露；
+- 仅当显式设置 ``AUDITGUARD_ALLOW_CONTAINER_BIND`` 为 ``1`` / ``true`` / ``yes``
+  （忽略大小写与前后空白）时，允许绑定 ``0.0.0.0`` 供受控容器端口映射使用；
 - 工作进程数必须为 1（进程内 RLock 与 SQLite 单写者假设仅对单进程成立）。
 违规立即以非零码退出，绝不带病启动。
 """
@@ -23,12 +25,27 @@ from auditguard.web.pg_store import PostgresWorkbenchStore, redact_database_url
 from auditguard.web.store import WorkbenchStore
 
 __all__ = [
+    "ALLOW_CONTAINER_BIND_ENV",
+    "CONTAINER_BIND_HOST",
     "LOOPBACK_HOSTS",
     "build_migrate_parser",
     "build_parser",
     "build_rebuild_parser",
+    "is_container_bind_allowed",
     "main",
 ]
+
+ALLOW_CONTAINER_BIND_ENV = "AUDITGUARD_ALLOW_CONTAINER_BIND"
+CONTAINER_BIND_HOST = "0.0.0.0"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
+
+
+def is_container_bind_allowed() -> bool:
+    """仅当 AUDITGUARD_ALLOW_CONTAINER_BIND 为 1/true/yes（忽略大小写与空白）时返回 True。"""
+    raw = os.getenv(ALLOW_CONTAINER_BIND_ENV)
+    if raw is None:
+        return False
+    return raw.strip().lower() in _TRUTHY_ENV_VALUES
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -213,10 +230,15 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(effective_argv)
 
     if args.auth_mode == "demo_unauthenticated":
-        if args.host not in LOOPBACK_HOSTS:
+        container_bind_enabled = (
+            args.host == CONTAINER_BIND_HOST and is_container_bind_allowed()
+        )
+        if args.host not in LOOPBACK_HOSTS and not container_bind_enabled:
             print(
                 "拒绝启动：demo_unauthenticated 模式仅允许监听回环地址 "
-                f"{sorted(LOOPBACK_HOSTS)}，当前 --host={args.host!r}",
+                f"{sorted(LOOPBACK_HOSTS)}，当前 --host={args.host!r}"
+                f"（如需在受控容器内绑定 {CONTAINER_BIND_HOST}，"
+                f"请显式设置 {ALLOW_CONTAINER_BIND_ENV}=true）",
                 file=sys.stderr,
             )
             return 2
@@ -227,6 +249,13 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        if container_bind_enabled:
+            print(
+                f"提示：已显式开启 {ALLOW_CONTAINER_BIND_ENV}，"
+                f"当前处于受控容器绑定模式（--host={args.host}），"
+                "请确保宿主机端口映射仅绑定回环地址（如 127.0.0.1:8000:8000）。",
+                file=sys.stderr,
+            )
 
     app = create_app(
         log_path=Path(args.log_path) if args.log_path else None,

@@ -13,11 +13,77 @@ def test_loopback_hosts_are_exact() -> None:
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.10", "example.com", "::"])
-def test_non_loopback_host_is_rejected(host: str, capsys) -> None:
+def test_non_loopback_host_is_rejected(host: str, monkeypatch, capsys) -> None:
+    monkeypatch.delenv("AUDITGUARD_ALLOW_CONTAINER_BIND", raising=False)
     assert main(["--host", host]) == 2
     captured = capsys.readouterr()
     assert "拒绝启动" in captured.err
     assert host in captured.err
+
+
+@pytest.mark.parametrize("env_value", ["1", "true", "TRUE", "  Yes  ", "\tTrue\n"])
+def test_container_bind_env_allows_zero_bind_with_notice(
+    env_value: str, monkeypatch, tmp_path, capsys
+) -> None:
+    recorded: dict[str, object] = {}
+
+    def fake_run(app, **kwargs) -> None:
+        recorded["app"] = app
+        recorded.update(kwargs)
+
+    monkeypatch.setenv("AUDITGUARD_ALLOW_CONTAINER_BIND", env_value)
+    monkeypatch.setattr(uvicorn, "run", fake_run)
+
+    exit_code = main(
+        [
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "8000",
+            "--log-path",
+            str(tmp_path / "audit.jsonl"),
+            "--db-path",
+            str(tmp_path / "workbench.db"),
+        ]
+    )
+    assert exit_code == 0
+    assert recorded["host"] == "0.0.0.0"
+    assert recorded["port"] == 8000
+    assert recorded["workers"] == 1
+    captured = capsys.readouterr()
+    assert "受控容器绑定模式" in captured.err
+
+
+@pytest.mark.parametrize("env_value", ["", "   ", "0", "false", "no", "2", "on"])
+def test_container_bind_env_non_truthy_still_rejects_zero_bind(
+    env_value: str, monkeypatch, capsys
+) -> None:
+    monkeypatch.setenv("AUDITGUARD_ALLOW_CONTAINER_BIND", env_value)
+    assert main(["--host", "0.0.0.0"]) == 2
+    captured = capsys.readouterr()
+    assert "拒绝启动" in captured.err
+    assert "0.0.0.0" in captured.err
+
+
+@pytest.mark.parametrize("host", ["192.168.1.10", "example.com", "::"])
+def test_container_bind_env_still_rejects_other_non_loopback_hosts(
+    host: str, monkeypatch, capsys
+) -> None:
+    monkeypatch.setenv("AUDITGUARD_ALLOW_CONTAINER_BIND", "true")
+    assert main(["--host", host]) == 2
+    captured = capsys.readouterr()
+    assert "拒绝启动" in captured.err
+    assert host in captured.err
+
+
+@pytest.mark.parametrize("workers", [0, 2, 4, -1])
+def test_container_bind_env_still_rejects_multi_workers(
+    workers: int, monkeypatch, capsys
+) -> None:
+    monkeypatch.setenv("AUDITGUARD_ALLOW_CONTAINER_BIND", "true")
+    assert main(["--host", "0.0.0.0", "--workers", str(workers)]) == 2
+    captured = capsys.readouterr()
+    assert "拒绝启动" in captured.err
 
 
 @pytest.mark.parametrize("workers", [0, 2, 4, -1])

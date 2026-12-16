@@ -2489,7 +2489,67 @@ def _resolve_path(
     return default
 
 
+async def _healthz(request: Request) -> JSONResponse:
+    """
+    容器/运维探活端点（不纳入 OpenAPI Schema，保持契约零漂移）。
+
+    - PostgreSQL 模式：在工作线程中执行 ``store.ping()`` 与 ``get_outbox_stats()``；
+      不可达或查询失败时返回 503，绝不泄露数据库密码或原始 DSN。
+    - SQLite 模式：直接返回 200。
+    """
+    store: WorkbenchStoreBackend = request.app.state.store
+    if isinstance(store, PostgresWorkbenchStore):
+        reachable = await anyio.to_thread.run_sync(store.ping)
+        if not reachable:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "unhealthy",
+                    "storage_backend": "postgres",
+                    "database_reachable": False,
+                },
+            )
+        try:
+            outbox_stats = await anyio.to_thread.run_sync(store.get_outbox_stats)
+        except Exception as exc:  # noqa: BLE001 (脱敏处理，绝不泄露连接串/底层异常文本)
+            logger.warning("healthz outbox stats failed: %s", type(exc).__name__)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "unhealthy",
+                    "storage_backend": "postgres",
+                    "database_reachable": False,
+                },
+            )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "ok",
+                "storage_backend": "postgres",
+                "database_reachable": True,
+                "outbox": {
+                    "pending_count": int(outbox_stats.get("pending_count", 0)),
+                    "delivered_count": int(outbox_stats.get("delivered_count", 0)),
+                    "dead_letter_count": int(outbox_stats.get("dead_letter_count", 0)),
+                },
+            },
+        )
+    return JSONResponse(
+        status_code=200,
+        content={
+            "status": "ok",
+            "storage_backend": "sqlite",
+        },
+    )
+
+
 def _register_routes(app: FastAPI) -> None:
+    app.add_api_route(
+        "/healthz",
+        _healthz,
+        methods=["GET"],
+        include_in_schema=False,
+    )
     app.add_api_route(
         "/api/v1/system/status",
         _system_status,

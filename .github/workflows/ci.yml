@@ -124,3 +124,51 @@ jobs:
             frontend/test-results/
           retention-days: 7
           if-no-files-found: ignore
+
+  postgres-and-docker:
+    name: PostgreSQL Integration & Docker Build Gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: auditguard
+          POSTGRES_PASSWORD: auditguard_ci
+          POSTGRES_DB: auditguard
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U auditguard -d auditguard"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "pyproject.toml"
+
+      - name: Create virtual environment and install dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/pip install -e ".[dev]"
+
+      - name: Run PostgreSQL integration tests (0 skipped required)
+        env:
+          AUDITGUARD_TEST_DATABASE_URL: postgresql://auditguard:auditguard_ci@127.0.0.1:5432/auditguard
+        run: |
+          .venv/bin/python -m pytest tests/web/test_postgres_store.py -v --junitxml=pg-junit.xml
+          .venv/bin/python -c "import xml.etree.ElementTree as ET, sys; root = ET.parse('pg-junit.xml').getroot(); suite = root if root.tag == 'testsuite' else root.find('testsuite'); skipped = int(suite.attrib.get('skipped', '0')); tests = int(suite.attrib.get('tests', '0')); print(f'PG integration tests={tests}, skipped={skipped}'); sys.exit(0 if tests > 0 and skipped == 0 else 1)"
+
+      - name: Validate Docker Compose config
+        run: docker compose config -q
+
+      - name: Build multi-stage Docker image
+        run: docker build -t auditguard:ci-check .

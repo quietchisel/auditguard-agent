@@ -128,3 +128,117 @@ def test_status_survives_missing_policy(make_app, tmp_path) -> None:
     body = response.json()
     assert body["valid_clause_count"] == 0
     assert body["policy_version"] == "policy_v1"
+
+
+def test_healthz_sqlite_ok_and_excluded_from_openapi(client: TestClient) -> None:
+    response = client.get("/healthz")
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ok",
+        "storage_backend": "sqlite",
+    }
+    schema = client.app.openapi()
+    assert "/healthz" not in schema.get("paths", {})
+
+
+def test_healthz_postgres_healthy_and_never_leaks_dsn(
+    make_app, monkeypatch, tmp_path
+) -> None:
+    from auditguard.web.pg_store import PostgresWorkbenchStore
+
+    secret_password = "ultra_secret_pg_password_999"
+    dsn = f"postgresql://auditguard:{secret_password}@postgres:5432/auditguard"
+    pg_store = PostgresWorkbenchStore(
+        database_url=dsn,
+        log_path=tmp_path / "audit.jsonl",
+    )
+    monkeypatch.setattr(pg_store, "ping", lambda: True)
+    monkeypatch.setattr(
+        pg_store,
+        "get_outbox_stats",
+        lambda: {
+            "pending_count": 1,
+            "delivered_count": 5,
+            "dead_letter_count": 0,
+        },
+    )
+
+    app = make_app()
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        app.state.store = pg_store
+        response = client.get("/healthz")
+
+    assert response.status_code == 200
+    assert secret_password not in response.text
+    assert "postgresql://" not in response.text
+    assert response.json() == {
+        "status": "ok",
+        "storage_backend": "postgres",
+        "database_reachable": True,
+        "outbox": {
+            "pending_count": 1,
+            "delivered_count": 5,
+            "dead_letter_count": 0,
+        },
+    }
+
+
+def test_healthz_postgres_unreachable_returns_503_without_dsn(
+    make_app, monkeypatch, tmp_path
+) -> None:
+    from auditguard.web.pg_store import PostgresWorkbenchStore
+
+    secret_password = "ultra_secret_pg_password_888"
+    dsn = f"postgresql://auditguard:{secret_password}@postgres:5432/auditguard"
+    pg_store = PostgresWorkbenchStore(
+        database_url=dsn,
+        log_path=tmp_path / "audit.jsonl",
+    )
+    monkeypatch.setattr(pg_store, "ping", lambda: False)
+
+    app = make_app()
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        app.state.store = pg_store
+        response = client.get("/healthz")
+
+    assert response.status_code == 503
+    assert secret_password not in response.text
+    assert "postgresql://" not in response.text
+    assert response.json() == {
+        "status": "unhealthy",
+        "storage_backend": "postgres",
+        "database_reachable": False,
+    }
+
+
+def test_healthz_postgres_outbox_error_returns_503_without_dsn(
+    make_app, monkeypatch, tmp_path
+) -> None:
+    from auditguard.web.pg_store import PostgresWorkbenchStore
+
+    secret_password = "ultra_secret_pg_password_777"
+    dsn = f"postgresql://auditguard:{secret_password}@postgres:5432/auditguard"
+    pg_store = PostgresWorkbenchStore(
+        database_url=dsn,
+        log_path=tmp_path / "audit.jsonl",
+    )
+    monkeypatch.setattr(pg_store, "ping", lambda: True)
+
+    def _boom() -> dict[str, int]:
+        raise RuntimeError(f"connection lost to {dsn}")
+
+    monkeypatch.setattr(pg_store, "get_outbox_stats", _boom)
+
+    app = make_app()
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        app.state.store = pg_store
+        response = client.get("/healthz")
+
+    assert response.status_code == 503
+    assert secret_password not in response.text
+    assert "postgresql://" not in response.text
+    assert response.json() == {
+        "status": "unhealthy",
+        "storage_backend": "postgres",
+        "database_reachable": False,
+    }
