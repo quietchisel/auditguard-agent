@@ -153,6 +153,15 @@ class AuditLogger:
         with self._lock:
             self._append_model_unlocked(record)
 
+    def append_record(
+        self, record: AuditDecisionLogEntry | HumanOverrideRecord
+    ) -> None:
+        """
+        将已构造的审计事件追加写入 WORM JSONL 账本并执行 ``flush() + os.fsync()``。
+        供 Transactional Outbox Relay 异步归档使用（保持 At-Least-Once 投递语义）。
+        """
+        self._append_model(record)
+
     def _read_entries_with_stats_unlocked(
         self,
         *,

@@ -19,9 +19,16 @@ from pathlib import Path
 from auditguard.agent import DEFAULT_AUDIT_LOG_PATH
 from auditguard.web.app import LOOPBACK_HOSTS, create_app
 from auditguard.web.file_lock import LockAlreadyHeldError, SingleInstanceLock
+from auditguard.web.pg_store import PostgresWorkbenchStore, redact_database_url
 from auditguard.web.store import WorkbenchStore
 
-__all__ = ["LOOPBACK_HOSTS", "build_parser", "build_rebuild_parser", "main"]
+__all__ = [
+    "LOOPBACK_HOSTS",
+    "build_migrate_parser",
+    "build_parser",
+    "build_rebuild_parser",
+    "main",
+]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -45,6 +52,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--log-path", default=None, help="audit.jsonl 路径")
     parser.add_argument("--db-path", default=None, help="SQLite 读索引路径")
+    parser.add_argument(
+        "--database-url",
+        default=None,
+        help="PostgreSQL 连接串（优先于 AUDITGUARD_DATABASE_URL）",
+    )
     parser.add_argument("--policy-path", default=None, help="制度文件路径")
     parser.add_argument("--dataset-path", default=None, help="评测预设数据集路径")
     parser.add_argument(
@@ -64,6 +76,57 @@ def build_rebuild_parser() -> argparse.ArgumentParser:
     parser.add_argument("--log-path", default=None, help="audit.jsonl 路径")
     parser.add_argument("--db-path", default=None, help="SQLite 读索引路径")
     return parser
+
+
+def build_migrate_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m auditguard.web migrate",
+        description="执行 PostgreSQL 版本化 SQL 迁移（带咨询锁与幂等保护）。",
+    )
+    parser.add_argument(
+        "--database-url",
+        default=None,
+        help="PostgreSQL 连接串（缺省读取 AUDITGUARD_DATABASE_URL）",
+    )
+    return parser
+
+
+def _run_migrate(argv: list[str]) -> int:
+    args = build_migrate_parser().parse_args(argv)
+    resolved_url = (
+        args.database_url.strip()
+        if isinstance(args.database_url, str) and args.database_url.strip()
+        else (os.getenv("AUDITGUARD_DATABASE_URL") or "").strip()
+    )
+    if not resolved_url:
+        print(
+            "迁移失败：未提供 --database-url 或环境变量 AUDITGUARD_DATABASE_URL",
+            file=sys.stderr,
+        )
+        return 2
+
+    store = PostgresWorkbenchStore(
+        database_url=resolved_url,
+        log_path=DEFAULT_AUDIT_LOG_PATH,
+    )
+    try:
+        store.open(run_migrations=False)
+        applied = store.run_migrations()
+    except Exception as exc:  # noqa: BLE001 (脱敏输出，绝不打印连接串明文密码)
+        print(
+            f"迁移失败（{redact_database_url(resolved_url)}）：{type(exc).__name__}",
+            file=sys.stderr,
+        )
+        return 1
+    finally:
+        store.close()
+
+    summary = {
+        "database_url": store.redacted_database_url,
+        "applied_migrations": applied,
+    }
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0
 
 
 def _resolve_cli_path(
@@ -144,6 +207,8 @@ def main(argv: list[str] | None = None) -> int:
     effective_argv = sys.argv[1:] if argv is None else list(argv)
     if effective_argv and effective_argv[0] == "rebuild-index":
         return _run_rebuild_index(effective_argv[1:])
+    if effective_argv and effective_argv[0] == "migrate":
+        return _run_migrate(effective_argv[1:])
 
     args = build_parser().parse_args(effective_argv)
 
@@ -166,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
     app = create_app(
         log_path=Path(args.log_path) if args.log_path else None,
         db_path=Path(args.db_path) if args.db_path else None,
+        database_url=args.database_url,
         policy_path=Path(args.policy_path) if args.policy_path else None,
         dataset_path=Path(args.dataset_path) if args.dataset_path else None,
         auth_mode=args.auth_mode,
