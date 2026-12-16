@@ -43,6 +43,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from pydantic import ValidationError
+from starlette.background import BackgroundTask
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -80,6 +81,7 @@ from auditguard.schemas import (
     AuditExecutionTrace,
     AuditResult,
     ExpenseClaim,
+    LLMUsage,
 )
 from auditguard.web.api_schemas import (
     AlertView,
@@ -133,6 +135,15 @@ from auditguard.web.audit_service import (
 from auditguard.web.eval_router import create_eval_router
 from auditguard.web.eval_service import EvalJobManager
 from auditguard.web.file_lock import LockAlreadyHeldError, SingleInstanceLock
+from auditguard.web.outbox_relay import (
+    DEFAULT_OUTBOX_POLL_INTERVAL_SECONDS,
+    OutboxRelay,
+)
+from auditguard.web.pg_store import (
+    ExportConcurrencyLimitError,
+    PostgresWorkbenchStore,
+    redact_database_url,
+)
 from auditguard.web.policy_index import (
     LEGACY_RULE_REF_TO_CLAUSE,
     PolicyIndex,
@@ -144,6 +155,8 @@ from auditguard.web.store import (
     ClaimProjection,
     WorkbenchStore,
 )
+
+WorkbenchStoreBackend = WorkbenchStore | PostgresWorkbenchStore
 
 __all__ = [
     "LOOPBACK_HOSTS",
@@ -795,7 +808,7 @@ def _list_claims(
     page: Annotated[int, Query(ge=1, le=1_000_000)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> ClaimListResponse:
-    store: WorkbenchStore = request.app.state.store
+    store: WorkbenchStoreBackend = request.app.state.store
     items, total, pending = store.list_claims(
         page=page,
         page_size=page_size,
@@ -907,7 +920,7 @@ def _reconstruct_claim_from_projection(
 
 def _build_detail_related_claims(
     detail: ClaimDetailData,
-    store: WorkbenchStore,
+    store: WorkbenchStoreBackend,
 ) -> list[RelatedClaimDetail]:
     """
     为 ``GET /api/v1/claims/{claim_id}`` 组装 3 日拆单关联明细：
@@ -951,7 +964,7 @@ def _build_detail_related_claims(
 def _get_claim(
     claim_id: str, request: Request, response: Response
 ) -> ClaimDetailResponse:
-    store: WorkbenchStore = request.app.state.store
+    store: WorkbenchStoreBackend = request.app.state.store
     policy: PolicyIndex | None = request.app.state.policy_index
     detail = store.get_claim(claim_id)
     if detail is None:
@@ -1036,7 +1049,7 @@ async def _override_claim(
 
     normalized_if_match = _parse_strong_if_match(if_match)
 
-    store: WorkbenchStore = request.app.state.store
+    store: WorkbenchStoreBackend = request.app.state.store
     override_write_lock: threading.Lock = request.app.state.override_write_lock
     override_clock: Callable[[], datetime] = request.app.state.override_clock
 
@@ -1068,11 +1081,25 @@ async def _override_claim(
         response.headers["ETag"] = _format_strong_etag(replayed.etag)
         return replayed
 
-    # 3. 单进程独占写锁临界区
+    # 3. 写路径分流：PG 模式单库 ACID 行锁事务（无需进程内写锁）；SQLite 模式单进程独占写锁
     ledger_committed = False
 
     def _execute_override_sync() -> ClaimOverrideResponse:
         nonlocal ledger_committed
+        if isinstance(store, PostgresWorkbenchStore):
+            override_response = store.commit_human_override(
+                claim_id=claim_id,
+                approver_id=payload.approver_id,
+                decision=payload.decision,
+                override_reason=payload.override_reason,
+                expected_etag=normalized_if_match,
+                decided_at=override_clock(),
+                idempotency_key=validated_key,
+                endpoint=_OVERRIDE_ENDPOINT,
+            )
+            ledger_committed = True
+            return override_response
+
         with override_write_lock:
             store.sync()
             detail = store.get_claim(claim_id)
@@ -1242,6 +1269,155 @@ def _resolve_live_deadline(request: Request) -> float:
     return WEB_LIVE_WALL_CLOCK_DEADLINE_SECONDS
 
 
+class _PostgresAtomicAuditLogger(AuditLogger):
+    """
+    PostgreSQL 模式 Step 4 单一原子提交适配器：
+    在 ``AuditAgent._finalize_and_log`` 的 ``commit_lock`` 临界区内执行单次
+    PostgreSQL ACID 事务，原子写入 ``audit_events`` + ``claims_projection`` +
+    ``claim_snapshots`` + ``audit_event_policy_refs`` + ``audit_outbox`` +
+    ``idempotency_keys``。
+    """
+
+    def __init__(
+        self,
+        *,
+        store: PostgresWorkbenchStore,
+        payload: ClaimAuditRequest,
+        cleaned_claim: ExpenseClaim | None,
+        resolved_history: list[ExpenseClaim],
+        history_source: HistorySource,
+        policy_index: PolicyIndex | None,
+        validated_key: str | None,
+        acquired_idempotency: bool,
+        endpoint: str,
+    ) -> None:
+        super().__init__(store.log_path)
+        self._store = store
+        self._payload = payload
+        self._cleaned_claim = cleaned_claim
+        self._resolved_history = resolved_history
+        self._history_source: HistorySource = history_source
+        self._policy_index = policy_index
+        self._validated_key = validated_key
+        self._acquired_idempotency = acquired_idempotency
+        self._endpoint = endpoint
+        self._collected_timings: dict[int, StepTimingItem] = {}
+        self.committed_response: ClaimAuditResponse | None = None
+
+    def set_collected_timings(
+        self, timings: dict[int, StepTimingItem]
+    ) -> None:
+        self._collected_timings = timings
+
+    def log_decision(
+        self,
+        result: AuditResult,
+        *,
+        steps_executed: int,
+        llm_called: bool,
+        policy_version: str = "policy_v1",
+        employee_id: str | None = None,
+        latency_ms: float | None = None,
+        llm_usage: LLMUsage | None = None,
+    ) -> AuditDecisionLogEntry:
+        t_step4 = time.perf_counter()
+        entry = AuditDecisionLogEntry(
+            claim_id=result.claim_id,
+            employee_id=employee_id,
+            status=result.status,
+            alerts=result.alerts,
+            policy_version=policy_version,
+            llm_called=llm_called,
+            steps_executed=steps_executed,
+            latency_ms=latency_ms,
+            llm_usage=llm_usage,
+            processed_at=result.processed_at,
+        )
+        raw_claim_snapshot = _sanitize_json_value(self._payload.raw_claim)
+        sanitized_prompt_preview = (
+            build_user_prompt(self._cleaned_claim)
+            if self._cleaned_claim is not None
+            else None
+        )
+        has_system_fallback = any(
+            alert.policy_ref.startswith("SYSTEM_FALLBACK:")
+            for alert in result.alerts
+        )
+        has_infra_llm_error = any(
+            alert.policy_ref == "SYSTEM_FALLBACK:LLM_ERROR"
+            for alert in result.alerts
+        )
+        related_claims_detail = build_related_claims_detail(
+            self._cleaned_claim,
+            self._resolved_history,
+            result.alerts,
+        )
+        trace = AuditExecutionTrace(
+            result=result,
+            steps_executed=steps_executed,
+            llm_called=llm_called,
+            latency_ms=latency_ms if latency_ms is not None else 0.0,
+            llm_usage=llm_usage,
+        )
+        base_timings = [
+            self._collected_timings[idx]
+            for idx in sorted(self._collected_timings)
+            if idx != 4
+        ]
+
+        built_box: list[ClaimAuditResponse] = []
+
+        def _build_response_json(effective_status_str: str) -> str:
+            step4_ms = round(
+                max(0.0, (time.perf_counter() - t_step4) * 1000.0), 2
+            )
+            ordered_timings = [
+                *base_timings,
+                StepTimingItem(
+                    step_index=4,
+                    step_code="AUDIT_LOG_FSYNC",
+                    status="PASSED",
+                    latency_ms=step4_ms,
+                    alerts_count=len(result.alerts),
+                    llm_called=llm_called,
+                    summary="审计结论已落盘主账本",
+                ),
+            ]
+            resp = ClaimAuditResponse(
+                claim_record_id=result.claim_id,
+                mode=self._payload.mode,
+                effective_status=cast(EffectiveStatus, effective_status_str),
+                has_system_fallback=has_system_fallback,
+                has_infra_llm_error=has_infra_llm_error,
+                history_source=self._history_source,
+                queued_for_review=True,
+                raw_claim_snapshot=raw_claim_snapshot,
+                sanitized_prompt_preview=sanitized_prompt_preview,
+                trace=_build_trace_from_execution(trace, self._policy_index),
+                step_timings=ordered_timings,
+                related_claims_detail=related_claims_detail,
+                idempotency_replayed=False,
+            )
+            built_box.clear()
+            built_box.append(resp)
+            return resp.model_dump_json()
+
+        self._store.commit_audit_decision(
+            entry=entry,
+            queued_for_review=True,
+            raw_claim_snapshot=raw_claim_snapshot,
+            claim=self._cleaned_claim,
+            idempotency_key=(
+                self._validated_key if self._acquired_idempotency else None
+            ),
+            endpoint=self._endpoint if self._acquired_idempotency else None,
+            response_builder=_build_response_json,
+        )
+        if built_box:
+            self.committed_response = built_box[0]
+        return entry
+
+
 @dataclass
 class _PreparedAuditContext:
     """同步与流式审单共享的前置上下文（SSOT）。"""
@@ -1256,7 +1432,8 @@ class _PreparedAuditContext:
     agent: AuditAgent
     policy_index: PolicyIndex | None
     live_gate: LiveQuotaGate
-    store: WorkbenchStore
+    store: WorkbenchStoreBackend
+    pg_atomic_logger: _PostgresAtomicAuditLogger | None = None
 
 
 def _prepare_audit_execution(
@@ -1278,7 +1455,7 @@ def _prepare_audit_execution(
     except ValueError as exc:
         raise ApiError(422, "INVALID_IDEMPOTENCY_KEY", str(exc)) from None
 
-    store: WorkbenchStore = request.app.state.store
+    store: WorkbenchStoreBackend = request.app.state.store
     policy_index: PolicyIndex | None = request.app.state.policy_index
     live_gate: LiveQuotaGate = request.app.state.live_quota_gate
 
@@ -1332,6 +1509,7 @@ def _prepare_audit_execution(
         resolved_history: list[ExpenseClaim]
         queued_for_review: bool
         audit_logger: AuditLogger
+        pg_atomic_logger: _PostgresAtomicAuditLogger | None = None
 
         if validated_client_history:
             history_source = "client_supplied"
@@ -1340,7 +1518,6 @@ def _prepare_audit_execution(
             audit_logger = SandboxInMemoryAuditLogger()
         else:
             queued_for_review = True
-            audit_logger = AuditLogger(request.app.state.log_path)
             if payload.auto_attach_db_history and cleaned_claim is not None:
                 resolved_history = store.find_historical_claims(
                     employee_id=cleaned_claim.employee_id,
@@ -1351,6 +1528,21 @@ def _prepare_audit_execution(
             else:
                 resolved_history = []
                 history_source = "none"
+            if isinstance(store, PostgresWorkbenchStore):
+                pg_atomic_logger = _PostgresAtomicAuditLogger(
+                    store=store,
+                    payload=payload,
+                    cleaned_claim=cleaned_claim,
+                    resolved_history=resolved_history,
+                    history_source=history_source,
+                    policy_index=policy_index,
+                    validated_key=validated_key,
+                    acquired_idempotency=acquired_idempotency,
+                    endpoint=endpoint,
+                )
+                audit_logger = pg_atomic_logger
+            else:
+                audit_logger = AuditLogger(request.app.state.log_path)
 
         llm_client: LLMClient
         if payload.mode == "live":
@@ -1404,6 +1596,7 @@ def _prepare_audit_execution(
         policy_index=policy_index,
         live_gate=live_gate,
         store=store,
+        pg_atomic_logger=pg_atomic_logger,
     )
 
 
@@ -1417,7 +1610,13 @@ def _finalize_audit_response(
     同步与流式审单共用后置落库与响应组装（SSOT）：
     严格遵守 [红线 8]：若命中 SYSTEM_FALLBACK:AUDIT_LOG_ERROR，强制 queued_for_review=False
     且禁止写入 claim_snapshots。
+    PG 模式下若 Step 4 已在单次 ACID 事务内完成全部持久化（含幂等表），直接返回已提交响应。
     """
+    if (
+        ctx.pg_atomic_logger is not None
+        and ctx.pg_atomic_logger.committed_response is not None
+    ):
+        return ctx.pg_atomic_logger.committed_response
     queued_for_review = ctx.queued_for_review
     has_audit_log_error = any(
         alert.policy_ref == "SYSTEM_FALLBACK:AUDIT_LOG_ERROR"
@@ -1506,6 +1705,8 @@ async def _audit_claim(
     assert ctx is not None
 
     collected_timings: dict[int, StepTimingItem] = {}
+    if ctx.pg_atomic_logger is not None:
+        ctx.pg_atomic_logger.set_collected_timings(collected_timings)
 
     def _collect_step(event: AuditStepEvent) -> None:
         collected_timings[event.step_index] = _step_event_to_timing(event)
@@ -1705,6 +1906,8 @@ async def _audit_claim_stream(
         worker_done_event = threading.Event()
         worker_result_box: list[AuditExecutionTrace] = []
         collected_timings: dict[int, StepTimingItem] = {}
+        if ctx.pg_atomic_logger is not None:
+            ctx.pg_atomic_logger.set_collected_timings(collected_timings)
         stream_closed = False
         idempotency_finalized = False
         waited_for_committed_worker = False
@@ -1999,7 +2202,7 @@ def _list_audit_logs(
     policy_ref = policy_ref or None
     _validate_aware_time_bounds(from_time, to_time)
 
-    store: WorkbenchStore = request.app.state.store
+    store: WorkbenchStoreBackend = request.app.state.store
     policy: PolicyIndex | None = request.app.state.policy_index
     records, total = store.list_events(
         page=page,
@@ -2053,8 +2256,51 @@ def _export_audit_logs(
         from_time=from_time,
         to_time=to_time,
     )
+    store: WorkbenchStoreBackend = request.app.state.store
     log_path: Path = request.app.state.log_path
     max_export_rows: int = int(request.app.state.max_export_rows)
+    if isinstance(store, PostgresWorkbenchStore):
+        try:
+            prepared, byte_stream = store.open_audit_export_stream(
+                export_format=export_format,
+                flt=flt,
+                max_export_rows=max_export_rows,
+            )
+        except ExportConcurrencyLimitError:
+            raise ApiError(
+                503,
+                "EXPORT_CONCURRENCY_LIMIT",
+                "当前并发导出请求数已达上限，请稍后重试",
+                retryable=True,
+            ) from None
+        except AuditLogReadError:
+            raise ApiError(
+                503,
+                "AUDIT_LOG_READ_ERROR",
+                "审计日志账本不可读，无法执行导出",
+                retryable=True,
+            ) from None
+        except ExportLimitExceededError as exc:
+            raise ApiError(
+                422,
+                "EXPORT_LIMIT_EXCEEDED",
+                str(exc),
+                details={
+                    "matched_rows": exc.matched_rows,
+                    "max_export_rows": exc.max_rows,
+                },
+            ) from None
+        try:
+            return StreamingResponse(
+                byte_stream,
+                media_type=prepared.media_type,
+                headers=prepared.headers,
+                background=BackgroundTask(byte_stream.close),
+            )
+        except BaseException:
+            byte_stream.close()
+            raise
+
     try:
         prepared = prepare_audit_export(
             log_path=log_path,
@@ -2080,7 +2326,6 @@ def _export_audit_logs(
             },
         ) from None
 
-    store: WorkbenchStore = request.app.state.store
     claim_export_meta = (
         store.get_claim_export_meta() if export_format == "csv" else {}
     )
@@ -2266,7 +2511,67 @@ def _resolve_path(
     return default
 
 
+async def _healthz(request: Request) -> JSONResponse:
+    """
+    容器/运维探活端点（不纳入 OpenAPI Schema，保持契约零漂移）。
+
+    - PostgreSQL 模式：在工作线程中执行 ``store.ping()`` 与 ``get_outbox_stats()``；
+      不可达或查询失败时返回 503，绝不泄露数据库密码或原始 DSN。
+    - SQLite 模式：直接返回 200。
+    """
+    store: WorkbenchStoreBackend = request.app.state.store
+    if isinstance(store, PostgresWorkbenchStore):
+        reachable = await anyio.to_thread.run_sync(store.ping)
+        if not reachable:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "unhealthy",
+                    "storage_backend": "postgres",
+                    "database_reachable": False,
+                },
+            )
+        try:
+            outbox_stats = await anyio.to_thread.run_sync(store.get_outbox_stats)
+        except Exception as exc:  # noqa: BLE001 (脱敏处理，绝不泄露连接串/底层异常文本)
+            logger.warning("healthz outbox stats failed: %s", type(exc).__name__)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "status": "unhealthy",
+                    "storage_backend": "postgres",
+                    "database_reachable": False,
+                },
+            )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "ok",
+                "storage_backend": "postgres",
+                "database_reachable": True,
+                "outbox": {
+                    "pending_count": int(outbox_stats.get("pending_count", 0)),
+                    "delivered_count": int(outbox_stats.get("delivered_count", 0)),
+                    "dead_letter_count": int(outbox_stats.get("dead_letter_count", 0)),
+                },
+            },
+        )
+    return JSONResponse(
+        status_code=200,
+        content={
+            "status": "ok",
+            "storage_backend": "sqlite",
+        },
+    )
+
+
 def _register_routes(app: FastAPI) -> None:
+    app.add_api_route(
+        "/healthz",
+        _healthz,
+        methods=["GET"],
+        include_in_schema=False,
+    )
     app.add_api_route(
         "/api/v1/system/status",
         _system_status,
@@ -2483,10 +2788,20 @@ def _register_spa_dist_routes(app: FastAPI, dist_dir: Path) -> None:
     )
 
 
+def _resolve_database_url(explicit: str | None) -> str | None:
+    """数据库 URL 优先级：显式入参 > 环境变量 AUDITGUARD_DATABASE_URL > None。"""
+    if explicit is not None:
+        cleaned = explicit.strip()
+        return cleaned if cleaned else None
+    env_value = (os.getenv("AUDITGUARD_DATABASE_URL") or "").strip()
+    return env_value if env_value else None
+
+
 def create_app(
     *,
     log_path: str | Path | None = None,
     db_path: str | Path | None = None,
+    database_url: str | None = None,
     policy_path: str | Path | None = None,
     dataset_path: str | Path | None = None,
     reports_dir: str | Path | None = None,
@@ -2494,21 +2809,28 @@ def create_app(
     max_export_rows: int = DEFAULT_MAX_EXPORT_ROWS,
     auth_mode: str = "demo_unauthenticated",
     enable_file_lock: bool = True,
+    enable_outbox_relay: bool = True,
+    outbox_poll_interval_seconds: float = DEFAULT_OUTBOX_POLL_INTERVAL_SECONDS,
 ) -> FastAPI:
     """
     构建只读 BFF 应用。
 
     Args:
-        log_path: ``audit.jsonl`` 真值源路径；``None`` 时读环境变量/默认值。
+        log_path: ``audit.jsonl`` 真值源/WORM 归档路径；``None`` 时读环境变量/默认值。
         db_path: SQLite 读索引路径；``None`` 时默认与日志同目录的 ``workbench.db``。
+        database_url: PostgreSQL 连接串；显式参数 > ``AUDITGUARD_DATABASE_URL`` > ``None``。
+            配置时切换为 PostgreSQL SSOT + Transactional Outbox，并跳过单实例文件锁。
         policy_path: 制度文件路径；``None`` 时读环境变量/默认值。
         dataset_path: 评测预设数据集路径；``None`` 时读环境变量/默认值。
         auth_mode: M2 仅允许 ``demo_unauthenticated``。
-        enable_file_lock: 是否启用单实例文件锁（测试并发时可关闭）。
+        enable_file_lock: SQLite 模式下是否启用单实例文件锁（PG 模式下自动跳过）。
+        enable_outbox_relay: PG 模式下是否在 lifespan 启动后台 Outbox Relay。
+        outbox_poll_interval_seconds: PG 模式下 Outbox Relay 后台轮询间隔（秒）。
     """
     if auth_mode != "demo_unauthenticated":
         raise ValueError("M2 仅支持 demo_unauthenticated 认证模式")
 
+    resolved_database_url = _resolve_database_url(database_url)
     resolved_log = _resolve_path(
         log_path, "AUDITGUARD_AUDIT_LOG_PATH", DEFAULT_AUDIT_LOG_PATH
     )
@@ -2521,9 +2843,9 @@ def create_app(
             resolved_log.parent / "workbench.db",
         )
     )
-    if os.path.normcase(str(resolved_db.resolve())) == os.path.normcase(
-        str(resolved_log.resolve())
-    ):
+    if resolved_database_url is None and os.path.normcase(
+        str(resolved_db.resolve())
+    ) == os.path.normcase(str(resolved_log.resolve())):
         # 红线：SQLite 打开同路径会直接覆盖并销毁 append-only 真值源。
         raise ValueError(
             "db_path 与 log_path 不能指向同一文件："
@@ -2548,17 +2870,37 @@ def create_app(
     except (PolicyIndexError, OSError, UnicodeError):
         policy_index = None
 
-    store = WorkbenchStore(
-        db_path=resolved_db,
-        log_path=resolved_log,
-        recover_zombies=False,
-    )
+    store: WorkbenchStoreBackend
+    outbox_relay: OutboxRelay | None = None
+    if resolved_database_url is not None:
+        pg_store = PostgresWorkbenchStore(
+            database_url=resolved_database_url,
+            log_path=resolved_log,
+        )
+        store = pg_store
+        outbox_relay = OutboxRelay(
+            store=pg_store,
+            log_path=resolved_log,
+            poll_interval_seconds=outbox_poll_interval_seconds,
+        )
+    else:
+        store = WorkbenchStore(
+            db_path=resolved_db,
+            log_path=resolved_log,
+            recover_zombies=False,
+        )
+
     lock_path = resolved_log.parent / ".workbench.lock"
     live_quota_gate = LiveQuotaGate()
 
     @asynccontextmanager
     async def lifespan(fastapi_app: FastAPI) -> AsyncIterator[None]:
-        lock = SingleInstanceLock(lock_path) if enable_file_lock else None
+        is_pg = isinstance(store, PostgresWorkbenchStore)
+        lock = (
+            SingleInstanceLock(lock_path)
+            if (enable_file_lock and not is_pg)
+            else None
+        )
         if lock is not None:
             try:
                 lock.acquire()
@@ -2575,14 +2917,24 @@ def create_app(
         )
         fastapi_app.state.llm_http_client = llm_http_client
         try:
-            store.cleanup_orphaned_in_progress_keys()
-            store.recover_zombie_batch_jobs()
+            if isinstance(store, PostgresWorkbenchStore):
+                store.open(run_migrations=True)
+                store.cleanup_orphaned_in_progress_keys(stale_ttl_seconds=60.0)
+                store.recover_zombie_batch_jobs(stale_after_seconds=300.0)
+            else:
+                store.cleanup_orphaned_in_progress_keys()
+                store.recover_zombie_batch_jobs()
+            if enable_outbox_relay and outbox_relay is not None:
+                await outbox_relay.start()
             yield
         finally:
+            if outbox_relay is not None:
+                await outbox_relay.stop()
             await llm_http_client.aclose()
             fastapi_app.state.llm_http_client = None
             manager: EvalJobManager = fastapi_app.state.eval_job_manager
             manager.shutdown(timeout_seconds=2.0)
+            store.close()
             if lock is not None:
                 lock.release()
 
@@ -2598,6 +2950,15 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.store = store
+    app.state.outbox_relay = outbox_relay
+    app.state.storage_backend = (
+        "postgres" if isinstance(store, PostgresWorkbenchStore) else "sqlite"
+    )
+    app.state.redacted_database_url = (
+        redact_database_url(resolved_database_url)
+        if resolved_database_url is not None
+        else None
+    )
     app.state.policy_index = policy_index
     app.state.dataset_path = resolved_dataset
     app.state.reports_dir = resolved_reports

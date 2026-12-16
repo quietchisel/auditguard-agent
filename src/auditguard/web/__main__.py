@@ -2,7 +2,9 @@
 AuditGuard M2 只读 BFF CLI 入口（``python -m auditguard.web``）
 
 ``demo_unauthenticated`` 模式下强制 Fail-Closed：
-- 监听地址必须为回环地址（127.0.0.1 / localhost / ::1），严禁 0.0.0.0 暴露；
+- 默认监听地址必须为回环地址（127.0.0.1 / localhost / ::1），严禁 0.0.0.0 暴露；
+- 仅当显式设置 ``AUDITGUARD_ALLOW_CONTAINER_BIND`` 为 ``1`` / ``true`` / ``yes``
+  （忽略大小写与前后空白）时，允许绑定 ``0.0.0.0`` 供受控容器端口映射使用；
 - 工作进程数必须为 1（进程内 RLock 与 SQLite 单写者假设仅对单进程成立）。
 违规立即以非零码退出，绝不带病启动。
 """
@@ -19,9 +21,31 @@ from pathlib import Path
 from auditguard.agent import DEFAULT_AUDIT_LOG_PATH
 from auditguard.web.app import LOOPBACK_HOSTS, create_app
 from auditguard.web.file_lock import LockAlreadyHeldError, SingleInstanceLock
+from auditguard.web.pg_store import PostgresWorkbenchStore, redact_database_url
 from auditguard.web.store import WorkbenchStore
 
-__all__ = ["LOOPBACK_HOSTS", "build_parser", "build_rebuild_parser", "main"]
+__all__ = [
+    "ALLOW_CONTAINER_BIND_ENV",
+    "CONTAINER_BIND_HOST",
+    "LOOPBACK_HOSTS",
+    "build_migrate_parser",
+    "build_parser",
+    "build_rebuild_parser",
+    "is_container_bind_allowed",
+    "main",
+]
+
+ALLOW_CONTAINER_BIND_ENV = "AUDITGUARD_ALLOW_CONTAINER_BIND"
+CONTAINER_BIND_HOST = "0.0.0.0"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes"})
+
+
+def is_container_bind_allowed() -> bool:
+    """仅当 AUDITGUARD_ALLOW_CONTAINER_BIND 为 1/true/yes（忽略大小写与空白）时返回 True。"""
+    raw = os.getenv(ALLOW_CONTAINER_BIND_ENV)
+    if raw is None:
+        return False
+    return raw.strip().lower() in _TRUTHY_ENV_VALUES
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -45,6 +69,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--log-path", default=None, help="audit.jsonl 路径")
     parser.add_argument("--db-path", default=None, help="SQLite 读索引路径")
+    parser.add_argument(
+        "--database-url",
+        default=None,
+        help="PostgreSQL 连接串（优先于 AUDITGUARD_DATABASE_URL）",
+    )
     parser.add_argument("--policy-path", default=None, help="制度文件路径")
     parser.add_argument("--dataset-path", default=None, help="评测预设数据集路径")
     parser.add_argument(
@@ -64,6 +93,57 @@ def build_rebuild_parser() -> argparse.ArgumentParser:
     parser.add_argument("--log-path", default=None, help="audit.jsonl 路径")
     parser.add_argument("--db-path", default=None, help="SQLite 读索引路径")
     return parser
+
+
+def build_migrate_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m auditguard.web migrate",
+        description="执行 PostgreSQL 版本化 SQL 迁移（带咨询锁与幂等保护）。",
+    )
+    parser.add_argument(
+        "--database-url",
+        default=None,
+        help="PostgreSQL 连接串（缺省读取 AUDITGUARD_DATABASE_URL）",
+    )
+    return parser
+
+
+def _run_migrate(argv: list[str]) -> int:
+    args = build_migrate_parser().parse_args(argv)
+    resolved_url = (
+        args.database_url.strip()
+        if isinstance(args.database_url, str) and args.database_url.strip()
+        else (os.getenv("AUDITGUARD_DATABASE_URL") or "").strip()
+    )
+    if not resolved_url:
+        print(
+            "迁移失败：未提供 --database-url 或环境变量 AUDITGUARD_DATABASE_URL",
+            file=sys.stderr,
+        )
+        return 2
+
+    store = PostgresWorkbenchStore(
+        database_url=resolved_url,
+        log_path=DEFAULT_AUDIT_LOG_PATH,
+    )
+    try:
+        store.open(run_migrations=False)
+        applied = store.run_migrations()
+    except Exception as exc:  # noqa: BLE001 (脱敏输出，绝不打印连接串明文密码)
+        print(
+            f"迁移失败（{redact_database_url(resolved_url)}）：{type(exc).__name__}",
+            file=sys.stderr,
+        )
+        return 1
+    finally:
+        store.close()
+
+    summary = {
+        "database_url": store.redacted_database_url,
+        "applied_migrations": applied,
+    }
+    print(json.dumps(summary, ensure_ascii=False))
+    return 0
 
 
 def _resolve_cli_path(
@@ -144,14 +224,21 @@ def main(argv: list[str] | None = None) -> int:
     effective_argv = sys.argv[1:] if argv is None else list(argv)
     if effective_argv and effective_argv[0] == "rebuild-index":
         return _run_rebuild_index(effective_argv[1:])
+    if effective_argv and effective_argv[0] == "migrate":
+        return _run_migrate(effective_argv[1:])
 
     args = build_parser().parse_args(effective_argv)
 
     if args.auth_mode == "demo_unauthenticated":
-        if args.host not in LOOPBACK_HOSTS:
+        container_bind_enabled = (
+            args.host == CONTAINER_BIND_HOST and is_container_bind_allowed()
+        )
+        if args.host not in LOOPBACK_HOSTS and not container_bind_enabled:
             print(
                 "拒绝启动：demo_unauthenticated 模式仅允许监听回环地址 "
-                f"{sorted(LOOPBACK_HOSTS)}，当前 --host={args.host!r}",
+                f"{sorted(LOOPBACK_HOSTS)}，当前 --host={args.host!r}"
+                f"（如需在受控容器内绑定 {CONTAINER_BIND_HOST}，"
+                f"请显式设置 {ALLOW_CONTAINER_BIND_ENV}=true）",
                 file=sys.stderr,
             )
             return 2
@@ -162,10 +249,18 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
+        if container_bind_enabled:
+            print(
+                f"提示：已显式开启 {ALLOW_CONTAINER_BIND_ENV}，"
+                f"当前处于受控容器绑定模式（--host={args.host}），"
+                "请确保宿主机端口映射仅绑定回环地址（如 127.0.0.1:8000:8000）。",
+                file=sys.stderr,
+            )
 
     app = create_app(
         log_path=Path(args.log_path) if args.log_path else None,
         db_path=Path(args.db_path) if args.db_path else None,
+        database_url=args.database_url,
         policy_path=Path(args.policy_path) if args.policy_path else None,
         dataset_path=Path(args.dataset_path) if args.dataset_path else None,
         auth_mode=args.auth_mode,

@@ -50,6 +50,7 @@ from auditguard.web.eval_schemas import (
     EvalSseSnapshotData,
     FaultInjectionMode,
 )
+from auditguard.web.pg_store import PostgresWorkbenchStore
 from auditguard.web.store import (
     BatchJobRecord,
     BatchJobStateConflictError,
@@ -363,7 +364,7 @@ class EvalJobManager:
     def __init__(
         self,
         *,
-        store: WorkbenchStore,
+        store: WorkbenchStore | PostgresWorkbenchStore,
         dataset_path: Path,
         policy_path: Path,
         reports_dir: Path,

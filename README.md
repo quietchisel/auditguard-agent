@@ -1,6 +1,6 @@
 # auditguard-agent
 
-企业费用报销合规审计 AI Agent。采用 **Python 确定性硬规则拦截 + LLM 语义合规审查 + 不可篡改 JSONL 审计日志** 的混合架构；M2 可视化审计工作台已完成，当前进入 v2.2 生产韧性演进。
+企业费用报销合规审计 AI Agent。采用 **Python 确定性硬规则拦截 + LLM 语义合规审查 + 不可篡改 JSONL 审计日志** 的混合架构；M2 可视化审计工作台与 v2.2 生产韧性演进均已完成。
 
 ## 里程碑进度
 
@@ -13,12 +13,13 @@
   - **PR #8（已完成，已合入 `main`）**：HITL 复核工作台 + 特批写接口（`GET /claims` 分页筛选、`GET /claims/{id}` 强 ETag、`POST /claims/{id}/override` 的 `If-Match` + `Idempotency-Key` 幂等与四道防抵赖守卫、细分异常→403/409/422 映射）、三栏工作台与 URL 状态、`J/K` 键盘、SoD 面板、终审印章与 409/412 恢复；后端 `ruff` 0 警告、`pyright src/` 0 errors、`pytest` 514 passed；前端 `pnpm --dir frontend check` 6 道门禁全绿（Vitest 95 passed、`security:scan` 0 违规）、`pnpm --dir frontend test:e2e`（Playwright `E2E` 5/5）全绿。
   - **PR #9（已完成，已合入 `main`）**：Evals 大盘 + 批量任务 + 熔断/续跑（`evals/run_eval.py` 同源 JSON 报告与 `cancel_event`/断点续跑、SQLite `batch_jobs` v2→v3 原位迁移与启动僵尸自愈、`/api/v1/evals/*` 与有界 SSE 实时流、Live 预扣配额回滚、零算术双账本指标卡、门禁红绿灯与熔断横幅、考区条形图、错题钻取、Token 经济账与样本量警告）；后端 `ruff` 0 警告、`pyright src/` 0 errors、`pytest` 534 passed；前端 `pnpm --dir frontend check` 6 道门禁全绿（Vitest 106 passed、`security:scan` 0 违规）、`pnpm --dir frontend test:e2e`（Playwright `E2E` 6/6）全绿。
   - **PR #10（已完成，已合入 `main`）**：审计黑匣子 + 安全导出（`/audit-logs` 检索、生命周期时间轴、快照偏移零写锁 CSV/JSONL 流式导出、SQLite v2/v3→v4 原位迁移与单实例锁 `rebuild-index`、`frontend/dist` 单端口托管与真实 404 边界）；后端 `ruff` 0 警告、`pyright src/` 0 errors、`pytest` 551 passed；前端 `pnpm --dir frontend check` 6 道门禁全绿（Vitest 117 passed、`security:scan` 0 违规）、`pnpm --dir frontend test:e2e`（Playwright `E2E` 7/7）全绿。**M2 阶段全部 PR #4–#10 路线图已完成。**
-- **M2 验收加固与 v2.2 生产韧性演进（进行中）**：
+- **M2 验收加固与 v2.2 生产韧性演进（已完成）**：
   - **PR #11（已完成）**：M2 验收加固（锁序、沙箱默认项、延迟格式化与响应式 UX）；后端 `ruff` / `pyright` / `pytest` 与前端 `pnpm --dir frontend check` 6 道门禁、Playwright `E2E` 7/7 全绿。
   - **PR #12（已完成）**：接入 GitHub Actions 质量门禁（后端、前端与 Playwright E2E），3 个 CI job 在 `ubuntu-latest` 全绿。
   - **PR #13（已完成）**：渐进式披露视图切换与操作联动复核预设理由（纯前端改动，零后端与 OpenAPI 契约变更）。
   - **PR #14（已完成）**：阻塞调用线程卸载、锁内强 ETag/幂等守卫与双口径评测防假绿收口（`pytest 565 passed`、40 题离线评测 PASS、Playwright E2E 8/8）。
   - **PR #15（已完成）**：LLM 客户端迁移双轨异步 `httpx`（拆分超时、Full Jitter、`Retry-After` Fail-Fast、共享 `OnlineCircuitBreaker` 与 Step 4 取消竞态护栏；`pytest 604 passed`、离线评测 `40/40 PASS`、`pyright src/` 0 errors 且 `src/` 零 `# type: ignore`）。
+  - **PR #16（已完成）**：双后端存储抽象（保留默认 SQLite + JSONL 零破坏，配置 `AUDITGUARD_DATABASE_URL` 切入 PostgreSQL 单库 ACID 事务 + `FOR UPDATE` 行锁 + `Transactional Outbox` WORM `audit.jsonl` 异步归档）、多阶段非 root `Dockerfile`、`docker-compose.yml` 一键编排、`GET /healthz` 探针与 CI 真 PG 16 门禁（默认 `pytest 628 passed`，12 项真 PG 集成测试按环境变量跳过；真 PG 16 集成测试 `13 passed, 0 skipped`、离线评测 `40/40 PASS`、`pyright src/` 0 errors 且 `src/` 零 `# type: ignore`）。
 
 ## 项目目录地图
 
@@ -70,6 +71,10 @@ pnpm --dir frontend test:e2e
 
 # 7. 启动本地前端开发服务（监听 http://127.0.0.1:5173，代理 /api 至 8000）
 pnpm --dir frontend dev
+
+# 8. 容器化一键启动（PostgreSQL 16 + 应用）
+docker compose up -d --build
+# 访问 http://127.0.0.1:8000 与 http://127.0.0.1:8000/healthz
 ```
 
 ## 核心文档索引

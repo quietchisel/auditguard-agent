@@ -39,6 +39,9 @@ __all__ = [
     "ExportFormat",
     "ExportLimitExceededError",
     "PreparedAuditExport",
+    "build_csv_header_bytes",
+    "build_csv_row_bytes",
+    "build_jsonl_line_bytes",
     "matches_audit_filter",
     "prepare_audit_export",
     "sanitize_csv_cell",
@@ -255,6 +258,32 @@ def _encode_csv_line(cells: list[str] | tuple[str, ...]) -> bytes:
     writer = csv.writer(buf, lineterminator="\r\n")
     writer.writerow(cells)
     return buf.getvalue().encode("utf-8")
+
+
+def build_csv_header_bytes() -> bytes:
+    """生成带 UTF-8 BOM 的 16 列 CSV 表头字节流。"""
+    return b"\xef\xbb\xbf" + _encode_csv_line(CSV_COLUMNS)
+
+
+def build_csv_row_bytes(
+    entry: AuditDecisionLogEntry | HumanOverrideRecord,
+    claim_export_meta: dict[str, tuple[str | None, str | None]],
+) -> bytes:
+    """将单条审计事件编码为经过 OWASP 公式消毒的 RFC 4180 CSV 行字节。"""
+    return _encode_csv_line(_build_csv_row(entry, claim_export_meta))
+
+
+def build_jsonl_line_bytes(
+    entry: AuditDecisionLogEntry | HumanOverrideRecord,
+) -> bytes:
+    """将单条审计事件编码为紧凑 UTF-8 JSONL 行字节。"""
+    line = json.dumps(
+        entry.model_dump(mode="json"),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    safe_line = _safe_utf8(line)
+    return f"{safe_line}\n".encode()
 
 
 def prepare_audit_export(
