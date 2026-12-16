@@ -25,7 +25,7 @@ import anyio
 import psycopg
 
 from auditguard.audit_log import AuditLogger
-from auditguard.web.pg_store import PostgresWorkbenchStore
+from auditguard.web.pg_store import PostgresWorkbenchStore, redact_database_url
 from auditguard.web.store import _LOG_ADAPTER
 
 __all__ = [
@@ -44,6 +44,19 @@ DEFAULT_OUTBOX_POLL_INTERVAL_SECONDS = 1.0
 DEFAULT_OUTBOX_BASE_BACKOFF_SECONDS = 1.0
 DEFAULT_OUTBOX_MAX_BACKOFF_SECONDS = 60.0
 _MAX_LAST_ERROR_LENGTH = 500
+
+
+def _sanitize_outbox_error(exc: BaseException) -> str:
+    """
+    清洗 Outbox 投递异常摘要，防凭据泄露与 PostgreSQL TEXT 写入报错：
+    依次执行 ``redact_database_url`` 脱敏 → 剔除 ``\\x00`` →
+    UTF-8 ``errors="replace"`` 清洗孤立代理字符 → 截断至安全上限。
+    """
+    raw = f"{type(exc).__name__}: {exc}"
+    redacted = redact_database_url(raw)
+    no_nul = redacted.replace("\x00", "")
+    safe_utf8 = no_nul.encode("utf-8", errors="replace").decode("utf-8")
+    return safe_utf8[:_MAX_LAST_ERROR_LENGTH]
 
 
 @dataclass(frozen=True)
@@ -100,78 +113,81 @@ class OutboxRelay:
 
     def drain_once(self, batch_size: int | None = None) -> OutboxDrainResult:
         """
-        确定性执行单批 Outbox 拉取与投递（零 ``sleep``）：
-        使用 ``FOR UPDATE SKIP LOCKED`` 拉取到期 ``PENDING`` 行，
-        逐条写入 WORM 账本；单条失败独立退避或转 ``DEAD_LETTER``，
-        不阻塞同批及后续正常记录。
+        确定性执行单批 Outbox 拉取与投递（零 ``sleep``，逐条独立短事务）：
+        最多循环 ``batch_size`` 次，每次迭代开启独立事务通过
+        ``FOR UPDATE SKIP LOCKED LIMIT 1`` 认领 1 条到期 ``PENDING`` 行，
+        单条落盘 WORM 账本后立即提交；失败经 ``_sanitize_outbox_error`` 清洗后
+        在当前单条事务内更新退避或转 ``DEAD_LETTER``，绝不回滚前序已落盘记录。
         """
         limit = self._batch_size if batch_size is None else max(1, int(batch_size))
+        fetched = 0
         delivered = 0
         retried = 0
         dead_lettered = 0
+        last_outbox_id = 0
 
-        with (
-            self._store.connection() as conn,
-            conn.transaction(),
-            conn.cursor() as cur,
-        ):
-            cur.execute(
-                "SELECT outbox_id, event_id, event_type, payload_json, "
-                "attempts, max_attempts "
-                "FROM audit_outbox "
-                "WHERE status = 'PENDING' AND next_retry_at <= NOW() "
-                "ORDER BY outbox_id ASC "
-                "FOR UPDATE SKIP LOCKED "
-                "LIMIT %s",
-                (limit,),
-            )
-            rows = cur.fetchall()
-            fetched = len(rows)
-
-            for row in rows:
-                outbox_id = int(row["outbox_id"])
-                payload_json = str(row["payload_json"])
-                attempts = int(row["attempts"])
-                max_attempts = max(1, int(row["max_attempts"]))
-
-                try:
-                    self._deliver_payload(payload_json)
-                except Exception as exc:  # noqa: BLE001 (单条毒丸/磁盘故障隔离)
-                    next_attempts = attempts + 1
-                    err_text = f"{type(exc).__name__}: {exc}"[
-                        :_MAX_LAST_ERROR_LENGTH
-                    ]
-                    if next_attempts >= max_attempts:
-                        cur.execute(
-                            "UPDATE audit_outbox "
-                            "SET status = 'DEAD_LETTER', attempts = %s, "
-                            "last_error = %s "
-                            "WHERE outbox_id = %s",
-                            (next_attempts, err_text, outbox_id),
-                        )
-                        dead_lettered += 1
-                    else:
-                        backoff_seconds = self._compute_backoff_seconds(
-                            next_attempts
-                        )
-                        cur.execute(
-                            "UPDATE audit_outbox "
-                            "SET status = 'PENDING', attempts = %s, "
-                            "next_retry_at = NOW() + make_interval(secs => %s), "
-                            "last_error = %s "
-                            "WHERE outbox_id = %s",
-                            (next_attempts, backoff_seconds, err_text, outbox_id),
-                        )
-                        retried += 1
-                else:
+        with self._store.connection() as conn:
+            for _ in range(limit):
+                with conn.transaction(), conn.cursor() as cur:
                     cur.execute(
-                        "UPDATE audit_outbox "
-                        "SET status = 'DELIVERED', delivered_at = NOW(), "
-                        "last_error = NULL "
-                        "WHERE outbox_id = %s",
-                        (outbox_id,),
+                        "SELECT outbox_id, event_id, event_type, payload_json, "
+                        "attempts, max_attempts "
+                        "FROM audit_outbox "
+                        "WHERE status = 'PENDING' "
+                        "AND next_retry_at <= NOW() "
+                        "AND outbox_id > %s "
+                        "ORDER BY outbox_id ASC "
+                        "FOR UPDATE SKIP LOCKED "
+                        "LIMIT 1",
+                        (last_outbox_id,),
                     )
-                    delivered += 1
+                    row = cur.fetchone()
+                    if row is None:
+                        break
+
+                    fetched += 1
+                    outbox_id = int(row["outbox_id"])
+                    last_outbox_id = outbox_id
+                    payload_json = str(row["payload_json"])
+                    attempts = int(row["attempts"])
+                    max_attempts = max(1, int(row["max_attempts"]))
+
+                    try:
+                        self._deliver_payload(payload_json)
+                    except Exception as exc:  # noqa: BLE001 (单条毒丸/磁盘故障隔离)
+                        next_attempts = attempts + 1
+                        err_text = _sanitize_outbox_error(exc)
+                        if next_attempts >= max_attempts:
+                            cur.execute(
+                                "UPDATE audit_outbox "
+                                "SET status = 'DEAD_LETTER', attempts = %s, "
+                                "last_error = %s "
+                                "WHERE outbox_id = %s",
+                                (next_attempts, err_text, outbox_id),
+                            )
+                            dead_lettered += 1
+                        else:
+                            backoff_seconds = self._compute_backoff_seconds(
+                                next_attempts
+                            )
+                            cur.execute(
+                                "UPDATE audit_outbox "
+                                "SET status = 'PENDING', attempts = %s, "
+                                "next_retry_at = NOW() + make_interval(secs => %s), "
+                                "last_error = %s "
+                                "WHERE outbox_id = %s",
+                                (next_attempts, backoff_seconds, err_text, outbox_id),
+                            )
+                            retried += 1
+                    else:
+                        cur.execute(
+                            "UPDATE audit_outbox "
+                            "SET status = 'DELIVERED', delivered_at = NOW(), "
+                            "last_error = NULL "
+                            "WHERE outbox_id = %s",
+                            (outbox_id,),
+                        )
+                        delivered += 1
 
         return OutboxDrainResult(
             fetched=fetched,

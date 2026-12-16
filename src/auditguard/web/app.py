@@ -43,6 +43,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from pydantic import ValidationError
+from starlette.background import BackgroundTask
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -138,7 +139,11 @@ from auditguard.web.outbox_relay import (
     DEFAULT_OUTBOX_POLL_INTERVAL_SECONDS,
     OutboxRelay,
 )
-from auditguard.web.pg_store import PostgresWorkbenchStore, redact_database_url
+from auditguard.web.pg_store import (
+    ExportConcurrencyLimitError,
+    PostgresWorkbenchStore,
+    redact_database_url,
+)
 from auditguard.web.policy_index import (
     LEGACY_RULE_REF_TO_CLAUSE,
     PolicyIndex,
@@ -1315,6 +1320,7 @@ class _PostgresAtomicAuditLogger(AuditLogger):
         latency_ms: float | None = None,
         llm_usage: LLMUsage | None = None,
     ) -> AuditDecisionLogEntry:
+        t_step4 = time.perf_counter()
         entry = AuditDecisionLogEntry(
             claim_id=result.claim_id,
             employee_id=employee_id,
@@ -1353,26 +1359,30 @@ class _PostgresAtomicAuditLogger(AuditLogger):
             latency_ms=latency_ms if latency_ms is not None else 0.0,
             llm_usage=llm_usage,
         )
-        ordered_timings = [
+        base_timings = [
             self._collected_timings[idx]
             for idx in sorted(self._collected_timings)
             if idx != 4
         ]
-        ordered_timings.append(
-            StepTimingItem(
-                step_index=4,
-                step_code="AUDIT_LOG_FSYNC",
-                status="PASSED",
-                latency_ms=0.0,
-                alerts_count=len(result.alerts),
-                llm_called=llm_called,
-                summary="审计结论已落盘主账本",
-            )
-        )
 
         built_box: list[ClaimAuditResponse] = []
 
         def _build_response_json(effective_status_str: str) -> str:
+            step4_ms = round(
+                max(0.0, (time.perf_counter() - t_step4) * 1000.0), 2
+            )
+            ordered_timings = [
+                *base_timings,
+                StepTimingItem(
+                    step_index=4,
+                    step_code="AUDIT_LOG_FSYNC",
+                    status="PASSED",
+                    latency_ms=step4_ms,
+                    alerts_count=len(result.alerts),
+                    llm_called=llm_called,
+                    summary="审计结论已落盘主账本",
+                ),
+            ]
             resp = ClaimAuditResponse(
                 claim_record_id=result.claim_id,
                 mode=self._payload.mode,
@@ -2256,6 +2266,13 @@ def _export_audit_logs(
                 flt=flt,
                 max_export_rows=max_export_rows,
             )
+        except ExportConcurrencyLimitError:
+            raise ApiError(
+                503,
+                "EXPORT_CONCURRENCY_LIMIT",
+                "当前并发导出请求数已达上限，请稍后重试",
+                retryable=True,
+            ) from None
         except AuditLogReadError:
             raise ApiError(
                 503,
@@ -2273,11 +2290,16 @@ def _export_audit_logs(
                     "max_export_rows": exc.max_rows,
                 },
             ) from None
-        return StreamingResponse(
-            byte_stream,
-            media_type=prepared.media_type,
-            headers=prepared.headers,
-        )
+        try:
+            return StreamingResponse(
+                byte_stream,
+                media_type=prepared.media_type,
+                headers=prepared.headers,
+                background=BackgroundTask(byte_stream.close),
+            )
+        except BaseException:
+            byte_stream.close()
+            raise
 
     try:
         prepared = prepare_audit_export(
@@ -2897,8 +2919,11 @@ def create_app(
         try:
             if isinstance(store, PostgresWorkbenchStore):
                 store.open(run_migrations=True)
-            store.cleanup_orphaned_in_progress_keys()
-            store.recover_zombie_batch_jobs()
+                store.cleanup_orphaned_in_progress_keys(stale_ttl_seconds=60.0)
+                store.recover_zombie_batch_jobs(stale_after_seconds=300.0)
+            else:
+                store.cleanup_orphaned_in_progress_keys()
+                store.recover_zombie_batch_jobs()
             if enable_outbox_relay and outbox_relay is not None:
                 await outbox_relay.start()
             yield

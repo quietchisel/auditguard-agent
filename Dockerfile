@@ -37,7 +37,7 @@ COPY src ./src
 RUN pip install --no-cache-dir .
 
 COPY data ./data
-COPY evals/dataset_v1.jsonl ./evals/dataset_v1.jsonl
+COPY evals/__init__.py evals/run_eval.py evals/dataset_v1.jsonl ./evals/
 COPY --from=frontend-builder /app/frontend/dist ./frontend/dist
 
 RUN groupadd --gid 10001 auditguard \

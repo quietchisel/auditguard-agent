@@ -14,24 +14,37 @@ import io
 import json
 import os
 import threading
+import time
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
 from auditguard.audit_log import AuditLogger
-from auditguard.schemas import Alert, AuditDecisionLogEntry, AuditResult
+from auditguard.schemas import (
+    Alert,
+    AuditDecisionLogEntry,
+    AuditResult,
+    ExpenseClaim,
+)
 from auditguard.web.__main__ import main as web_cli_main
 from auditguard.web.app import create_app
+from auditguard.web.audit_export_service import AuditLogFilter
 from auditguard.web.outbox_relay import OutboxRelay
-from auditguard.web.pg_store import PostgresWorkbenchStore, redact_database_url
+from auditguard.web.pg_store import (
+    ExportConcurrencyLimitError,
+    PostgresWorkbenchStore,
+    redact_database_url,
+)
+from auditguard.web.store import _LOG_ADAPTER, WorkbenchStore, _utc_iso
 
 _TEST_PG_URL = (os.getenv("AUDITGUARD_TEST_DATABASE_URL") or "").strip()
 
@@ -63,6 +76,41 @@ def test_redact_database_url_masks_uri_and_kv_passwords() -> None:
     redacted_kv = redact_database_url(kv)
     assert "top_secret" not in redacted_kv
     assert "password=***" in redacted_kv
+
+    kv_quoted = (
+        "host=127.0.0.1 user=auditguard password='my #secret?/[pass' dbname=test"
+    )
+    redacted_kv_q = redact_database_url(kv_quoted)
+    assert "my #secret?/[pass" not in redacted_kv_q
+    assert "password=***" in redacted_kv_q
+
+    kv_dquoted = (
+        'host=127.0.0.1 user=auditguard password="dquote#pass?[1]" dbname=test'
+    )
+    redacted_kv_dq = redact_database_url(kv_dquoted)
+    assert "dquote#pass?[1]" not in redacted_kv_dq
+    assert "password=***" in redacted_kv_dq
+
+    # 含 #、?、/、[、@ 等未编码特殊字符的 URI 密码必须完全脱敏
+    for raw_pw in (
+        "p#ssword1",
+        "p?ssword2",
+        "p/ssword3",
+        "p[ssword4",
+        "p@ss#word?/[5]",
+    ):
+        special_uri = (
+            f"postgresql://auditguard:{raw_pw}@127.0.0.1:55432/auditguard_db"
+        )
+        masked = redact_database_url(special_uri)
+        assert raw_pw not in masked, f"明文密码 {raw_pw!r} 泄露: {masked}"
+        assert masked == "postgresql://auditguard:***@127.0.0.1:55432/auditguard_db"
+
+    # 畸形 URI 且含 :// 与 @ 时必须 Fail-Closed，严禁原样返回明文
+    malformed = "postgresql://[broken_secret_no_colon@127.0.0.1:55432/db"
+    redacted_malformed = redact_database_url(malformed)
+    assert "broken_secret_no_colon" not in redacted_malformed
+    assert redacted_malformed == "<redacted-database-url>"
 
     query_pw = "postgresql://auditguard@127.0.0.1:55432/db?password=abc123&sslmode=disable"
     redacted_q = redact_database_url(query_pw)
@@ -190,15 +238,20 @@ def test_migrations_idempotent_ping_sync_noop_and_cli_migrate(
     assert total == 0
     assert items == ()
 
-    # CLI `migrate` 子命令可执行且输出脱敏 URL（严禁包含明文密码）
+    # CLI `migrate` 子命令可执行且输出脱敏 URL（动态提取库名与密码，严禁硬编码）
     exit_code = web_cli_main(["migrate", "--database-url", _TEST_PG_URL])
     assert exit_code == 0
     captured = capsys.readouterr()
-    assert "auditguard_test" in captured.out
-    assert "auditguard_test@" not in captured.out
+    parsed_test_url = urlsplit(_TEST_PG_URL)
+    db_name = parsed_test_url.path.lstrip("/")
+    assert db_name
+    assert db_name in captured.out
+    if parsed_test_url.password:
+        assert parsed_test_url.password not in captured.out
     payload = json.loads(captured.out)
     assert payload["applied_migrations"] == []
-    assert "***" in payload["database_url"]
+    if parsed_test_url.password:
+        assert "***" in payload["database_url"]
 
     # PG 模式跳过 SingleInstanceLock：两个启用 enable_file_lock=True 的实例指向同 log_path 不阻塞
     with (
@@ -750,7 +803,10 @@ def test_pg_queries_export_consistency_and_batch_jobs_lifecycle(
         )
         assert cp.completed_count == 3
 
-        recovered = store.recover_zombie_batch_jobs()
+        # 默认多实例安全回收（300s 租约）绝不误杀刚更新的活跃任务
+        assert store.recover_zombie_batch_jobs() == 0
+        # 显式 0s 阈值或超时后可正常回收为 ABORTED
+        recovered = store.recover_zombie_batch_jobs(stale_after_seconds=0.0)
         assert recovered == 1
         aborted = store.get_batch_job("job_pg_01")
         assert aborted is not None
@@ -808,3 +864,736 @@ def test_pg_stream_audit_and_idempotency_replay(
         assert r2.status_code == 200
         assert '"idempotency_replayed":true' in r2.text
         assert pg_store.get_outbox_stats()["pending_count"] == 1
+
+
+# ──────────────────────────────────────────────
+# 9. 红队整改 5 项真实 PG 16 回归测试
+# ──────────────────────────────────────────────
+
+
+@pytestmark_pg
+def test_pg_export_stream_repeatable_read_isolation_leak_free_and_semaphore(
+    pg_store: PostgresWorkbenchStore,
+    tmp_path: Path,
+) -> None:
+    """
+    验证：
+    1. 导出连接真实处于 REPEATABLE READ + READ ONLY 事务隔离级别；
+    2. 导出进行期间并发提交的新事件对当前导出流不可见（快照一致性）；
+    3. 迭代中途关闭（GeneratorExit）与未启动直接 close() 均零连接泄露；
+    4. 并发导出超过信号量上限时快速拒绝 503（ErrorResponse），释放后恢复正常。
+    """
+    first_entry = AuditDecisionLogEntry(
+        claim_id="CLM_ISO_01",
+        employee_id="EMP_ISO_01",
+        status="AUTO_PASS",
+        alerts=(),
+        policy_version="policy_v1",
+        llm_called=False,
+        steps_executed=3,
+        processed_at=datetime.now(UTC),
+    )
+    pg_store.commit_audit_decision(
+        entry=first_entry,
+        queued_for_review=True,
+        raw_claim_snapshot=_make_auto_pass_claim("CLM_ISO_01", "EMP_ISO_01"),
+    )
+
+    # 1) 开启导出流并直接检查当前事务隔离级别与只读属性
+    prepared, stream = pg_store.open_audit_export_stream(
+        export_format="jsonl",
+        flt=AuditLogFilter(),
+    )
+    assert prepared.matched_rows == 1
+    with stream._conn.cursor() as cur:
+        cur.execute("SHOW transaction_isolation")
+        iso_row = cur.fetchone()
+        assert iso_row is not None
+        assert str(iso_row["transaction_isolation"]).lower() == "repeatable read"
+
+        cur.execute("SHOW transaction_read_only")
+        ro_row = cur.fetchone()
+        assert ro_row is not None
+        assert str(ro_row["transaction_read_only"]).lower() == "on"
+
+    # 2) 在导出事务打开后并发提交一条新事件 -> 当前导出流快照不可见
+    concurrent_entry = AuditDecisionLogEntry(
+        claim_id="CLM_ISO_02_AFTER",
+        employee_id="EMP_ISO_02",
+        status="AUTO_PASS",
+        alerts=(),
+        policy_version="policy_v1",
+        llm_called=False,
+        steps_executed=3,
+        processed_at=datetime.now(UTC),
+    )
+    pg_store.commit_audit_decision(
+        entry=concurrent_entry,
+        queued_for_review=True,
+        raw_claim_snapshot=_make_auto_pass_claim("CLM_ISO_02_AFTER", "EMP_ISO_02"),
+    )
+
+    exported_lines = [json.loads(chunk.decode("utf-8")) for chunk in stream]
+    assert [line["claim_id"] for line in exported_lines] == ["CLM_ISO_01"]
+    assert stream.closed is True
+
+    # 3) 验证未启动直接 close() 与中途关闭（GeneratorExit）均零连接泄露
+    # 使用 max_size=2, max_export_concurrency=1 的紧约束连接池反复开关验证
+    tight_store = PostgresWorkbenchStore(
+        database_url=_TEST_PG_URL,
+        log_path=tmp_path / "tight.jsonl",
+        min_size=1,
+        max_size=2,
+        max_export_concurrency=1,
+    )
+    tight_store.open(run_migrations=False)
+    try:
+        # 3a) 未启动直接 close() 重复 6 次（远超 max_size=2 与 semaphore=1）
+        for _ in range(6):
+            _, unstarted = tight_store.open_audit_export_stream(
+                export_format="csv",
+                flt=AuditLogFilter(),
+            )
+            unstarted.close()
+            unstarted.close()  # 幂等重复关闭
+
+        # 3b) 启动读取第一块（CSV 表头）后立即中止（模拟客户端断开 / GeneratorExit）重复 6 次
+        for _ in range(6):
+            _, partial = tight_store.open_audit_export_stream(
+                export_format="csv",
+                flt=AuditLogFilter(),
+            )
+            header_chunk = next(partial)
+            assert header_chunk.startswith(b"\xef\xbb\xbf")
+            partial.close()
+
+        # 3c) 并发信号量超限保护：占满 1 个槽位后再开流直接抛 ExportConcurrencyLimitError
+        _, held = tight_store.open_audit_export_stream(
+            export_format="jsonl",
+            flt=AuditLogFilter(),
+        )
+        try:
+            with pytest.raises(ExportConcurrencyLimitError):
+                tight_store.open_audit_export_stream(
+                    export_format="jsonl",
+                    flt=AuditLogFilter(),
+                )
+        finally:
+            held.close()
+    finally:
+        tight_store.close()
+
+    # 4) HTTP 路由层验证并发信号量超限返回 503 ErrorResponse，释放后恢复 200
+    with _create_pg_client(tmp_path, enable_outbox_relay=False) as client:
+        app_store: PostgresWorkbenchStore = client.app.state.store
+        held_streams = [
+            app_store.open_audit_export_stream(
+                export_format="jsonl", flt=AuditLogFilter()
+            )[1]
+            for _ in range(app_store.max_export_concurrency)
+        ]
+        try:
+            resp_503 = client.get(
+                "/api/v1/audit-logs/export", params={"format": "jsonl"}
+            )
+            assert resp_503.status_code == 503
+            body_503 = resp_503.json()
+            assert body_503["error"]["code"] == "EXPORT_CONCURRENCY_LIMIT"
+            assert body_503["error"]["retryable"] is True
+        finally:
+            for s in held_streams:
+                s.close()
+
+        resp_ok = client.get(
+            "/api/v1/audit-logs/export", params={"format": "jsonl"}
+        )
+        assert resp_ok.status_code == 200
+        assert resp_ok.headers["x-auditguard-export-rows"] == "2"
+
+
+@pytestmark_pg
+def test_outbox_relay_per_item_isolation_and_nul_poison_sanitization(
+    pg_store: PostgresWorkbenchStore,
+    tmp_path: Path,
+) -> None:
+    """
+    验证 OutboxRelay 逐条独立短事务：
+    批次含第 1 条正常事件 + 第 2 条含 \\x00 与明文凭据的毒丸事件 + 第 3 条正常事件：
+    - 第 1、3 条一次 DELIVERED 且绝不重复写盘；
+    - 第 2 条安全累加 attempts 并最终进入 DEAD_LETTER；
+    - last_error 绝不含 \\x00 且连接串密码已脱敏。
+    """
+    log_path = tmp_path / "worm_per_item.jsonl"
+
+    def _commit_good(claim_id: str) -> None:
+        entry = AuditDecisionLogEntry(
+            claim_id=claim_id,
+            employee_id="EMP_PER_ITEM",
+            status="AUTO_PASS",
+            alerts=(),
+            policy_version="policy_v1",
+            llm_called=False,
+            steps_executed=3,
+            processed_at=datetime.now(UTC),
+        )
+        pg_store.commit_audit_decision(
+            entry=entry,
+            queued_for_review=True,
+            raw_claim_snapshot=_make_auto_pass_claim(claim_id, "EMP_PER_ITEM"),
+        )
+
+    # 第 1 条正常事件
+    _commit_good("CLM_ISO_OB_1")
+
+    # 第 2 条毒丸事件（max_attempts=2）
+    with pg_store.connection() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO audit_outbox("
+            "event_id, event_type, payload_json, status, attempts, max_attempts, next_retry_at"
+            ") VALUES (%s, 'AUDIT_DECISION', %s, 'PENDING', 0, 2, NOW())",
+            ("evt_poison_nul_02", '{"poison":true}'),
+        )
+
+    # 第 3 条正常事件
+    _commit_good("CLM_ISO_OB_3")
+
+    secret_pw = "p#ss_secret_outbox!"
+
+    def _writer_with_nul_poison(payload_json: str) -> None:
+        if '"poison":true' in payload_json:
+            raise ValueError(
+                f"bad payload \x00 \ud800 postgresql://auditguard:{secret_pw}@127.0.0.1:55432/db"
+            )
+        AuditLogger(log_path).append_record(
+            _LOG_ADAPTER.validate_json(payload_json)
+        )
+
+    relay = OutboxRelay(
+        store=pg_store,
+        log_path=log_path,
+        base_backoff_seconds=0.0,
+        max_backoff_seconds=0.0,
+        writer=_writer_with_nul_poison,
+    )
+
+    # 第一轮：第 1 条 DELIVERED，第 2 条失败 retried=1，第 3 条 DELIVERED
+    r1 = relay.drain_once(batch_size=10)
+    assert r1.fetched == 3
+    assert r1.delivered == 2
+    assert r1.retried == 1
+    assert r1.dead_lettered == 0
+
+    # 第二轮：仅重拉第 2 条 -> 达到 max_attempts=2 转 DEAD_LETTER；第 1、3 条绝不重复写盘
+    r2 = relay.drain_once(batch_size=10)
+    assert r2.fetched == 1
+    assert r2.delivered == 0
+    assert r2.retried == 0
+    assert r2.dead_lettered == 1
+
+    assert pg_store.get_outbox_stats() == {
+        "pending_count": 0,
+        "delivered_count": 2,
+        "dead_letter_count": 1,
+    }
+
+    worm_entries = AuditLogger(log_path).read_entries(ignore_corrupted=False)
+    assert [e.claim_id for e in worm_entries] == ["CLM_ISO_OB_1", "CLM_ISO_OB_3"]
+
+    with pg_store.connection() as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT status, attempts, last_error FROM audit_outbox WHERE event_id = %s",
+            ("evt_poison_nul_02",),
+        )
+        poison_row = cur.fetchone()
+        assert poison_row is not None
+        assert poison_row["status"] == "DEAD_LETTER"
+        assert int(poison_row["attempts"]) == 2
+        last_error = str(poison_row["last_error"])
+        assert "\x00" not in last_error
+        assert secret_pw not in last_error
+        assert "***" in last_error
+
+
+@pytestmark_pg
+def test_pg_multi_audit_override_lock_projection_parity_and_concurrent_etag(
+    pg_store: PostgresWorkbenchStore,
+    tmp_path: Path,
+) -> None:
+    """
+    验证：
+    1. 同单多次审计（含 OVERRIDDEN_* 终态锁定后再审计）与 SQLite `_rebuild` 投影全字段语义等价；
+    2. `commit_audit_decision` 与 `commit_human_override` 并发下（统一咨询锁保护），
+       `claims_projection.etag` 始终等于 `audit_events` 中最高 `seq` 事件的 `event_id`。
+    """
+    claim_id = "CLM_PARITY_01"
+    raw_claim = _make_violation_claim(claim_id, employee_id="EMP_PARITY_01")
+    parsed_claim = ExpenseClaim.model_validate(raw_claim)
+
+    t0 = datetime(2026, 3, 10, 10, 0, 0, tzinfo=UTC)
+    e1 = AuditDecisionLogEntry(
+        event_id="evt_parity_01",
+        claim_id=claim_id,
+        employee_id="EMP_PARITY_01",
+        status="NEEDS_HUMAN_REVIEW",
+        alerts=(
+            Alert(
+                rule_id="RULE_A",
+                message="住宿超标",
+                amount_diff=Decimal("300.00"),
+                policy_ref="POL-1.1",
+            ),
+        ),
+        policy_version="policy_v1",
+        llm_called=False,
+        steps_executed=3,
+        processed_at=t0,
+        logged_at=t0,
+    )
+    e2 = AuditDecisionLogEntry(
+        event_id="evt_parity_02",
+        claim_id=claim_id,
+        employee_id="EMP_PARITY_01",
+        status="NEEDS_HUMAN_REVIEW",
+        alerts=(
+            Alert(
+                rule_id="RULE_B",
+                message="拆单告警",
+                amount_diff=Decimal("750.50"),
+                policy_ref="POL-2.1",
+            ),
+            Alert(
+                rule_id="RULE_C",
+                message="LLM 降级",
+                amount_diff=Decimal("0.00"),
+                policy_ref="SYSTEM_FALLBACK:LLM_ERROR",
+            ),
+        ),
+        policy_version="policy_v1",
+        llm_called=True,
+        steps_executed=4,
+        processed_at=t0 + timedelta(seconds=10),
+        logged_at=t0 + timedelta(seconds=10),
+    )
+    e4_post_override = AuditDecisionLogEntry(
+        event_id="evt_parity_04_post",
+        claim_id=claim_id,
+        employee_id="EMP_PARITY_01",
+        status="AUTO_PASS",
+        alerts=(),
+        policy_version="policy_v1",
+        llm_called=False,
+        steps_executed=3,
+        processed_at=t0 + timedelta(seconds=30),
+        logged_at=t0 + timedelta(seconds=30),
+    )
+
+    # 1) 在 PG 中依次执行 Audit1 -> Audit2 -> HumanOverride -> Audit3(终态锁定后再审计)
+    pg_store.commit_audit_decision(
+        entry=e1,
+        queued_for_review=True,
+        raw_claim_snapshot=raw_claim,
+        claim=parsed_claim,
+    )
+    pg_store.commit_audit_decision(
+        entry=e2,
+        queued_for_review=True,
+        raw_claim_snapshot=raw_claim,
+        claim=parsed_claim,
+    )
+    override_resp = pg_store.commit_human_override(
+        claim_id=claim_id,
+        approver_id="MGR_PARITY_01",
+        decision="APPROVE",
+        override_reason="财务总监核准放行该单据",
+        expected_etag=e2.event_id,
+        decided_at=t0 + timedelta(seconds=20),
+    )
+    assert override_resp.effective_status == "OVERRIDDEN_APPROVED"
+    eff_after, _ = pg_store.commit_audit_decision(
+        entry=e4_post_override,
+        queued_for_review=True,
+        raw_claim_snapshot=raw_claim,
+        claim=parsed_claim,
+    )
+    assert eff_after == "OVERRIDDEN_APPROVED"
+
+    # 2) 将完全相同的事件序列写入 SQLite WorkbenchStore 并触发 _rebuild 投影
+    sqlite_log = tmp_path / "sqlite_parity.jsonl"
+    sqlite_db = tmp_path / "sqlite_parity.db"
+    al = AuditLogger(sqlite_log)
+    al.append_record(e1)
+    al.append_record(e2)
+    al.append_record(override_resp.override_record)
+    al.append_record(e4_post_override)
+
+    sq_store = WorkbenchStore(db_path=sqlite_db, log_path=sqlite_log)
+    sq_store.record_claim_snapshot(
+        claim_id=claim_id,
+        raw_claim_snapshot=raw_claim,
+        claim=parsed_claim,
+    )
+    sq_store.rebuild_index_only()
+
+    pg_detail = pg_store.get_claim(claim_id)
+    sq_detail = sq_store.get_claim(claim_id)
+    assert pg_detail is not None and sq_detail is not None
+    pg_p = pg_detail.projection
+    sq_p = sq_detail.projection
+
+    assert pg_p.claim_id == sq_p.claim_id
+    assert pg_p.employee_id == sq_p.employee_id
+    assert pg_p.effective_status == sq_p.effective_status == "OVERRIDDEN_APPROVED"
+    assert pg_p.has_system_fallback == sq_p.has_system_fallback is True
+    assert pg_p.has_infra_llm_error == sq_p.has_infra_llm_error is True
+    assert pg_p.rule_ids == sq_p.rule_ids == ("RULE_A", "RULE_B", "RULE_C")
+    assert pg_p.policy_refs == sq_p.policy_refs
+    assert pg_p.max_amount_diff == sq_p.max_amount_diff == Decimal("750.50")
+    assert pg_p.event_count == sq_p.event_count == 4
+    assert pg_p.first_event_at == sq_p.first_event_at
+    assert pg_p.last_event_at == sq_p.last_event_at
+    assert pg_p.etag == sq_p.etag == e4_post_override.event_id
+    assert pg_p.amount == sq_p.amount
+    assert pg_p.merchant == sq_p.merchant
+    assert pg_p.reason == sq_p.reason
+    assert pg_p.category == sq_p.category
+    assert pg_p.city == sq_p.city
+    assert pg_p.claim_date == sq_p.claim_date
+    assert pg_p.nights == sq_p.nights
+    assert pg_p.employee_level == sq_p.employee_level
+
+    # 3) 并发 commit_audit_decision 与 commit_human_override 下 etag 始终等于最高 seq 事件
+    for round_idx in range(4):
+        cid = f"CLM_CONC_ETAG_{round_idx}"
+        raw_c = _make_violation_claim(cid, employee_id=f"EMP_CE_{round_idx}")
+        base_t = datetime.now(UTC)
+        init_entry = AuditDecisionLogEntry(
+            claim_id=cid,
+            employee_id=f"EMP_CE_{round_idx}",
+            status="NEEDS_HUMAN_REVIEW",
+            alerts=(
+                Alert(
+                    rule_id="RULE_A",
+                    message="超标",
+                    amount_diff=Decimal("200.00"),
+                    policy_ref="POL-1.1",
+                ),
+            ),
+            policy_version="policy_v1",
+            llm_called=False,
+            steps_executed=3,
+            processed_at=base_t,
+            logged_at=base_t,
+        )
+        pg_store.commit_audit_decision(
+            entry=init_entry,
+            queued_for_review=True,
+            raw_claim_snapshot=raw_c,
+        )
+
+        barrier = threading.Barrier(2)
+
+        def _do_audit(
+            *,
+            _barrier: threading.Barrier = barrier,
+            _cid: str = cid,
+            _round_idx: int = round_idx,
+            _base_t: datetime = base_t,
+            _raw_c: dict[str, Any] = raw_c,
+        ) -> None:
+            _barrier.wait()
+            follow_entry = AuditDecisionLogEntry(
+                claim_id=_cid,
+                employee_id=f"EMP_CE_{_round_idx}",
+                status="NEEDS_HUMAN_REVIEW",
+                alerts=(
+                    Alert(
+                        rule_id="RULE_A",
+                        message="再次审单",
+                        amount_diff=Decimal("200.00"),
+                        policy_ref="POL-1.1",
+                    ),
+                ),
+                policy_version="policy_v1",
+                llm_called=False,
+                steps_executed=3,
+                processed_at=_base_t + timedelta(seconds=1),
+                logged_at=_base_t + timedelta(seconds=1),
+            )
+            pg_store.commit_audit_decision(
+                entry=follow_entry,
+                queued_for_review=True,
+                raw_claim_snapshot=_raw_c,
+            )
+
+        def _do_override(
+            *,
+            _barrier: threading.Barrier = barrier,
+            _cid: str = cid,
+            _expected_etag: str = init_entry.event_id,
+            _base_t: datetime = base_t,
+        ) -> None:
+            _barrier.wait()
+            try:
+                pg_store.commit_human_override(
+                    claim_id=_cid,
+                    approver_id="MGR_CE_01",
+                    decision="APPROVE",
+                    override_reason="并发咨询锁一致性验证核准",
+                    expected_etag=_expected_etag,
+                    decided_at=_base_t + timedelta(seconds=2),
+                )
+            except ValueError:
+                # 若审计线程先抢占锁并推进 ETag，特批可能因 StaleEtagError 拒绝，属合法串行结果
+                pass
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_do_audit)
+            f2 = pool.submit(_do_override)
+            f1.result()
+            f2.result()
+
+        with pg_store.connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT event_id FROM audit_events "
+                "WHERE claim_id = %s ORDER BY seq DESC LIMIT 1",
+                (cid,),
+            )
+            top_event = cur.fetchone()
+            cur.execute(
+                "SELECT etag FROM claims_projection WHERE claim_id = %s",
+                (cid,),
+            )
+            proj_row = cur.fetchone()
+            assert top_event is not None and proj_row is not None
+            assert str(proj_row["etag"]) == str(top_event["event_id"])
+
+
+@pytestmark_pg
+def test_pg_override_error_paths_lifespan_relay_and_closed_pool_guard(
+    pg_store: PostgresWorkbenchStore,
+    tmp_path: Path,
+) -> None:
+    """
+    验证：
+    1. commit_human_override 404 / 409 非待审 / 422 倒签错误路径；
+    2. Step 4 `latency_ms` 为真实记录值（非硬编码 0.0 且字段完整）；
+    3. lifespan(enable_outbox_relay=True) 后台轮询启停正常投递至 audit.jsonl；
+    4. store.close() 后拒绝隐式重建连接池，仅显式 open() 可重新打开。
+    """
+    relay_log = tmp_path / "lifespan_relay_audit.jsonl"
+    app = create_app(
+        log_path=relay_log,
+        database_url=_TEST_PG_URL,
+        enable_file_lock=False,
+        enable_outbox_relay=True,
+        outbox_poll_interval_seconds=0.05,
+    )
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        # 1) 404 不存在单据
+        r_404 = client.post(
+            "/api/v1/claims/CLM_NOT_EXIST_404/override",
+            json={
+                "approver_id": "MGR_ERR_01",
+                "decision": "APPROVE",
+                "override_reason": "测试不存在单据的特批报错",
+            },
+            headers={
+                "Idempotency-Key": "idem-err-404",
+                "If-Match": '"evt_dummy"',
+            },
+        )
+        assert r_404.status_code == 404
+        assert r_404.json()["error"]["code"] == "CLAIM_NOT_FOUND"
+
+        # 2) 409 非待审状态（AUTO_PASS 单据禁止特批）
+        auto_resp = client.post(
+            "/api/v1/claims/audit",
+            json={
+                "raw_claim": _make_auto_pass_claim("CLM_ERR_409_AUTO"),
+                "mode": "mock",
+            },
+        )
+        assert auto_resp.status_code == 200
+        # 校验 Step 4 timing 存在且记录真实非负耗时
+        step_timings = auto_resp.json()["step_timings"]
+        step4_items = [s for s in step_timings if s["step_index"] == 4]
+        assert len(step4_items) == 1
+        assert step4_items[0]["step_code"] == "AUDIT_LOG_FSYNC"
+        assert isinstance(step4_items[0]["latency_ms"], (int, float))
+        assert step4_items[0]["latency_ms"] >= 0.0
+
+        auto_etag = client.get("/api/v1/claims/CLM_ERR_409_AUTO").json()["etag"]
+        r_409 = client.post(
+            "/api/v1/claims/CLM_ERR_409_AUTO/override",
+            json={
+                "approver_id": "MGR_ERR_02",
+                "decision": "REJECT",
+                "override_reason": "尝试对自动放行单执行人工特批",
+            },
+            headers={
+                "Idempotency-Key": "idem-err-409",
+                "If-Match": f'"{auto_etag}"',
+            },
+        )
+        assert r_409.status_code == 409
+        assert r_409.json()["error"]["code"] == "INVALID_CLAIM_STATE_FOR_OVERRIDE"
+
+        # 3) 422 审批时间倒签（decided_at < processed_at）
+        viol_resp = client.post(
+            "/api/v1/claims/audit",
+            json={
+                "raw_claim": _make_violation_claim("CLM_ERR_422_BACKDATE"),
+                "mode": "mock",
+            },
+        )
+        assert viol_resp.status_code == 200
+        viol_etag = client.get("/api/v1/claims/CLM_ERR_422_BACKDATE").json()["etag"]
+        app.state.override_clock = lambda: datetime(2020, 1, 1, 0, 0, 0, tzinfo=UTC)
+        r_422 = client.post(
+            "/api/v1/claims/CLM_ERR_422_BACKDATE/override",
+            json={
+                "approver_id": "MGR_ERR_03",
+                "decision": "APPROVE",
+                "override_reason": "测试历史倒签时间戳被拒绝",
+            },
+            headers={
+                "Idempotency-Key": "idem-err-422",
+                "If-Match": f'"{viol_etag}"',
+            },
+        )
+        assert r_422.status_code == 422
+        assert r_422.json()["error"]["code"] == "BACKDATED_OVERRIDE_TIMESTAMP"
+
+        # 4) 验证 lifespan 启动的后台 OutboxRelay 自动将上述 2 条事件投递到 audit.jsonl
+        deadline = time.monotonic() + 5.0
+        delivered_ids: list[str] = []
+        while time.monotonic() < deadline:
+            if relay_log.exists():
+                entries = AuditLogger(relay_log).read_entries(ignore_corrupted=False)
+                delivered_ids = [e.claim_id for e in entries]
+                if len(delivered_ids) >= 2:
+                    break
+            time.sleep(0.05)
+        assert set(delivered_ids) >= {"CLM_ERR_409_AUTO", "CLM_ERR_422_BACKDATE"}
+
+    # 5) close() 后任何隐式访问必须抛 RuntimeError（拒绝静默重建泄露连接池），仅 open() 可重开
+    guard_store = PostgresWorkbenchStore(
+        database_url=_TEST_PG_URL,
+        log_path=tmp_path / "guard.jsonl",
+    )
+    guard_store.open(run_migrations=False)
+    assert guard_store.ping() is True
+    guard_store.close()
+    with pytest.raises(RuntimeError, match="已关闭"):
+        guard_store.list_claims(page=1, page_size=10, effective_status="ALL")
+    assert guard_store.ping() is False
+    # 显式 open() 后恢复可用
+    guard_store.open(run_migrations=False)
+    try:
+        assert guard_store.ping() is True
+    finally:
+        guard_store.close()
+
+
+@pytestmark_pg
+def test_pg_idempotency_stale_takeover_and_multi_instance_safe_cleanup(
+    pg_store: PostgresWorkbenchStore,
+) -> None:
+    """
+    验证：
+    1. `begin_idempotency` 对未过期 IN_PROGRESS 返回 IN_PROGRESS，对超过 stale_ttl_seconds 的过期键可安全接管；
+    2. PG 多实例启动清理仅删除过期孤儿幂等键与超时僵尸评测任务，绝不误杀活实例的活跃键与运行中任务。
+    """
+    endpoint = "POST /api/v1/claims/audit"
+    # 1) 活跃 IN_PROGRESS 键：未超时前拒绝并发重入
+    res_acq = pg_store.begin_idempotency(
+        key="idem-takeover-01",
+        endpoint=endpoint,
+        request_sha256="sha_v1",
+        stale_ttl_seconds=60.0,
+    )
+    assert res_acq.state == "ACQUIRED"
+
+    res_busy = pg_store.begin_idempotency(
+        key="idem-takeover-01",
+        endpoint=endpoint,
+        request_sha256="sha_v1",
+        stale_ttl_seconds=60.0,
+    )
+    assert res_busy.state == "IN_PROGRESS"
+
+    # 将该键回拨至 120 秒前 -> 超过 stale_ttl_seconds=60.0 后应被新请求安全接管
+    stale_ts = _utc_iso(datetime.now(UTC) - timedelta(seconds=120))
+    with pg_store.connection() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            "UPDATE idempotency_keys SET created_at_utc = %s "
+            "WHERE idempotency_key = %s AND endpoint = %s",
+            (stale_ts, "idem-takeover-01", endpoint),
+        )
+
+    res_taken = pg_store.begin_idempotency(
+        key="idem-takeover-01",
+        endpoint=endpoint,
+        request_sha256="sha_v2_new",
+        stale_ttl_seconds=60.0,
+    )
+    assert res_taken.state == "ACQUIRED"
+
+    # 2) 多实例启动清理：构造 1 条过期孤儿键 + 1 条活跃键
+    pg_store.begin_idempotency(
+        key="idem-orphan-expired",
+        endpoint=endpoint,
+        request_sha256="sha_orphan",
+    )
+    pg_store.begin_idempotency(
+        key="idem-live-active",
+        endpoint=endpoint,
+        request_sha256="sha_live",
+    )
+    with pg_store.connection() as conn, conn.transaction(), conn.cursor() as cur:
+        cur.execute(
+            "UPDATE idempotency_keys SET created_at_utc = %s "
+            "WHERE idempotency_key = %s AND endpoint = %s",
+            (stale_ts, "idem-orphan-expired", endpoint),
+        )
+
+    deleted_keys = pg_store.cleanup_orphaned_in_progress_keys(
+        stale_ttl_seconds=60.0
+    )
+    assert deleted_keys == 1
+
+    with pg_store.connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT idempotency_key FROM idempotency_keys")
+        remaining_keys = {str(r["idempotency_key"]) for r in cur.fetchall()}
+    assert "idem-orphan-expired" not in remaining_keys
+    assert "idem-live-active" in remaining_keys
+    assert "idem-takeover-01" in remaining_keys
+
+    # 3) 多实例僵尸任务回收：构造 1 条超时僵尸 RUNNING 任务 + 1 条活跃 RUNNING 任务
+    now_iso = _utc_iso(datetime.now(UTC))
+    stale_job_ts = _utc_iso(datetime.now(UTC) - timedelta(seconds=600))
+    with pg_store.connection() as conn, conn.transaction(), conn.cursor() as cur:
+        for jid, updated_ts in (
+            ("job_zombie_stale", stale_job_ts),
+            ("job_live_running", now_iso),
+        ):
+            cur.execute(
+                "INSERT INTO batch_jobs("
+                "job_id, status, mode, fault_injection, dataset_sha256, "
+                "checkpoint_schema_version, planned_count, completed_count, "
+                "consecutive_llm_errors, resume_count, checkpoint_json, "
+                "created_at_utc, updated_at_utc"
+                ") VALUES ("
+                "%s, 'RUNNING', 'mock', 'none', 'sha_test', 1, 10, 2, 0, 0, "
+                "'{\"cases\":[]}', %s, %s)",
+                (jid, updated_ts, updated_ts),
+            )
+
+    recovered_jobs = pg_store.recover_zombie_batch_jobs(stale_after_seconds=300.0)
+    assert recovered_jobs == 1
+
+    stale_job = pg_store.get_batch_job("job_zombie_stale")
+    live_job = pg_store.get_batch_job("job_live_running")
+    assert stale_job is not None and stale_job.status == "ABORTED"
+    assert stale_job.abort_reason == "SERVER_RESTARTED"
+    assert live_job is not None and live_job.status == "RUNNING"

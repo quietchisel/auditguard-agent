@@ -20,8 +20,11 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
+import uuid
+import weakref
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -81,7 +84,10 @@ from auditguard.web.store import (
 )
 
 __all__ = [
+    "DEFAULT_EXPORT_MAX_CONCURRENCY",
     "DEFAULT_OUTBOX_MAX_ATTEMPTS",
+    "ExportConcurrencyLimitError",
+    "PostgresAuditExportStream",
     "PostgresWorkbenchStore",
     "redact_database_url",
 ]
@@ -91,25 +97,213 @@ logger = logging.getLogger(__name__)
 _MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 _MIGRATION_LOCK_KEY = 4_707_746_367_532_520_769
 _BATCH_JOB_LOCK_KEY = 4_707_746_367_532_520_770
+_CLAIM_LOCK_NS = 1_096_041_799  # 稳定 int4 命名空间常量，用于同单审单/特批串行化咨询锁
 DEFAULT_OUTBOX_MAX_ATTEMPTS = 5
+DEFAULT_EXPORT_MAX_CONCURRENCY = 3
+_EXPORT_CURSOR_ITERSIZE = 500
+_EXPORT_STATEMENT_TIMEOUT_MS = "30000"
+_EXPORT_IDLE_IN_TX_TIMEOUT_MS = "15000"
+_REDACTED_URL_FALLBACK = "<redacted-database-url>"
 
 _KV_PASSWORD_RE = re.compile(
     r"(?i)(\bpassword\s*=\s*)(?:'(?:\\.|[^'])*'|\"(?:\\.|[^\"])*\"|\S+)"
 )
 _QUERY_PASSWORD_RE = re.compile(r"(?i)([?&]password=)([^&]*)")
+_STANDALONE_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_FALLBACK_URI_PASSWORD_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9+.-]*://[^:/?#@\s]*:).+(@)", re.DOTALL
+)
+_EMBEDDED_URI_PASSWORD_RE = re.compile(
+    r"([A-Za-z][A-Za-z0-9+.-]*://[^:/?#@\s]*:)[^\s]+(@)"
+)
+
+
+class ExportConcurrencyLimitError(RuntimeError):
+    """PostgreSQL 审计导出并发信号量已满（快速拒绝保护连接池）。"""
+
+
+def _release_export_resources(
+    pool: ConnectionPool[psycopg.Connection[DictRow]],
+    conn: psycopg.Connection[DictRow],
+    semaphore: threading.BoundedSemaphore,
+    release_state: dict[str, Any],
+    release_lock: threading.Lock,
+) -> None:
+    """幂等释放导出事务游标、连接池连接与并发信号量（内层 finally 绝不跳过归还）。"""
+    with release_lock:
+        if release_state["released"]:
+            return
+        release_state["released"] = True
+        cur = release_state.get("cursor")
+        release_state["cursor"] = None
+
+    try:
+        if cur is not None:
+            with suppress(BaseException):
+                cur.close()
+        with suppress(BaseException):
+            conn.rollback()
+    finally:
+        try:
+            pool.putconn(conn)
+        finally:
+            semaphore.release()
+
+
+class PostgresAuditExportStream(Iterator[bytes]):
+    """
+    显式可关闭的 PostgreSQL 服务端命名游标导出流：
+    - 持有单条只读 ``REPEATABLE READ`` 事务连接，通过服务端命名游标（``itersize=500``）
+      低内存流式拉取；
+    - 无论正常耗尽、客户端中途取消（``GeneratorExit``）、``close()`` 显式关闭，
+      还是未启动即丢弃（``weakref.finalize`` 兜底），均保证幂等归还连接并释放信号量。
+    """
+
+    def __init__(
+        self,
+        *,
+        pool: ConnectionPool[psycopg.Connection[DictRow]],
+        conn: psycopg.Connection[DictRow],
+        semaphore: threading.BoundedSemaphore,
+        export_format: ExportFormat,
+        where_sql: sql.Composable,
+        params: list[Any],
+    ) -> None:
+        self._pool = pool
+        self._conn = conn
+        self._semaphore = semaphore
+        self._export_format = export_format
+        self._where_sql = where_sql
+        self._params = params
+        self._release_lock = threading.Lock()
+        self._release_state: dict[str, Any] = {
+            "released": False,
+            "cursor": None,
+        }
+        self._gen: Iterator[bytes] | None = None
+        self._finalizer = weakref.finalize(
+            self,
+            _release_export_resources,
+            pool,
+            conn,
+            semaphore,
+            self._release_state,
+            self._release_lock,
+        )
+
+    @property
+    def closed(self) -> bool:
+        with self._release_lock:
+            return bool(self._release_state["released"])
+
+    def _build_generator(self) -> Iterator[bytes]:
+        if self._export_format == "csv":
+            yield build_csv_header_bytes()
+            query = (
+                sql.SQL(
+                    "SELECT e.entry_json, "
+                    "cs.amount AS snapshot_amount, "
+                    "cs.reason AS snapshot_reason, "
+                    "cs.raw_claim_json AS snapshot_raw_json "
+                    "FROM audit_events e "
+                    "LEFT JOIN claim_snapshots cs ON cs.claim_id = e.claim_id"
+                )
+                + self._where_sql
+                + sql.SQL(" ORDER BY e.seq ASC")
+            )
+        else:
+            query = (
+                sql.SQL("SELECT e.entry_json FROM audit_events e")
+                + self._where_sql
+                + sql.SQL(" ORDER BY e.seq ASC")
+            )
+
+        cursor_name = f"audit_export_{uuid.uuid4().hex}"
+        cur = self._conn.cursor(name=cursor_name)
+        cur.itersize = _EXPORT_CURSOR_ITERSIZE
+        with self._release_lock:
+            if self._release_state["released"]:
+                with suppress(BaseException):
+                    cur.close()
+                return
+            self._release_state["cursor"] = cur
+
+        cur.execute(query, self._params)
+        for row in cur:
+            entry = _LOG_ADAPTER.validate_json(str(row["entry_json"]))
+            if self._export_format == "csv":
+                amount = _resolve_snapshot_amount(
+                    row["snapshot_amount"],
+                    row["snapshot_raw_json"],
+                )
+                reason = _resolve_snapshot_reason(
+                    row["snapshot_reason"],
+                    row["snapshot_raw_json"],
+                )
+                yield build_csv_row_bytes(
+                    entry,
+                    {entry.claim_id: (amount, reason)},
+                )
+            else:
+                yield build_jsonl_line_bytes(entry)
+
+    def __iter__(self) -> PostgresAuditExportStream:
+        return self
+
+    def __next__(self) -> bytes:
+        if self.closed:
+            raise StopIteration
+        if self._gen is None:
+            self._gen = self._build_generator()
+        try:
+            return next(self._gen)
+        except StopIteration:
+            self.close()
+            raise
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """幂等关闭导出流并无条件归还 PG 连接与并发信号量。"""
+        self._finalizer.detach()
+        gen = self._gen
+        self._gen = None
+        if gen is not None:
+            close_fn = getattr(gen, "close", None)
+            if callable(close_fn):
+                with suppress(BaseException):
+                    close_fn()
+        _release_export_resources(
+            self._pool,
+            self._conn,
+            self._semaphore,
+            self._release_state,
+            self._release_lock,
+        )
 
 
 def redact_database_url(url: str) -> str:
     """
-    脱敏 PostgreSQL 连接串中的明文密码（兼容 URI 与 libpq key=value 两种格式）。
-    绝不抛出异常，确保日志与错误输出路径安全。
+    脱敏 PostgreSQL 连接串中的明文密码（兼容 URI、含特殊字符密码与 libpq key=value 格式）。
+    绝不抛出异常，遇到无法安全解析且含凭据特征的 URI 时 Fail-Closed 返回占位符。
     """
     if not url:
         return url
+
     redacted = url
+    has_uri_at = "://" in url and "@" in url
+    parsed_safely = False
+
     try:
         parsed = urlsplit(url)
-        if parsed.scheme and parsed.netloc and "@" in parsed.netloc:
+        tail_has_at = "@" in (parsed.path + parsed.query + parsed.fragment)
+        if (
+            parsed.scheme
+            and parsed.netloc
+            and "@" in parsed.netloc
+            and not tail_has_at
+        ):
             userinfo, hostinfo = parsed.netloc.rsplit("@", 1)
             if ":" in userinfo:
                 username, _ = userinfo.split(":", 1)
@@ -123,8 +317,24 @@ def redact_database_url(url: str) -> str:
                         parsed.fragment,
                     )
                 )
+                parsed_safely = True
+            else:
+                # 合法的无密码 URI（例如 postgresql://user@host/db）
+                parsed_safely = True
     except ValueError:
-        pass
+        parsed_safely = False
+
+    if has_uri_at and not parsed_safely:
+        pattern = (
+            _FALLBACK_URI_PASSWORD_RE
+            if _STANDALONE_SCHEME_RE.match(url)
+            else _EMBEDDED_URI_PASSWORD_RE
+        )
+        replaced, count = pattern.subn(r"\1***\2", url)
+        if count > 0:
+            redacted = replaced
+        else:
+            return _REDACTED_URL_FALLBACK
 
     redacted = _QUERY_PASSWORD_RE.sub(r"\1***", redacted)
     redacted = _KV_PASSWORD_RE.sub(r"\1***", redacted)
@@ -278,15 +488,26 @@ class PostgresWorkbenchStore:
         min_size: int = 1,
         max_size: int = 10,
         outbox_max_attempts: int = DEFAULT_OUTBOX_MAX_ATTEMPTS,
+        max_export_concurrency: int = DEFAULT_EXPORT_MAX_CONCURRENCY,
     ) -> None:
         self._database_url = database_url
         self._redacted_url = redact_database_url(database_url)
         self._log_path = Path(log_path)
         self._min_size = min_size
-        self._max_size = max_size
+        self._max_size = max(1, int(max_size))
         self._outbox_max_attempts = max(1, int(outbox_max_attempts))
+        # 导出并发上限严格小于连接池 max_size（max_size > 1 时），防慢客户端打满池
+        export_cap = (
+            min(max(1, int(max_export_concurrency)), self._max_size - 1)
+            if self._max_size > 1
+            else 1
+        )
+        self._max_export_concurrency = export_cap
+        self._export_semaphore = threading.BoundedSemaphore(export_cap)
+        self._pool_lock = threading.Lock()
         self._pool: ConnectionPool[psycopg.Connection[DictRow]] | None = None
         self._opened = False
+        self._closed = False
 
     @property
     def log_path(self) -> Path:
@@ -296,35 +517,47 @@ class PostgresWorkbenchStore:
     def redacted_database_url(self) -> str:
         return self._redacted_url
 
+    @property
+    def max_export_concurrency(self) -> int:
+        return self._max_export_concurrency
+
     def _ensure_pool(self) -> ConnectionPool[psycopg.Connection[DictRow]]:
-        if self._pool is None:
-            self._pool = ConnectionPool(
-                conninfo=self._database_url,
-                min_size=self._min_size,
-                max_size=self._max_size,
-                open=False,
-                connection_class=psycopg.Connection[DictRow],
-                kwargs={"row_factory": dict_row},
-            )
-        if not self._opened:
-            self._pool.open(wait=True)
-            self._opened = True
-        return self._pool
+        with self._pool_lock:
+            if self._closed:
+                raise RuntimeError(
+                    "PostgresWorkbenchStore 已关闭，拒绝隐式重建连接池；请显式调用 open()"
+                )
+            if self._pool is None:
+                self._pool = ConnectionPool(
+                    conninfo=self._database_url,
+                    min_size=self._min_size,
+                    max_size=self._max_size,
+                    open=False,
+                    connection_class=psycopg.Connection[DictRow],
+                    kwargs={"row_factory": dict_row},
+                )
+            if not self._opened:
+                self._pool.open(wait=True)
+                self._opened = True
+            return self._pool
 
     def open(self, *, run_migrations: bool = True) -> None:
-        """打开连接池并可选执行版本化幂等迁移。"""
+        """打开连接池并可选执行版本化幂等迁移（关闭后仅显式 open() 可重新打开）。"""
+        with self._pool_lock:
+            self._closed = False
         self._ensure_pool()
         if run_migrations:
             self.run_migrations()
 
     def close(self) -> None:
-        """安全关闭连接池（可重复调用）。"""
-        if self._pool is not None:
-            try:
-                self._pool.close()
-            finally:
-                self._pool = None
-                self._opened = False
+        """安全关闭连接池并阻止残留线程隐式重建（可重复调用）。"""
+        with self._pool_lock:
+            self._closed = True
+            pool = self._pool
+            self._pool = None
+            self._opened = False
+        if pool is not None:
+            pool.close()
 
     @contextmanager
     def connection(self) -> Iterator[psycopg.Connection[DictRow]]:
@@ -510,8 +743,11 @@ class PostgresWorkbenchStore:
                 employee_level = claim.employee_level
 
         with self.connection() as conn, conn.transaction(), conn.cursor() as cur:
-            # 同一 claim_id 串行化首次插入与合并投影，不同 claim_id 全并行。
-            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (entry.claim_id,))
+            # 同一 claim_id 统一命名空间事务咨询锁：串行化审单与特批，不同 claim_id 全并行。
+            cur.execute(
+                "SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
+                (_CLAIM_LOCK_NS, entry.claim_id),
+            )
 
             cur.execute(
                 "INSERT INTO audit_events("
@@ -751,6 +987,10 @@ class PostgresWorkbenchStore:
         now_iso = _utc_iso(now_utc)
 
         with self.connection() as conn, conn.transaction(), conn.cursor() as cur:
+            cur.execute(
+                "SELECT pg_advisory_xact_lock(%s, hashtext(%s))",
+                (_CLAIM_LOCK_NS, claim_id),
+            )
             cur.execute(
                 "SELECT * FROM claims_projection WHERE claim_id = %s FOR UPDATE",
                 (claim_id,),
@@ -1086,14 +1326,21 @@ class PostgresWorkbenchStore:
         flt: AuditLogFilter,
         max_export_rows: int = DEFAULT_MAX_EXPORT_ROWS,
         now_utc: datetime | None = None,
-    ) -> tuple[PreparedAuditExport, Iterator[bytes]]:
+    ) -> tuple[PreparedAuditExport, PostgresAuditExportStream]:
         """
         在单条只读 ``REPEATABLE READ`` 事务内完成：
-        1. 发响应头前统计匹配行数并校验上限（超限抛 ``ExportLimitExceededError``，
+        1. 通过独立并发信号量快速限流，防慢客户端打满数据库连接池；
+        2. 发响应头前统计匹配行数并校验上限（超限抛 ``ExportLimitExceededError``，
            数据库故障抛 ``AuditLogReadError``）；
-        2. 保持同一 ``REPEATABLE READ`` 快照按批次流式输出 CSV（含 UTF-8 BOM 与
-           OWASP 公式消毒）或 JSONL，迭代结束或异常时在 ``finally`` 中归还连接。
+        3. 保持同一 ``REPEATABLE READ, READ ONLY`` 快照通过服务端命名游标
+           （``itersize=500``）流式输出 CSV 或 JSONL，并由 ``PostgresAuditExportStream``
+           保证零连接泄露。
         """
+        if not self._export_semaphore.acquire(blocking=False):
+            raise ExportConcurrencyLimitError(
+                "当前并发导出请求数已达上限，请稍后重试"
+            )
+
         where_sql, params = _build_event_filter_where(
             event_type=flt.event_type,
             claim_id=flt.claim_id,
@@ -1104,17 +1351,41 @@ class PostgresWorkbenchStore:
             to_time=flt.to_time,
         )
 
-        pool = self._ensure_pool()
         try:
+            pool = self._ensure_pool()
             conn = pool.getconn()
         except (psycopg.Error, RuntimeError, OSError) as exc:
+            self._export_semaphore.release()
             raise AuditLogReadError("PostgreSQL 连接获取失败") from exc
+        except BaseException:
+            self._export_semaphore.release()
+            raise
+
+        def _release_before_stream() -> None:
+            try:
+                with suppress(BaseException):
+                    conn.rollback()
+            finally:
+                try:
+                    pool.putconn(conn)
+                finally:
+                    self._export_semaphore.release()
 
         try:
             conn.autocommit = False
             with conn.cursor() as cur:
                 cur.execute(
-                    "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+                )
+                cur.execute(
+                    sql.SQL("SET LOCAL statement_timeout = {}").format(
+                        sql.Literal(_EXPORT_STATEMENT_TIMEOUT_MS)
+                    )
+                )
+                cur.execute(
+                    sql.SQL(
+                        "SET LOCAL idle_in_transaction_session_timeout = {}"
+                    ).format(sql.Literal(_EXPORT_IDLE_IN_TX_TIMEOUT_MS))
                 )
                 cur.execute(
                     sql.SQL("SELECT COUNT(*) AS count FROM audit_events e")
@@ -1126,112 +1397,58 @@ class PostgresWorkbenchStore:
                     int(count_row["count"]) if count_row is not None else 0
                 )
         except psycopg.Error as exc:
-            try:
-                conn.rollback()
-            except psycopg.Error:
-                pass
-            pool.putconn(conn)
+            _release_before_stream()
             raise AuditLogReadError("PostgreSQL 审计导出查询失败") from exc
         except BaseException:
-            try:
-                conn.rollback()
-            except psycopg.Error:
-                pass
-            pool.putconn(conn)
+            _release_before_stream()
             raise
 
         if matched_rows > max_export_rows:
-            try:
-                conn.rollback()
-            finally:
-                pool.putconn(conn)
+            _release_before_stream()
             raise ExportLimitExceededError(
                 matched_rows=matched_rows,
                 max_rows=max_export_rows,
             )
 
-        ts = (now_utc or datetime.now(UTC)).astimezone(UTC).strftime(
-            "%Y%m%dT%H%M%SZ"
-        )
-        filename = f"auditguard_audit_logs_{ts}.{export_format}"
-        media_type = (
-            "text/csv; charset=utf-8"
-            if export_format == "csv"
-            else "application/x-ndjson; charset=utf-8"
-        )
-        headers = {
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-            "X-AuditGuard-Export-Rows": str(matched_rows),
-            "X-AuditGuard-Corrupted-Lines": "0",
-        }
-        prepared = PreparedAuditExport(
-            export_format=export_format,
-            snapshot_size=0,
-            matched_rows=matched_rows,
-            corrupted_lines=0,
-            media_type=media_type,
-            filename=filename,
-            headers=headers,
-        )
+        try:
+            ts = (now_utc or datetime.now(UTC)).astimezone(UTC).strftime(
+                "%Y%m%dT%H%M%SZ"
+            )
+            filename = f"auditguard_audit_logs_{ts}.{export_format}"
+            media_type = (
+                "text/csv; charset=utf-8"
+                if export_format == "csv"
+                else "application/x-ndjson; charset=utf-8"
+            )
+            headers = {
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "X-AuditGuard-Export-Rows": str(matched_rows),
+                "X-AuditGuard-Corrupted-Lines": "0",
+            }
+            prepared = PreparedAuditExport(
+                export_format=export_format,
+                snapshot_size=0,
+                matched_rows=matched_rows,
+                corrupted_lines=0,
+                media_type=media_type,
+                filename=filename,
+                headers=headers,
+            )
+            stream = PostgresAuditExportStream(
+                pool=pool,
+                conn=conn,
+                semaphore=self._export_semaphore,
+                export_format=export_format,
+                where_sql=where_sql,
+                params=params,
+            )
+        except BaseException:
+            _release_before_stream()
+            raise
 
-        def _stream() -> Iterator[bytes]:
-            try:
-                if export_format == "csv":
-                    yield build_csv_header_bytes()
-                    query = (
-                        sql.SQL(
-                            "SELECT e.entry_json, "
-                            "cs.amount AS snapshot_amount, "
-                            "cs.reason AS snapshot_reason, "
-                            "cs.raw_claim_json AS snapshot_raw_json "
-                            "FROM audit_events e "
-                            "LEFT JOIN claim_snapshots cs ON cs.claim_id = e.claim_id"
-                        )
-                        + where_sql
-                        + sql.SQL(" ORDER BY e.seq ASC")
-                    )
-                else:
-                    query = (
-                        sql.SQL("SELECT e.entry_json FROM audit_events e")
-                        + where_sql
-                        + sql.SQL(" ORDER BY e.seq ASC")
-                    )
-
-                with conn.cursor() as cur:
-                    cur.execute(query, params)
-                    while True:
-                        batch = cur.fetchmany(500)
-                        if not batch:
-                            break
-                        for row in batch:
-                            entry = _LOG_ADAPTER.validate_json(
-                                str(row["entry_json"])
-                            )
-                            if export_format == "csv":
-                                amount = _resolve_snapshot_amount(
-                                    row["snapshot_amount"],
-                                    row["snapshot_raw_json"],
-                                )
-                                reason = _resolve_snapshot_reason(
-                                    row["snapshot_reason"],
-                                    row["snapshot_raw_json"],
-                                )
-                                yield build_csv_row_bytes(
-                                    entry,
-                                    {entry.claim_id: (amount, reason)},
-                                )
-                            else:
-                                yield build_jsonl_line_bytes(entry)
-            finally:
-                try:
-                    conn.rollback()
-                except psycopg.Error:
-                    pass
-                pool.putconn(conn)
-
-        return prepared, _stream()
+        return prepared, stream
 
     # ──────────────────────────────────────────
     # 快照、Rule B 历史与幂等表
@@ -1373,11 +1590,24 @@ class PostgresWorkbenchStore:
                 continue
         return historical
 
-    def cleanup_orphaned_in_progress_keys(self) -> None:
+    def cleanup_orphaned_in_progress_keys(
+        self, stale_ttl_seconds: float = 60.0
+    ) -> int:
+        """
+        多实例安全清理：仅删除创建时间超过 ``stale_ttl_seconds`` 的过期
+        ``IN_PROGRESS`` 孤儿幂等键，绝不误删其他活实例正在执行的活跃键。
+        """
+        cutoff = datetime.now(UTC) - timedelta(
+            seconds=max(0.0, float(stale_ttl_seconds))
+        )
         with self.connection() as conn, conn.transaction(), conn.cursor() as cur:
             cur.execute(
-                "DELETE FROM idempotency_keys WHERE status = 'IN_PROGRESS'"
+                "DELETE FROM idempotency_keys "
+                "WHERE status = 'IN_PROGRESS' "
+                "AND created_at_utc::timestamptz < %s",
+                (cutoff,),
             )
+            return int(cur.rowcount)
 
     def begin_idempotency(
         self,
@@ -1478,15 +1708,25 @@ class PostgresWorkbenchStore:
     # 批量评测任务持久化（batch_jobs）
     # ──────────────────────────────────────────
 
-    def recover_zombie_batch_jobs(self) -> int:
-        now_iso = _utc_iso(datetime.now(UTC))
+    def recover_zombie_batch_jobs(
+        self, stale_after_seconds: float = 300.0
+    ) -> int:
+        """
+        多实例安全僵尸任务回收：仅将 ``updated_at_utc`` 超过租约超时阈值
+        ``stale_after_seconds`` 的 ``QUEUED`` / ``RUNNING`` 任务置为 ``ABORTED``，
+        不误杀其他活实例正在推进的评测任务。
+        """
+        now = datetime.now(UTC)
+        now_iso = _utc_iso(now)
+        cutoff = now - timedelta(seconds=max(0.0, float(stale_after_seconds)))
         with self.connection() as conn, conn.transaction(), conn.cursor() as cur:
             cur.execute(
                 "UPDATE batch_jobs "
                 "SET status = 'ABORTED', abort_reason = 'SERVER_RESTARTED', "
                 "updated_at_utc = %s, finished_at_utc = COALESCE(finished_at_utc, %s) "
-                "WHERE status IN ('QUEUED', 'RUNNING')",
-                (now_iso, now_iso),
+                "WHERE status IN ('QUEUED', 'RUNNING') "
+                "AND updated_at_utc::timestamptz < %s",
+                (now_iso, now_iso, cutoff),
             )
             return int(cur.rowcount)
 

@@ -172,3 +172,6 @@ jobs:
 
       - name: Build multi-stage Docker image
         run: docker build -t auditguard:ci-check .
+
+      - name: Smoke-test Docker image evals import
+        run: docker run --rm auditguard:ci-check python -c "import evals.run_eval"
