@@ -1,0 +1,13 @@
+# Enforce LF line endings across all text files for cross-platform consistency
+* text=auto eol=lf
+
+# Explicitly treat common binary formats as non-text
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.woff binary
+*.woff2 binary
+*.pdf binary
