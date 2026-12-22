@@ -1,24 +1,38 @@
 ---
-description: AuditGuard Agent 项目全局默认工程规范与编码前架构门禁规则
+description: AuditGuard Agent repository engineering rules and pre-code architecture gate
 ---
 
-# AuditGuard Agent 项目全局默认规则
+# AuditGuard Agent — Engineering & Agent Guidelines
 
-本文件对 `auditguard-agent` 工作区及其所有子目录**全局默认生效（Always-On）**。
+These rules apply repository-wide across `auditguard-agent` and all subdirectories.
 
-## 1. 默认编码前四步架构门禁（强制左移）
+## 1. Pre-Code Architecture Gate (Shift-Left Review)
 
-- **强制触发时机**：凡在本项目中进行**新项目/新里程碑立项、新功能/新 PR 启动、核心模块重构、或引入新的外部依赖**，**必须在编写/修改业务代码或下发编码指令之前**，先读取并严格执行项目技能 [`pre-code-arch-gate`](./.agents/skills/pre-code-arch-gate/SKILL.md)（其源规范与活文档位于 [`docs/architecture_checklist.md`](./docs/architecture_checklist.md)）。
-- **必停裁决铁律**：
-  1. 严禁“静默裁剪”任何成熟防线，严禁用静态模板替代针对当前代码上下文的动态推导；
-  2. 必须先输出 **第一步（6 维架构体检）→ 第二步（双层事前验尸）→ 第三步（架构师显式裁决表）**，并**暂停等待用户拍板确认**后，方可进入编码与第四步（双层动态测试矩阵 + 活文档回归避坑库回写）。
-- **豁免边界**：纯只读代码浏览与答疑、不改变代码行为的纯文档/注释错别字微调、或仅运行既有测试/评测命令时，无需启动门禁。
+- **When required:** Before starting a new milestone, feature PR, core module refactor, or adding any external dependency, read and execute [`.agents/skills/pre-code-arch-gate/SKILL.md`](./.agents/skills/pre-code-arch-gate/SKILL.md) using the living checklist in [`docs/architecture_checklist.md`](./docs/architecture_checklist.md).
+- **Mandatory rules:**
+  1. Never silently drop established defenses; record any deferred guardrail with its rationale and future trigger condition.
+  2. Derive risks, invariants, and test matrices dynamically from the current codebase rather than pasting static templates.
+  3. Present **Step 1 (6-Dimension Review) -> Step 2 (Pre-Mortem) -> Step 3 (Explicit Triage Table)** and wait for explicit approval before editing business logic or adding dependencies.
+- **Exemptions:** Read-only code inspection, non-behavioral documentation/hygiene edits, or running existing test/evaluation suites.
 
-## 2. 项目虚拟环境（`.venv`）默认执行规范
+## 2. Cross-Platform Quality Gates
 
-- 本项目所有 Python 脚本执行、依赖检查、单元测试与评测运行，**默认必须使用本项目虚拟环境 `.venv`**：
-  - Python 解释器：`.\.venv\Scripts\python.exe`
-  - 代码规范门禁：`.\.venv\Scripts\ruff.exe check src/ tests/ evals/ scripts/`
-  - 静态类型门禁：`.\.venv\Scripts\python.exe -m pyright src/`（`src/` 必须保持 0 errors；**严禁使用 `# type: ignore` 敷衍屏蔽类型错误**）
-  - 单元测试门禁：`.\.venv\Scripts\python.exe -m pytest`
-- 严禁调用系统全局 Python 安装包，未经编码前架构门禁（第六维：造轮子 vs. 成熟生态）对比与用户拍板，禁止向 `pyproject.toml` 或 `.venv` 新增第三方依赖。
+Always run Python tooling from the project virtual environment (`.venv`), never from a global Python installation. Activate `.venv` first (see [`README.md`](./README.md) for OS-specific activation), or invoke the unified `Makefile` targets:
+
+| Check | Make Target | Direct Command (inside activated `.venv`) | Requirement |
+| :--- | :--- | :--- | :--- |
+| Backend lint | `make lint` | `ruff check src/ tests/ evals/ scripts/` | 0 warnings |
+| Static typing | `make typecheck` | `python -m pyright src/` | 0 errors; zero `# type: ignore` in `src/` |
+| Backend tests | `make test` | `python -m pytest -W default` | All non-PG tests pass (PG tests 0 skipped when `AUDITGUARD_TEST_DATABASE_URL` is set) |
+| Offline evals | `make eval-mock` | `python evals/run_eval.py --mode mock` | 40/40 PASS (Recall 100%, FPR 0%, Injection 100%) |
+| Frontend gates | `make frontend-check` | `pnpm --dir frontend check` | All 6 gates pass (`api:check`, `typecheck`, `lint`, `test`, `build`, `security:scan`) |
+
+## 3. Non-Negotiable Repository Guardrails
+
+- **No silent dependency additions:** Do not modify `pyproject.toml` dependencies or `frontend/package.json` dependencies without completing the architecture gate trade-off review.
+- **Financial precision SSOT:** All monetary arithmetic stays in Python `Decimal`; wire payloads transmit money as strings; frontend code must not use `Number()`/`parseFloat()` on monetary fields.
+- **OpenAPI SSOT:** Whenever FastAPI request/response schemas change, regenerate `frontend/openapi.json` (`python scripts/export_openapi.py`) and `frontend/src/api/generated/schema.d.ts` (`pnpm --dir frontend api:gen`).
+- **Fail-closed security defaults:** Preserve loopback-only binding by default, explicit `AUDITGUARD_ALLOW_CONTAINER_BIND` opt-in for containers, redacted DSN logging, and Separation of Duties (`approver_id != employee_id`).
+- **Line endings:** Follow `.gitattributes` (`eol=lf` for all text files).
+- **No unsolicited live LLM calls or runtime artifacts:** Never run `--mode live` evaluations without explicit approval, and never commit `.env`, real API keys, or local `logs/` / database artifacts.
+- **Git hygiene:** Never commit directly to `main`, push, or run destructive git commands (`reset --hard`, `push --force`) without explicit approval; omit `Co-Authored-By` trailers unless requested.
